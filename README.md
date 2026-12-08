@@ -45,7 +45,7 @@ pub trait Manifold: Clone {
     type Dim: Dim;                                  // Const<N> or Dyn
     fn tangent_dim(&self) -> usize;                 // n, at runtime for Dyn
     fn boxplus(&self, d: &Tangent<Self>) -> Self;   // x ⊞ δ
-    fn boxminus(&self, x: &Self) -> Tangent<Self>;  // y ⊟ x
+    fn boxminus(&self, base: &Self) -> Tangent<Self>;  // y ⊟ x
 }
 ```
 

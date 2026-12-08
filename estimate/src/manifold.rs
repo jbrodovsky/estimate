@@ -89,8 +89,8 @@ use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
 /// #         Self(wrap(self.0 + delta.x))
 /// #     }
-/// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-/// #         Vector1::new(wrap(self.0 - x.0))
+/// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+/// #         Vector1::new(wrap(self.0 - base.0))
 /// #     }
 /// # }
 /// use estimate::manifold::Tangent;
@@ -155,8 +155,8 @@ pub type Tangent<X> = OVector<<X as Manifold>::Scalar, <X as Manifold>::Dim>;
 ///         Self(wrap(self.0 + delta.x))
 ///     }
 ///     /// φ ⊟ θ = wrap(φ − θ)
-///     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-///         Vector1::new(wrap(self.0 - x.0))
+///     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+///         Vector1::new(wrap(self.0 - base.0))
 ///     }
 /// }
 ///
@@ -202,8 +202,8 @@ where
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - x.0))
+    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+    /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
     /// assert_eq!(Circle(0.5).tangent_dim(), 1);
@@ -244,8 +244,8 @@ where
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - x.0))
+    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+    /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
     /// let heading = Circle(3.0);
@@ -264,11 +264,11 @@ where
     /// \boxminus : \mathcal{M} \times \mathcal{M} \to \mathbb{R}^n
     /// ```
     ///
-    /// `self` is $y$ and the argument is $x$: `y.boxminus(&x)` reads $y \boxminus x$.
+    /// `self` is $y$ and `base` is $x$: `target.boxminus(&base)` reads $y \boxminus x$.
     ///
     /// # Arguments
     ///
-    /// * `x` - The base point $x$, whose tangent space the result lives in.
+    /// * `base` - The base point $x$, whose tangent space the result lives in.
     ///
     /// # Returns
     ///
@@ -294,8 +294,8 @@ where
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - x.0))
+    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+    /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
     /// let (start, end) = (Circle(3.0), Circle(-3.0));
@@ -304,7 +304,7 @@ where
     /// assert!((delta.x - (2.0 * PI - 6.0)).abs() < 1e-12);
     /// ```
     #[must_use]
-    fn boxminus(&self, x: &Self) -> Tangent<Self>;
+    fn boxminus(&self, base: &Self) -> Tangent<Self>;
 
     /// The covariance-reset Jacobian $G$ at a correction $c$, if it is known in closed form.
     ///
@@ -392,16 +392,16 @@ where
 /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
 /// #         Self(wrap(self.0 + delta.x))
 /// #     }
-/// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-/// #         Vector1::new(wrap(self.0 - x.0))
+/// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+/// #         Vector1::new(wrap(self.0 - base.0))
 /// #     }
 /// # }
 /// use estimate::manifold::axioms;
 /// use proptest::prelude::*;
 ///
 /// proptest! {
-///     fn circle_satisfies_axioms(x in -PI..PI, y in -PI..PI, d in -3.0..3.0_f64) {
-///         axioms::check(&Circle(x), &Circle(y), &Vector1::new(d), 1e-9)?;
+///     fn circle_satisfies_axioms(base in -PI..PI, target in -PI..PI, step in -3.0..3.0_f64) {
+///         axioms::check(&Circle(base), &Circle(target), &Vector1::new(step), 1e-9)?;
 ///     }
 /// }
 ///
@@ -423,7 +423,7 @@ pub mod axioms {
     /// ```
     /// use estimate::manifold::axioms::AxiomViolation;
     ///
-    /// let violation = AxiomViolation::BoxplusBoxminus { residual: 0.5, tol: 1e-9 };
+    /// let violation = AxiomViolation::BoxplusBoxminus { residual: 0.5, tolerance: 1e-9 };
     /// assert_eq!(violation.to_string(), "(x ⊞ δ) ⊟ x ≠ δ: residual 0.5 > tolerance 0.000000001");
     /// ```
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -440,14 +440,14 @@ pub mod axioms {
             /// The residual $r_1 = \lVert (x \boxplus \delta) \boxminus x - \delta \rVert$.
             residual: T,
             /// The tolerance it exceeded.
-            tol: T,
+            tolerance: T,
         },
         /// $x \boxplus (y \boxminus x) \neq y$: residual $r_2$ exceeded the tolerance.
         BoxminusBoxplus {
             /// The residual $r_2 = \lVert (x \boxplus (y \boxminus x)) \boxminus y \rVert$.
             residual: T,
             /// The tolerance it exceeded.
-            tol: T,
+            tolerance: T,
         },
     }
 
@@ -457,11 +457,11 @@ pub mod axioms {
                 Self::TangentDim { expected, found } => {
                     write!(f, "tangent vector has {found} rows, expected tangent_dim = {expected}")
                 }
-                Self::BoxplusBoxminus { residual, tol } => {
-                    write!(f, "(x ⊞ δ) ⊟ x ≠ δ: residual {residual} > tolerance {tol}")
+                Self::BoxplusBoxminus { residual, tolerance } => {
+                    write!(f, "(x ⊞ δ) ⊟ x ≠ δ: residual {residual} > tolerance {tolerance}")
                 }
-                Self::BoxminusBoxplus { residual, tol } => {
-                    write!(f, "x ⊞ (y ⊟ x) ≠ y: residual {residual} > tolerance {tol}")
+                Self::BoxminusBoxplus { residual, tolerance } => {
+                    write!(f, "x ⊞ (y ⊟ x) ≠ y: residual {residual} > tolerance {tolerance}")
                 }
             }
         }
@@ -475,7 +475,7 @@ pub mod axioms {
     ///
     /// # Arguments
     ///
-    /// * `x` - The state whose tangent space $\delta$ should belong to.
+    /// * `base` - The state whose tangent space $\delta$ should belong to.
     /// * `delta` - The tangent vector $\delta$ to check.
     ///
     /// # Returns
@@ -502,8 +502,8 @@ pub mod axioms {
     /// #     fn boxplus(&self, delta: &DVector<f64>) -> Self {
     /// #         Self(&self.0 + delta)
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> DVector<f64> {
-    /// #         &self.0 - &x.0
+    /// #     fn boxminus(&self, base: &Self) -> DVector<f64> {
+    /// #         &self.0 - &base.0
     /// #     }
     /// # }
     /// use estimate::manifold::axioms::{AxiomViolation, check_tangent_dim};
@@ -515,17 +515,17 @@ pub mod axioms {
     ///     Err(AxiomViolation::TangentDim { expected: 3, found: 2 }),
     /// );
     /// ```
-    pub fn check_tangent_dim<X: Manifold>(x: &X, delta: &Tangent<X>) -> Result<(), AxiomViolation<X::Scalar>>
+    pub fn check_tangent_dim<X: Manifold>(base: &X, delta: &Tangent<X>) -> Result<(), AxiomViolation<X::Scalar>>
     where
         DefaultAllocator: Allocator<X::Dim>,
     {
-        let n = x.tangent_dim();
+        let dimension = base.tangent_dim();
         let rows = delta.nrows();
-        if rows == n {
+        if rows == dimension {
             Ok(())
         } else {
             Err(AxiomViolation::TangentDim {
-                expected: n,
+                expected: dimension,
                 found: rows,
             })
         }
@@ -534,23 +534,23 @@ pub mod axioms {
     /// Checks the first axiom, $(x \boxplus \delta) \boxminus x = \delta$, for one sample.
     ///
     /// ```math
-    /// r_1 = \lVert (x \boxplus \delta) \boxminus x - \delta \rVert \le \mathrm{tol}
+    /// r_1 = \lVert (x \boxplus \delta) \boxminus x - \delta \rVert \le \mathrm{tolerance}
     /// ```
     ///
     /// # Arguments
     ///
-    /// * `x` - The base point $x$.
+    /// * `base` - The base point $x$.
     /// * `delta` - The step $\delta$, inside the injectivity radius.
-    /// * `tol` - The largest accepted residual $r_1$.
+    /// * `tolerance` - The largest accepted residual $r_1$.
     ///
     /// # Returns
     ///
-    /// `Ok(())` if $r_1 \le$ `tol`.
+    /// `Ok(())` if $r_1 \le$ `tolerance`.
     ///
     /// # Errors
     ///
     /// [`AxiomViolation::TangentDim`] if $\delta$ or $(x \boxplus \delta) \boxminus x$ has the
-    /// wrong size, and [`AxiomViolation::BoxplusBoxminus`] if $r_1$ exceeds `tol` or is not a
+    /// wrong size, and [`AxiomViolation::BoxplusBoxminus`] if $r_1$ exceeds `tolerance` or is not a
     /// number.
     ///
     /// # Examples
@@ -573,8 +573,8 @@ pub mod axioms {
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - x.0))
+    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+    /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
     /// use estimate::manifold::axioms::{AxiomViolation, check_boxplus_boxminus};
@@ -586,45 +586,45 @@ pub mod axioms {
     /// # Ok::<(), estimate::manifold::axioms::AxiomViolation<f64>>(())
     /// ```
     pub fn check_boxplus_boxminus<X: Manifold>(
-        x: &X,
+        base: &X,
         delta: &Tangent<X>,
-        tol: X::Scalar,
+        tolerance: X::Scalar,
     ) -> Result<(), AxiomViolation<X::Scalar>>
     where
         DefaultAllocator: Allocator<X::Dim>,
     {
-        check_tangent_dim(x, delta)?;
-        let xp = x.boxplus(delta);
-        let d = xp.boxminus(x);
-        check_tangent_dim(x, &d)?;
-        let r = d.metric_distance(delta);
-        if r <= tol {
+        check_tangent_dim(base, delta)?;
+        let moved = base.boxplus(delta);
+        let recovered = moved.boxminus(base);
+        check_tangent_dim(base, &recovered)?;
+        let residual = recovered.metric_distance(delta);
+        if residual <= tolerance {
             Ok(())
         } else {
-            Err(AxiomViolation::BoxplusBoxminus { residual: r, tol })
+            Err(AxiomViolation::BoxplusBoxminus { residual, tolerance })
         }
     }
 
     /// Checks the second axiom, $x \boxplus (y \boxminus x) = y$, for one sample.
     ///
     /// ```math
-    /// r_2 = \lVert (x \boxplus (y \boxminus x)) \boxminus y \rVert \le \mathrm{tol}
+    /// r_2 = \lVert (x \boxplus (y \boxminus x)) \boxminus y \rVert \le \mathrm{tolerance}
     /// ```
     ///
     /// # Arguments
     ///
-    /// * `x` - The base point $x$.
-    /// * `y` - The target point $y$.
-    /// * `tol` - The largest accepted residual $r_2$.
+    /// * `base` - The base point $x$.
+    /// * `target` - The target point $y$.
+    /// * `tolerance` - The largest accepted residual $r_2$.
     ///
     /// # Returns
     ///
-    /// `Ok(())` if $r_2 \le$ `tol`.
+    /// `Ok(())` if $r_2 \le$ `tolerance`.
     ///
     /// # Errors
     ///
     /// [`AxiomViolation::TangentDim`] if a tangent vector has the wrong size, and
-    /// [`AxiomViolation::BoxminusBoxplus`] if $r_2$ exceeds `tol` or is not a number.
+    /// [`AxiomViolation::BoxminusBoxplus`] if $r_2$ exceeds `tolerance` or is not a number.
     ///
     /// # Examples
     ///
@@ -646,8 +646,8 @@ pub mod axioms {
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - x.0))
+    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+    /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
     /// use estimate::manifold::axioms::check_boxminus_boxplus;
@@ -656,20 +656,24 @@ pub mod axioms {
     /// check_boxminus_boxplus(&Circle(3.0), &Circle(-3.0), 1e-12)?;
     /// # Ok::<(), estimate::manifold::axioms::AxiomViolation<f64>>(())
     /// ```
-    pub fn check_boxminus_boxplus<X: Manifold>(x: &X, y: &X, tol: X::Scalar) -> Result<(), AxiomViolation<X::Scalar>>
+    pub fn check_boxminus_boxplus<X: Manifold>(
+        base: &X,
+        target: &X,
+        tolerance: X::Scalar,
+    ) -> Result<(), AxiomViolation<X::Scalar>>
     where
         DefaultAllocator: Allocator<X::Dim>,
     {
-        let delta = y.boxminus(x);
-        check_tangent_dim(x, &delta)?;
-        let yp = x.boxplus(&delta);
-        let e = yp.boxminus(y);
-        check_tangent_dim(y, &e)?;
-        let r = e.norm();
-        if r <= tol {
+        let delta = target.boxminus(base);
+        check_tangent_dim(base, &delta)?;
+        let reached = base.boxplus(&delta);
+        let miss = reached.boxminus(target);
+        check_tangent_dim(target, &miss)?;
+        let residual = miss.norm();
+        if residual <= tolerance {
             Ok(())
         } else {
-            Err(AxiomViolation::BoxminusBoxplus { residual: r, tol })
+            Err(AxiomViolation::BoxminusBoxplus { residual, tolerance })
         }
     }
 
@@ -683,14 +687,14 @@ pub mod axioms {
     ///
     /// # Arguments
     ///
-    /// * `x` - The base point $x$.
-    /// * `y` - The target point $y$.
+    /// * `base` - The base point $x$.
+    /// * `target` - The target point $y$.
     /// * `delta` - The step $\delta$, inside the injectivity radius.
-    /// * `tol` - The largest accepted residual for either axiom.
+    /// * `tolerance` - The largest accepted residual for either axiom.
     ///
     /// # Returns
     ///
-    /// `Ok(())` if both axioms hold within `tol`.
+    /// `Ok(())` if both axioms hold within `tolerance`.
     ///
     /// # Errors
     ///
@@ -716,8 +720,8 @@ pub mod axioms {
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
-    /// #     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - x.0))
+    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+    /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
     /// use estimate::manifold::axioms;
@@ -725,20 +729,28 @@ pub mod axioms {
     /// axioms::check(&Circle(3.0), &Circle(-3.0), &Vector1::new(0.5), 1e-12)?;
     /// # Ok::<(), estimate::manifold::axioms::AxiomViolation<f64>>(())
     /// ```
-    pub fn check<X: Manifold>(x: &X, y: &X, delta: &Tangent<X>, tol: X::Scalar) -> Result<(), AxiomViolation<X::Scalar>>
+    pub fn check<X: Manifold>(
+        base: &X,
+        target: &X,
+        delta: &Tangent<X>,
+        tolerance: X::Scalar,
+    ) -> Result<(), AxiomViolation<X::Scalar>>
     where
         DefaultAllocator: Allocator<X::Dim>,
     {
-        if let Some(n) = X::Dim::try_to_usize() {
-            for s in [x, y] {
-                let found = s.tangent_dim();
-                if found != n {
-                    return Err(AxiomViolation::TangentDim { expected: n, found });
+        if let Some(dimension) = X::Dim::try_to_usize() {
+            for state in [base, target] {
+                let found = state.tangent_dim();
+                if found != dimension {
+                    return Err(AxiomViolation::TangentDim {
+                        expected: dimension,
+                        found,
+                    });
                 }
             }
         }
-        check_boxplus_boxminus(x, delta, tol.clone())?;
-        check_boxminus_boxplus(x, y, tol)
+        check_boxplus_boxminus(base, delta, tolerance.clone())?;
+        check_boxminus_boxplus(base, target, tolerance)
     }
 
     #[cfg(test)]
@@ -766,8 +778,8 @@ pub mod axioms {
 
         /// Wraps an angle into $[-\pi, \pi)$:
         /// $\operatorname{wrap}(a) = ((a + \pi) \bmod 2\pi) - \pi$.
-        fn wrap(a: f64) -> f64 {
-            (a + PI).rem_euclid(2.0 * PI) - PI
+        fn wrap(angle: f64) -> f64 {
+            (angle + PI).rem_euclid(2.0 * PI) - PI
         }
 
         impl Manifold for Circle {
@@ -779,8 +791,8 @@ pub mod axioms {
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(wrap(self.0 + delta.x))
             }
-            fn boxminus(&self, x: &Self) -> Vector1<f64> {
-                Vector1::new(wrap(self.0 - x.0))
+            fn boxminus(&self, base: &Self) -> Vector1<f64> {
+                Vector1::new(wrap(self.0 - base.0))
             }
         }
 
@@ -798,7 +810,7 @@ pub mod axioms {
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(self.0 + delta.x)
             }
-            fn boxminus(&self, _x: &Self) -> Vector1<f64> {
+            fn boxminus(&self, _base: &Self) -> Vector1<f64> {
                 Vector1::zeros()
             }
         }
@@ -817,8 +829,8 @@ pub mod axioms {
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(self.0 + 2.0 * delta.x)
             }
-            fn boxminus(&self, x: &Self) -> Vector1<f64> {
-                Vector1::new(self.0 - x.0)
+            fn boxminus(&self, base: &Self) -> Vector1<f64> {
+                Vector1::new(self.0 - base.0)
             }
         }
 
@@ -835,62 +847,65 @@ pub mod axioms {
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(self.0 + delta.x)
             }
-            fn boxminus(&self, x: &Self) -> Vector1<f64> {
-                Vector1::new(self.0 - x.0)
+            fn boxminus(&self, base: &Self) -> Vector1<f64> {
+                Vector1::new(self.0 - base.0)
             }
         }
 
         proptest! {
             #[test]
-            fn circle_satisfies_axioms(x in -PI..PI, y in -PI..PI, d in -3.0..3.0_f64) {
-                check(&Circle(x), &Circle(y), &Vector1::new(d), 1e-9)?;
+            fn circle_satisfies_axioms(base in -PI..PI, target in -PI..PI, step in -3.0..3.0_f64) {
+                check(&Circle(base), &Circle(target), &Vector1::new(step), 1e-9)?;
             }
 
             #[test]
-            fn zero_minus_fails_first_axiom(x in -10.0..10.0_f64, d in 0.1..3.0_f64) {
-                let r = check(&ZeroMinus(x), &ZeroMinus(x + 1.0), &Vector1::new(d), 1e-9);
-                let is_r1 = matches!(r, Err(AxiomViolation::BoxplusBoxminus { .. }));
-                prop_assert!(is_r1, "{:?}", r);
+            fn zero_minus_fails_first_axiom(base in -10.0..10.0_f64, step in 0.1..3.0_f64) {
+                let outcome = check(&ZeroMinus(base), &ZeroMinus(base + 1.0), &Vector1::new(step), 1e-9);
+                let is_r1 = matches!(outcome, Err(AxiomViolation::BoxplusBoxminus { .. }));
+                prop_assert!(is_r1, "{:?}", outcome);
             }
 
             #[test]
-            fn zero_minus_passes_second_axiom(x in -10.0..10.0_f64, y in -10.0..10.0_f64) {
+            fn zero_minus_passes_second_axiom(base in -10.0..10.0_f64, target in -10.0..10.0_f64) {
                 // y ⊟ x = 0, so x ⊞ (y ⊟ x) = x and (x ⊞ 0) ⊟ y = 0: r₂ alone is fooled.
-                check_boxminus_boxplus(&ZeroMinus(x), &ZeroMinus(y), 1e-9)?;
+                check_boxminus_boxplus(&ZeroMinus(base), &ZeroMinus(target), 1e-9)?;
             }
 
             #[test]
-            fn double_plus_fails_first_axiom(x in -10.0..10.0_f64, d in 0.1..3.0_f64) {
-                let r = check_boxplus_boxminus(&DoublePlus(x), &Vector1::new(d), 1e-9);
-                let is_r1 = matches!(r, Err(AxiomViolation::BoxplusBoxminus { .. }));
-                prop_assert!(is_r1, "{:?}", r);
+            fn double_plus_fails_first_axiom(base in -10.0..10.0_f64, step in 0.1..3.0_f64) {
+                let outcome = check_boxplus_boxminus(&DoublePlus(base), &Vector1::new(step), 1e-9);
+                let is_r1 = matches!(outcome, Err(AxiomViolation::BoxplusBoxminus { .. }));
+                prop_assert!(is_r1, "{:?}", outcome);
             }
         }
 
         #[test]
         fn wrong_const_dim_is_reported() {
-            let r = check(&WrongDim(0.0), &WrongDim(1.0), &Vector1::new(0.5), 1e-9);
-            assert_eq!(r, Err(AxiomViolation::TangentDim { expected: 1, found: 2 }));
+            let outcome = check(&WrongDim(0.0), &WrongDim(1.0), &Vector1::new(0.5), 1e-9);
+            assert_eq!(outcome, Err(AxiomViolation::TangentDim { expected: 1, found: 2 }));
         }
 
         #[test]
         fn nan_residual_is_a_violation() {
-            let r = check_boxplus_boxminus(&Circle(0.0), &Vector1::new(f64::NAN), 1e-9);
-            assert!(matches!(r, Err(AxiomViolation::BoxplusBoxminus { .. })), "{r:?}");
+            let outcome = check_boxplus_boxminus(&Circle(0.0), &Vector1::new(f64::NAN), 1e-9);
+            assert!(
+                matches!(outcome, Err(AxiomViolation::BoxplusBoxminus { .. })),
+                "{outcome:?}"
+            );
         }
 
         #[test]
         fn violation_messages_name_the_axiom() {
-            let v = AxiomViolation::BoxplusBoxminus {
+            let violation = AxiomViolation::BoxplusBoxminus {
                 residual: 0.5,
-                tol: 1e-9,
+                tolerance: 1e-9,
             };
-            assert!(v.to_string().starts_with("(x ⊞ δ) ⊟ x ≠ δ"));
-            let v = AxiomViolation::<f64>::BoxminusBoxplus {
+            assert!(violation.to_string().starts_with("(x ⊞ δ) ⊟ x ≠ δ"));
+            let violation = AxiomViolation::<f64>::BoxminusBoxplus {
                 residual: 0.5,
-                tol: 1e-9,
+                tolerance: 1e-9,
             };
-            assert!(v.to_string().starts_with("x ⊞ (y ⊟ x) ≠ y"));
+            assert!(violation.to_string().starts_with("x ⊞ (y ⊟ x) ≠ y"));
         }
 
         #[cfg(feature = "alloc")]
@@ -912,29 +927,29 @@ pub mod axioms {
                 fn boxplus(&self, delta: &DVector<f64>) -> Self {
                     Self(&self.0 + delta)
                 }
-                fn boxminus(&self, x: &Self) -> DVector<f64> {
-                    &self.0 - &x.0
+                fn boxminus(&self, base: &Self) -> DVector<f64> {
+                    &self.0 - &base.0
                 }
             }
 
-            fn sample(n: usize) -> impl Strategy<Value = DVector<f64>> {
-                proptest::collection::vec(-10.0..10.0_f64, n).prop_map(DVector::from_vec)
+            fn sample(dimension: usize) -> impl Strategy<Value = DVector<f64>> {
+                proptest::collection::vec(-10.0..10.0_f64, dimension).prop_map(DVector::from_vec)
             }
 
             proptest! {
                 #[test]
                 fn dyn_line_satisfies_axioms(
-                    (x, y, d) in (1_usize..8).prop_flat_map(|n| (sample(n), sample(n), sample(n)))
+                    (base, target, recovered) in (1_usize..8).prop_flat_map(|dimension| (sample(dimension), sample(dimension), sample(dimension)))
                 ) {
-                    check(&Line(x), &Line(y), &d, 1e-9)?;
+                    check(&Line(base), &Line(target), &recovered, 1e-9)?;
                 }
             }
 
             #[test]
             fn wrong_dyn_delta_is_reported_not_panicked() {
-                let x = Line(DVector::zeros(3));
-                let r = check(&x, &x, &DVector::zeros(2), 1e-9);
-                assert_eq!(r, Err(AxiomViolation::TangentDim { expected: 3, found: 2 }));
+                let base = Line(DVector::zeros(3));
+                let residual = check(&base, &base, &DVector::zeros(2), 1e-9);
+                assert_eq!(residual, Err(AxiomViolation::TangentDim { expected: 3, found: 2 }));
             }
         }
     }
@@ -999,8 +1014,8 @@ pub mod euclidean {
             self + delta
         }
         /// $y \boxminus x = y - x$.
-        fn boxminus(&self, x: &Self) -> Tangent<Self> {
-            self - x
+        fn boxminus(&self, base: &Self) -> Tangent<Self> {
+            self - base
         }
         /// $G = I$: translation does not change the tangent space.
         fn reset_jacobian(&self, correction: &Tangent<Self>) -> Option<OMatrix<T, D, D>>
@@ -1059,17 +1074,17 @@ pub mod euclidean {
         /// One axiom proptest per `name: scalar, N;` row, on `SVector<scalar, N>`, at
         /// [`ulp_tolerance`].
         macro_rules! svector_axioms {
-            ($($name:ident: $scalar:ty, $n:literal;)*) => {
+            ($($name:ident: $scalar:ty, $dimension:literal;)*) => {
                 proptest! {
                     $(
                         #[test]
                         fn $name(
-                            state in svector_variable::<_, $n>(element::<$scalar>()),
-                            other in svector_variable::<_, $n>(element::<$scalar>()),
-                            delta in svector_variable::<_, $n>(element::<$scalar>()),
+                            state in svector_variable::<_, $dimension>(element::<$scalar>()),
+                            other in svector_variable::<_, $dimension>(element::<$scalar>()),
+                            delta in svector_variable::<_, $dimension>(element::<$scalar>()),
                         ) {
-                            let tol = ulp_tolerance!($scalar, state, other, delta);
-                            axioms::check(&state, &other, &delta, tol)?;
+                            let tolerance = ulp_tolerance!($scalar, state, other, delta);
+                            axioms::check(&state, &other, &delta, tolerance)?;
                         }
                     )*
                 }
@@ -1118,8 +1133,8 @@ pub mod euclidean {
                 .filter_map(|_| sample.new_tree(&mut runner).ok())
                 .map(|tree| tree.current())
                 .filter(|(state, other, delta)| {
-                    let tol: f64 = 0.25 * ulp_tolerance!(f64, state, other, delta);
-                    axioms::check(state, other, delta, tol).is_err()
+                    let tolerance: f64 = 0.25 * ulp_tolerance!(f64, state, other, delta);
+                    axioms::check(state, other, delta, tolerance).is_err()
                 })
                 .count();
             std::println!("{too_tight} of 10000 samples exceed a quarter of the tolerance");
@@ -1146,12 +1161,12 @@ pub mod euclidean {
             const MAX_DIM: usize = 16;
 
             /// A vector in $\mathbb{R}^n$ whose $n$ elements are each drawn from `element`.
-            fn dvector_variable<S>(element: S, n: usize) -> impl Strategy<Value = DVector<S::Value>>
+            fn dvector_variable<S>(element: S, dimension: usize) -> impl Strategy<Value = DVector<S::Value>>
             where
                 S: Strategy,
                 S::Value: Scalar,
             {
-                proptest::collection::vec(element, n).prop_map(DVector::from_vec)
+                proptest::collection::vec(element, dimension).prop_map(DVector::from_vec)
             }
 
             /// One axiom proptest per `name: scalar;` row, on `DVector<scalar>` with $n$ drawn at
@@ -1162,14 +1177,14 @@ pub mod euclidean {
                         $(
                             #[test]
                             fn $name(
-                                (state, other, delta) in (1..=MAX_DIM).prop_flat_map(|n| (
-                                    dvector_variable(element::<$scalar>(), n),
-                                    dvector_variable(element::<$scalar>(), n),
-                                    dvector_variable(element::<$scalar>(), n),
+                                (state, other, delta) in (1..=MAX_DIM).prop_flat_map(|dimension| (
+                                    dvector_variable(element::<$scalar>(), dimension),
+                                    dvector_variable(element::<$scalar>(), dimension),
+                                    dvector_variable(element::<$scalar>(), dimension),
                                 ))
                             ) {
-                                let tol = ulp_tolerance!($scalar, state, other, delta);
-                                axioms::check(&state, &other, &delta, tol)?;
+                                let tolerance = ulp_tolerance!($scalar, state, other, delta);
+                                axioms::check(&state, &other, &delta, tolerance)?;
                             }
                         )*
                     }
@@ -1184,8 +1199,11 @@ pub mod euclidean {
             #[test]
             fn mismatched_delta_is_reported_not_panicked() {
                 let state = DVector::<f64>::zeros(3);
-                let r = axioms::check(&state, &state, &DVector::zeros(2), 1e-9);
-                assert_eq!(r, Err(axioms::AxiomViolation::TangentDim { expected: 3, found: 2 }));
+                let outcome = axioms::check(&state, &state, &DVector::zeros(2), 1e-9);
+                assert_eq!(
+                    outcome,
+                    Err(axioms::AxiomViolation::TangentDim { expected: 3, found: 2 })
+                );
             }
         }
     }
@@ -2031,8 +2049,8 @@ pub mod so3 {
         /// A rotation vector with angle in $[0, \theta_{\max})$ and a uniformly random axis.
         fn rotation_vector(max_angle: f64) -> impl Strategy<Value = Vector3<f64>> {
             (-1.0..1.0_f64, 0.0..(2.0 * PI), 0.0..max_angle).prop_map(|(z, azimuth, angle)| {
-                let r = (1.0 - z * z).sqrt();
-                Vector3::new(r * azimuth.cos(), r * azimuth.sin(), z) * angle
+                let radius = (1.0 - z * z).sqrt();
+                Vector3::new(radius * azimuth.cos(), radius * azimuth.sin(), z) * angle
             })
         }
 

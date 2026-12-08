@@ -53,7 +53,7 @@ where
     type Dim: Dim;
     fn tangent_dim(&self) -> usize;                     // n
     fn boxplus(&self, delta: &Tangent<Self>) -> Self;   // x ⊞ δ
-    fn boxminus(&self, x: &Self) -> Tangent<Self>;      // y ⊟ x, called as y.boxminus(&x)
+    fn boxminus(&self, base: &Self) -> Tangent<Self>;   // y ⊟ x, called as y.boxminus(&x)
 }
 ```
 

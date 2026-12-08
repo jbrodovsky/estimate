@@ -23,7 +23,7 @@ decisions that shape the code.
    `usize`), so signatures stay `Result<_, FilterError>`. `Gated` carries no test statistic;
    callers who need it gate themselves using the `UpdateReport`. New variants (UKF mean not
    converging, measurement older than the rollback horizon) land with the issue that returns them.
-8. **`Manifold` signature:** `boxplus(&self, δ) -> Self` and `boxminus(&self, x) -> Tangent<Self>`,
+8. **`Manifold` signature:** `boxplus(&self, δ) -> Self` and `boxminus(&self, base) -> Tangent<Self>`,
    with `y.boxminus(&x)` reading y ⊟ x. Both are infallible: tangent vectors always have
    `tangent_dim()` rows, and callers (filters) uphold that. `Tangent<X>` aliases
    `OVector<X::Scalar, X::Dim>`. The trait carries `where DefaultAllocator: Allocator<Self::Dim>`;
