@@ -12,6 +12,7 @@
 //! - [`covariance`] — covariance representations for Gaussian filters
 //! - [`filter`] — how inference is done: belief, predict, update
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
+//! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
 //!
 //! [`error`] sits outside the layers: every layer may return a [`FilterError`].
@@ -76,6 +77,7 @@ pub mod gaussian;
 pub mod manifold;
 pub mod model;
 pub mod particle;
+pub mod rao_blackwell;
 
 /// Re-export of the linear algebra crate that appears in this crate's public API.
 pub use nalgebra;
