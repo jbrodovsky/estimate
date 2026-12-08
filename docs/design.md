@@ -83,6 +83,17 @@ decisions that shape the code.
 14. **Naming:** functions and variables have descriptive names (`transition`, `observe`,
     `process_noise`, `measurement_noise`, `kalman_gain`, `innovation_covariance`), never bare
     math symbols. Docs give the symbol next to the name. Standing rule from James, 2026-12-08.
+15. **Sampling and density capabilities:** `SampleProcess<X: Manifold>`, and
+    `TransitionDensity<X>` / `Likelihood<X>` with an associated `type Scalar` (histogram states are
+    cell indices, not manifolds). Densities are log densities. Randomness is `rand_core` 0.10
+    (`default-features = false`; the trait is `rand_core::Rng`): models take
+    `R: Rng + ?Sized` per call and never construct one, and filters that need randomness own
+    their RNG as a type parameter. Blanket impls exist only where exact:
+    `GaussianProcess → SampleProcess` ($f(x, u) \boxplus L\xi$, with an in-house Box–Muller draw
+    and a Cholesky factor that tolerates a positive semi-definite $Q$) and
+    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
+    `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
+    blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
 
 ## Constraints
 

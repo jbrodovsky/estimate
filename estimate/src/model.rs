@@ -9,12 +9,12 @@
 //! | Capability               | Provides                                   | Required by         | Milestone |
 //! |--------------------------|--------------------------------------------|---------------------|-----------|
 //! | [`GaussianProcess`]      | $f(x, u)$, $Q(x, u)$                       | KF, EKF, UKF, IF    | v0.1      |
-//! | [`GaussianMeasurement`]  | $h(x)$, $R(x)$                             | KF, EKF, UKF, IF    | v0.1      |
+//! | [`GaussianMeasurement`]  | $h(x)$, $R(x)$                             | KF, EKF, UKF, IF, EnKF | v0.1   |
 //! | [`LinearizeProcess`]     | $F = \partial f / \partial \delta$         | EKF, IF             | v0.1      |
 //! | [`LinearizeMeasurement`] | $H = \partial h / \partial \delta$         | EKF, IF             | v0.1      |
-//! | `SampleProcess`          | $x' \sim p(\cdot \mid x, u)$               | PF, RBPF, EnKF      | v0.2      |
-//! | `TransitionDensity`      | $\log p(x' \mid x, u)$                     | Histogram           | v0.2      |
-//! | `Likelihood`             | $\log p(z \mid x)$                         | PF, Histogram, RBPF | v0.2      |
+//! | [`SampleProcess`]        | $x' \sim p(\cdot \mid x, u)$               | PF, RBPF, EnKF      | v0.2      |
+//! | [`TransitionDensity`]    | $\log p(x' \mid x, u)$                     | Histogram           | v0.2      |
+//! | [`Likelihood`]           | $\log p(z \mid x)$                         | PF, Histogram, RBPF | v0.2      |
 //!
 //! Time enters through `Input`: a model that needs $\Delta t$ takes it there, so the filter
 //! never knows about time.
@@ -100,7 +100,8 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField, U1};
+use nalgebra::{Cholesky, DefaultAllocator, Dim, OMatrix, OVector, RealField, U1};
+use rand_core::Rng;
 
 use crate::FilterError;
 use crate::manifold::{Manifold, Tangent};
@@ -621,6 +622,363 @@ where
     }
 }
 
+/// A process model that can draw the next state: $x' \sim p(\cdot \mid x, u)$.
+///
+/// The capability the particle filter, RBPF and EnKF need. A model with any noise, Gaussian or
+/// not, implements it directly: count data, jumps between modes, heavy tails.
+///
+/// Every [`GaussianProcess`] already is one, through a blanket impl that draws the noise in the
+/// tangent space:
+///
+/// ```math
+/// x' = f(x, u) \boxplus L \xi, \qquad L L^\top = Q(x, u), \qquad \xi \sim \mathcal{N}(0, I)
+/// ```
+///
+/// $L$ is a Cholesky factor that tolerates a positive semi-definite $Q$ (a rank-deficient $Q$ is
+/// common, for example white-noise acceleration). Because of the blanket impl, a model that is
+/// also a `GaussianProcess` cannot supply its own `sample`: its sampler is fixed by $f$ and $Q$.
+///
+/// The model never owns a random number generator; the filter passes its own, so the core stays
+/// `no_std` and runs are reproducible from a seed.
+///
+/// # Examples
+///
+/// A Poisson-like birth process on counts, sampled by inversion:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::{ProcessModel, SampleProcess};
+/// use estimate::nalgebra::Vector1;
+/// use estimate::rand_core::Rng;
+/// use rand_pcg::Pcg64Mcg;
+///
+/// /// x' = x + 1 with probability p, else x.
+/// struct Births {
+///     probability: f64,
+/// }
+///
+/// impl ProcessModel<Vector1<f64>> for Births {
+///     type Input = ();
+/// }
+///
+/// impl SampleProcess<Vector1<f64>> for Births {
+///     fn sample<R: Rng + ?Sized>(
+///         &self,
+///         state: &Vector1<f64>,
+///         _input: &(),
+///         rng: &mut R,
+///     ) -> Result<Vector1<f64>, FilterError> {
+///         let uniform = f64::from(rng.next_u32()) / 4_294_967_296.0;
+///         let births = if uniform < self.probability { 1.0 } else { 0.0 };
+///         Ok(state.add_scalar(births))
+///     }
+/// }
+///
+/// let mut rng = Pcg64Mcg::new(7);
+/// let model = Births { probability: 1.0 };
+/// let next = model.sample(&Vector1::new(3.0), &(), &mut rng)?;
+/// assert_eq!(next, Vector1::new(4.0));
+/// # Ok::<(), FilterError>(())
+/// ```
+pub trait SampleProcess<X: Manifold>: ProcessModel<X>
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    /// Draws the next state from the transition density.
+    ///
+    /// ```math
+    /// x' \sim p(\cdot \mid x, u)
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The current state $x_{k-1}$.
+    /// * `input` - The input $u_k$.
+    /// * `rng` - The random number generator to draw from.
+    ///
+    /// # Returns
+    ///
+    /// One draw $x_k \sim p(\cdot \mid x_{k-1}, u_k)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if the noise covariance is not positive
+    /// semi-definite, [`FilterError::NonFinite`] if the draw contains a NaN or $\pm\infty$, and
+    /// [`FilterError::DimensionMismatch`] if a `Dyn` noise covariance has the wrong size.
+    ///
+    /// # Examples
+    ///
+    /// A [`GaussianProcess`] samples through the blanket impl:
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::model::{LinearProcess, SampleProcess};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    /// use rand_pcg::Pcg64Mcg;
+    ///
+    /// // x' = x + w, w ~ N(0, 1).
+    /// let model = LinearProcess::new(Matrix1::new(1.0_f64), Matrix1::new(0.0), Matrix1::new(1.0))?;
+    /// let mut rng = Pcg64Mcg::new(42);
+    /// let next = model.sample(&Vector1::new(10.0), &Vector1::new(0.0), &mut rng)?;
+    /// assert!((next.x - 10.0).abs() < 6.0);
+    ///
+    /// // The same seed gives the same draw.
+    /// let again = model.sample(&Vector1::new(10.0), &Vector1::new(0.0), &mut Pcg64Mcg::new(42))?;
+    /// assert_eq!(next, again);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn sample<R: Rng + ?Sized>(&self, state: &X, input: &Self::Input, rng: &mut R) -> Result<X, FilterError>;
+}
+
+impl<T, X, M> SampleProcess<X> for M
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    M: GaussianProcess<X>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// x' = f(x, u) ⊞ L ξ, with L Lᵀ = Q and ξ ~ N(0, I).
+    fn sample<R: Rng + ?Sized>(&self, state: &X, input: &Self::Input, rng: &mut R) -> Result<X, FilterError> {
+        let predicted = self.transition(state, input);
+        let process_noise = self.process_noise(state, input);
+        let zero = predicted.boxminus(&predicted);
+        if !zero.iter().all(T::is_finite) {
+            return Err(FilterError::NonFinite);
+        }
+        let factor = semidefinite_cholesky(&process_noise, zero.nrows())?;
+        let (rows, columns) = zero.shape_generic();
+        let standard = Tangent::<X>::from_fn_generic(rows, columns, |_, _| standard_normal(rng));
+        let noise = factor * standard;
+        let next = predicted.boxplus(&noise);
+        if next.boxminus(&next).iter().all(T::is_finite) {
+            Ok(next)
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+}
+
+/// A process model with a transition density: $\log p(x' \mid x, u)$.
+///
+/// The capability the histogram filter needs: it evaluates the density between every pair of
+/// cells it visits. The state is unconstrained, so a cell index (`usize`) works as well as a
+/// vector; the density's scalar type is the associated [`Scalar`](Self::Scalar).
+///
+/// There is no blanket impl from [`GaussianProcess`]. On a manifold, the density of
+/// $f(x, u) \boxplus w$ at $x'$ is only approximately the tangent Gaussian at
+/// $x' \boxminus f(x, u)$: it ignores the Jacobian of $\boxplus$. A Gaussian model that wants the
+/// approximation implements this trait itself and documents it.
+///
+/// # Examples
+///
+/// A three-mode machine that degrades one step at a time:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::{ProcessModel, TransitionDensity};
+///
+/// /// Healthy (0) → worn (1) → failed (2), with a 10 % chance of degrading per step.
+/// struct Wear;
+///
+/// impl ProcessModel<usize> for Wear {
+///     type Input = ();
+/// }
+///
+/// impl TransitionDensity<usize> for Wear {
+///     type Scalar = f64;
+///     fn log_transition(&self, next: &usize, state: &usize, _input: &()) -> Result<f64, FilterError> {
+///         let probability = match (*state, *next) {
+///             (2, 2) => 1.0,
+///             (from, to) if to == from => 0.9,
+///             (from, to) if to == from + 1 => 0.1,
+///             _ => 0.0,
+///         };
+///         Ok(f64::ln(probability))
+///     }
+/// }
+///
+/// assert_eq!(Wear.log_transition(&1, &0, &())?, 0.1_f64.ln());
+/// assert_eq!(Wear.log_transition(&0, &1, &())?, f64::NEG_INFINITY);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub trait TransitionDensity<X>: ProcessModel<X> {
+    /// The scalar type of the log-density, e.g. `f32` or `f64`.
+    type Scalar: RealField;
+
+    /// The log transition density.
+    ///
+    /// ```math
+    /// \log p(x' \mid x, u)
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - The next state $x'$.
+    /// * `state` - The current state $x$.
+    /// * `input` - The input $u$.
+    ///
+    /// # Returns
+    ///
+    /// $\log p(x' \mid x, u)$; $-\infty$ for an impossible transition.
+    ///
+    /// # Errors
+    ///
+    /// A [`FilterError`] if the density cannot be evaluated, for example
+    /// [`FilterError::NonFinite`] for a NaN parameter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::model::{ProcessModel, TransitionDensity};
+    /// /// Stays put with probability 0.8, else moves to the other of two cells.
+    /// struct Flip;
+    /// # impl ProcessModel<usize> for Flip {
+    /// #     type Input = ();
+    /// # }
+    /// impl TransitionDensity<usize> for Flip {
+    ///     type Scalar = f64;
+    ///     fn log_transition(&self, next: &usize, state: &usize, _input: &()) -> Result<f64, FilterError> {
+    ///         Ok(if next == state { 0.8_f64.ln() } else { 0.2_f64.ln() })
+    ///     }
+    /// }
+    ///
+    /// let total: f64 = (0..2).map(|next| Flip.log_transition(&next, &0, &()).map(f64::exp)).sum::<Result<_, _>>()?;
+    /// assert!((total - 1.0).abs() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn log_transition(&self, next: &X, state: &X, input: &Self::Input) -> Result<Self::Scalar, FilterError>;
+}
+
+/// A measurement model with a likelihood: $\log p(z \mid x)$.
+///
+/// The capability the particle, histogram and Rao-Blackwellized filters need to weight a state
+/// by a measurement. Densities are always in log space: products of small likelihoods underflow
+/// to zero within a few dozen steps otherwise.
+///
+/// Every [`GaussianMeasurement`] already is one, through a blanket impl on the residual
+/// $r = z \boxminus h(x)$:
+///
+/// ```math
+/// \log p(z \mid x) = -\tfrac{1}{2}\left( r^\top R^{-1} r + \log \lvert 2\pi R \rvert \right),
+/// \qquad r = z \boxminus h(x)
+/// ```
+///
+/// A model with non-Gaussian noise (counts, outliers, several peaks) implements it directly.
+///
+/// # Examples
+///
+/// A Poisson count of events at rate $x$:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::{Likelihood, MeasurementModel};
+/// use estimate::nalgebra::Vector1;
+///
+/// /// z ~ Poisson(x).
+/// struct Counts;
+///
+/// impl MeasurementModel<Vector1<f64>> for Counts {
+///     type Z = u32;
+/// }
+///
+/// impl Likelihood<Vector1<f64>> for Counts {
+///     type Scalar = f64;
+///     /// log p(z | λ) = z log λ − λ − log z!
+///     fn log_likelihood(&self, state: &Vector1<f64>, count: &u32) -> Result<f64, FilterError> {
+///         let rate = state.x;
+///         let log_factorial: f64 = (1..=*count).map(|k| f64::from(k).ln()).sum();
+///         Ok(f64::from(*count) * rate.ln() - rate - log_factorial)
+///     }
+/// }
+///
+/// // Two events are more likely at rate 2 than at rate 10.
+/// let near = Counts.log_likelihood(&Vector1::new(2.0), &2)?;
+/// let far = Counts.log_likelihood(&Vector1::new(10.0), &2)?;
+/// assert!(near > far);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub trait Likelihood<X>: MeasurementModel<X> {
+    /// The scalar type of the log-likelihood, e.g. `f32` or `f64`.
+    type Scalar: RealField;
+
+    /// The log-likelihood of a measurement.
+    ///
+    /// ```math
+    /// \log p(z \mid x)
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The state $x$.
+    /// * `measurement` - The measurement $z$.
+    ///
+    /// # Returns
+    ///
+    /// $\log p(z \mid x)$; $-\infty$ for an impossible measurement.
+    ///
+    /// # Errors
+    ///
+    /// For the Gaussian blanket impl, [`FilterError::NotPositiveDefinite`] if $R$ is not
+    /// positive definite, [`FilterError::NonFinite`] if $h(x)$ or the result is NaN, and
+    /// [`FilterError::DimensionMismatch`] if a `Dyn` measurement has the wrong size.
+    ///
+    /// # Examples
+    ///
+    /// A [`GaussianMeasurement`] has a likelihood through the blanket impl:
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::model::{LinearMeasurement, Likelihood};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// // z = x + v, v ~ N(0, 1).
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0))?;
+    /// let log_likelihood = sensor.log_likelihood(&Vector1::new(0.0), &Vector1::new(0.0))?;
+    /// assert!((log_likelihood + 0.5 * (2.0 * core::f64::consts::PI).ln()).abs() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn log_likelihood(&self, state: &X, measurement: &Self::Z) -> Result<Self::Scalar, FilterError>;
+}
+
+impl<T, X, H> Likelihood<X> for H
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    H: GaussianMeasurement<X>,
+    DefaultAllocator: Allocator<X::Dim>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>,
+{
+    type Scalar = T;
+
+    /// log p(z | x) = −½ (rᵀ R⁻¹ r + log |2π R|), r = z ⊟ h(x).
+    fn log_likelihood(&self, state: &X, measurement: &H::Z) -> Result<T, FilterError> {
+        let predicted = self.observe(state);
+        let measurement_dim = predicted.tangent_dim();
+        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
+        check_dims(measurement.tangent_dim(), measurement_dim)?;
+        let measurement_noise = self.measurement_noise(state);
+        check_dims(measurement_noise.nrows(), measurement_dim)?;
+        check_dims(measurement_noise.ncols(), measurement_dim)?;
+        check_finite(measurement_noise.iter())?;
+        let residual = measurement.boxminus(&predicted);
+        check_finite(residual.iter())?;
+        let cholesky = Cholesky::new(measurement_noise).ok_or(FilterError::NotPositiveDefinite)?;
+        let mahalanobis = residual.dot(&cholesky.solve(&residual));
+        let log_2pi = T::two_pi().ln();
+        // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
+        let m_log_2pi = (0..measurement_dim).fold(T::zero(), |sum, _| sum + log_2pi.clone());
+        let half: T = nalgebra::convert(0.5);
+        let log_likelihood = -half * (mahalanobis + cholesky.ln_determinant() + m_log_2pi);
+        if log_likelihood.is_finite() {
+            Ok(log_likelihood)
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+}
+
 /// A linear-Gaussian process on $\mathbb{R}^n$: $x' = F x + B u + w$.
 ///
 /// ```math
@@ -1000,6 +1358,95 @@ where
     Ok(jacobian)
 }
 
+/// A uniform draw on $(0, 1]$ with 53 random bits, so its logarithm is always finite.
+fn uniform_open_closed<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
+    let bits = rng.next_u64() >> 11;
+    let high = u32::try_from(bits >> 32).unwrap_or(0);
+    let low = u32::try_from(bits & 0xFFFF_FFFF).unwrap_or(0);
+    // (k + 1) / 2⁵³ for k uniform on [0, 2⁵³).
+    nalgebra::convert((f64::from(high) * 4_294_967_296.0 + f64::from(low) + 1.0) / 9_007_199_254_740_992.0)
+}
+
+/// A standard normal draw $\xi \sim \mathcal{N}(0, 1)$, by Box–Muller.
+///
+/// ```math
+/// \xi = \sqrt{-2 \log u_1} \cos(2 \pi u_2), \qquad u_1, u_2 \sim \mathcal{U}(0, 1]
+/// ```
+pub(crate) fn standard_normal<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
+    let first: T = uniform_open_closed(rng);
+    let second: T = uniform_open_closed(rng);
+    let two: T = nalgebra::convert(2.0);
+    (-two * first.ln()).sqrt() * (T::two_pi() * second).cos()
+}
+
+/// A lower-triangular $L$ with $L L^\top = A$, for a symmetric positive semi-definite $A$.
+///
+/// Plain Cholesky fails on a singular $A$, and rank-deficient process noise is common (white-noise
+/// acceleration has rank one). A pivot within rounding of zero (relative to the largest diagonal
+/// entry) leaves its column of $L$ at zero instead; a clearly negative pivot is an error.
+///
+/// # Errors
+///
+/// [`FilterError::NotPositiveDefinite`] if $A$ is not positive semi-definite,
+/// [`FilterError::NonFinite`] for a NaN entry, and [`FilterError::DimensionMismatch`] if $A$ is
+/// not `dim` × `dim`.
+pub(crate) fn semidefinite_cholesky<T: RealField, N: Dim>(
+    matrix: &OMatrix<T, N, N>,
+    dim: usize,
+) -> Result<OMatrix<T, N, N>, FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    check_dims(matrix.nrows(), dim)?;
+    check_dims(matrix.ncols(), dim)?;
+    check_finite(matrix.iter())?;
+    let entry = |source: &OMatrix<T, N, N>, row: usize, column: usize| {
+        source
+            .get((row, column))
+            .cloned()
+            .ok_or_else(|| FilterError::DimensionMismatch {
+                expected: dim,
+                found: row.max(column),
+            })
+    };
+    let mut largest = T::zero();
+    for index in 0..dim {
+        largest = largest.max(entry(matrix, index, index)?.abs());
+    }
+    // 16 n ε max|Aᵢᵢ|: a few ulps of rounding per term of the pivot's sum.
+    let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
+    let tolerance = (0..dim).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
+    let (rows, columns) = matrix.shape_generic();
+    let mut factor = OMatrix::<T, N, N>::zeros_generic(rows, columns);
+    for column in 0..dim {
+        let mut pivot = entry(matrix, column, column)?;
+        for inner in 0..column {
+            let value = entry(&factor, column, inner)?;
+            pivot -= value.clone() * value;
+        }
+        if pivot < -tolerance.clone() {
+            return Err(FilterError::NotPositiveDefinite);
+        }
+        if pivot <= tolerance {
+            continue;
+        }
+        let root = pivot.sqrt();
+        if let Some(diagonal) = factor.get_mut((column, column)) {
+            *diagonal = root.clone();
+        }
+        for row in (column..dim).skip(1) {
+            let mut value = entry(matrix, row, column)?;
+            for inner in 0..column {
+                value -= entry(&factor, row, inner)? * entry(&factor, column, inner)?;
+            }
+            if let Some(below) = factor.get_mut((row, column)) {
+                *below = value / root.clone();
+            }
+        }
+    }
+    Ok(factor)
+}
+
 #[cfg(test)]
 mod tests {
     use core::f64::consts::PI;
@@ -1007,8 +1454,12 @@ mod tests {
     use nalgebra::{Matrix1, Matrix2, Matrix3, Vector1, Vector2, Vector3};
     use proptest::prelude::*;
 
+    use nalgebra::{Matrix1x2, Matrix2x1};
+    use rand_pcg::Pcg64Mcg;
+
     use super::{
-        GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
+        GaussianMeasurement, GaussianProcess, Likelihood, LinearMeasurement, LinearProcess, LinearizeMeasurement,
+        LinearizeProcess, MeasurementModel, ProcessModel, SampleProcess, TransitionDensity,
     };
     use crate::FilterError;
     use crate::manifold::Manifold;
@@ -1225,5 +1676,211 @@ mod tests {
             }
         });
         assert_eq!(result, Err(FilterError::DimensionMismatch { expected: 1, found: 2 }));
+    }
+
+    /// Sample mean and covariance of the tangent residuals `x' ⊟ f(x, u)` over many draws.
+    fn residual_moments<X, P>(
+        model: &P,
+        state: &X,
+        input: &P::Input,
+        draws: u32,
+    ) -> (nalgebra::DVector<f64>, nalgebra::DMatrix<f64>)
+    where
+        X: Manifold<Scalar = f64>,
+        P: GaussianProcess<X>,
+        nalgebra::DefaultAllocator:
+            nalgebra::allocator::Allocator<X::Dim> + nalgebra::allocator::Allocator<X::Dim, X::Dim>,
+    {
+        let mut rng = Pcg64Mcg::new(0x5EED);
+        let predicted = model.transition(state, input);
+        let dim = predicted.tangent_dim();
+        let (mut sum, mut outer) = (nalgebra::DVector::zeros(dim), nalgebra::DMatrix::zeros(dim, dim));
+        for _ in 0..draws {
+            let residual = model.sample(state, input, &mut rng).unwrap().boxminus(&predicted);
+            let residual = nalgebra::DVector::from_iterator(dim, residual.iter().copied());
+            outer += &residual * residual.transpose();
+            sum += residual;
+        }
+        let count = f64::from(draws);
+        let mean = sum / count;
+        let covariance = outer / count - &mean * mean.transpose();
+        (mean, covariance)
+    }
+
+    /// x' = x ⊞ ω Δt on SO(3), with a diagonal Q.
+    struct NoisyGyro;
+    impl ProcessModel<So3<f64, Right>> for NoisyGyro {
+        type Input = Vector3<f64>;
+    }
+    impl GaussianProcess<So3<f64, Right>> for NoisyGyro {
+        fn transition(&self, state: &So3<f64, Right>, rotation: &Vector3<f64>) -> So3<f64, Right> {
+            state.boxplus(rotation)
+        }
+        fn process_noise(&self, _x: &So3<f64, Right>, _rotation: &Vector3<f64>) -> Matrix3<f64> {
+            Matrix3::from_diagonal(&Vector3::new(0.01, 0.02, 0.04))
+        }
+    }
+
+    #[test]
+    fn gaussian_samples_have_mean_zero_and_covariance_q_on_rn() {
+        let process_noise = Matrix2::new(2.0, 0.6, 0.6, 1.0);
+        let model = LinearProcess::new(Matrix2::new(1.0, 1.0, 0.0, 1.0), Matrix2x1::zeros(), process_noise).unwrap();
+        let (mean, covariance) = residual_moments(&model, &Vector2::new(1.0, -2.0), &Vector1::zeros(), 40_000);
+        // Standard error of each moment is about √(Q/N) ≈ 0.007; allow 5σ.
+        assert!(mean.norm() < 0.04, "mean {mean}");
+        let expected = nalgebra::DMatrix::from_column_slice(2, 2, process_noise.as_slice());
+        assert!((covariance - &expected).abs().max() < 0.05, "covariance vs {expected}");
+    }
+
+    #[test]
+    fn gaussian_samples_have_mean_zero_and_covariance_q_on_so3() {
+        // Start near θ = π so the draws cross the antipodal wrap.
+        let attitude = So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.0, 0.0, PI - 0.05));
+        let (mean, covariance) = residual_moments(&NoisyGyro, &attitude, &Vector3::new(0.0, 0.0, 0.02), 40_000);
+        assert!(mean.norm() < 0.005, "mean {mean}");
+        let expected = nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_vec(vec![0.01, 0.02, 0.04]));
+        assert!((covariance - &expected).abs().max() < 0.002, "covariance vs {expected}");
+    }
+
+    #[test]
+    fn rank_deficient_process_noise_samples_along_its_range() {
+        // White-noise acceleration: Q = g gᵀ σ², rank one.
+        let gain = Vector2::new(0.5_f64, 1.0);
+        let model =
+            LinearProcess::new(Matrix2::<f64>::identity(), Matrix2x1::zeros(), gain * gain.transpose()).unwrap();
+        let mut rng = Pcg64Mcg::new(3);
+        for _ in 0..100 {
+            let draw = model.sample(&Vector2::zeros(), &Vector1::zeros(), &mut rng).unwrap();
+            // Every draw is a multiple of g.
+            assert!((draw.x - 0.5 * draw.y).abs() < 1e-12, "{draw}");
+        }
+    }
+
+    #[test]
+    fn sampling_is_reproducible_from_a_seed() {
+        let model = LinearProcess::new(Matrix2::<f64>::identity(), Matrix2x1::zeros(), Matrix2::identity()).unwrap();
+        let draws = |seed| {
+            let mut rng = Pcg64Mcg::new(seed);
+            (0..10)
+                .map(|_| model.sample(&Vector2::zeros(), &Vector1::zeros(), &mut rng).unwrap())
+                .collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(draws(11), draws(11));
+        assert_ne!(draws(11), draws(12));
+    }
+
+    #[test]
+    fn indefinite_or_nan_process_noise_is_an_error() {
+        let mut rng = Pcg64Mcg::new(1);
+        let indefinite = LinearProcess::new(
+            Matrix2::identity(),
+            Matrix2x1::zeros(),
+            Matrix2::new(1.0, 0.0, 0.0, -1.0),
+        )
+        .unwrap();
+        assert_eq!(
+            indefinite.sample(&Vector2::zeros(), &Vector1::zeros(), &mut rng),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(
+            Broken.sample(&Vector1::new(2.0), &(), &mut rng),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    #[test]
+    fn semidefinite_cholesky_reconstructs() {
+        let factor = Matrix3::new(2.0, 0.0, 0.0, 0.5, 1.0, 0.0, -1.0, 0.3, 0.7);
+        let matrix = factor * factor.transpose();
+        let recovered = super::semidefinite_cholesky(&matrix, 3).unwrap();
+        assert!((recovered * recovered.transpose() - matrix).norm() < 1e-12);
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix1::new(f64::NAN), 1),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix1::new(1.0), 2),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 1 })
+        );
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix1::new(0.0), 1),
+            Ok(Matrix1::new(0.0))
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn gaussian_likelihood_matches_density(
+            x in prop::array::uniform2(-3.0..3.0_f64),
+            z in prop::array::uniform2(-3.0..3.0_f64),
+            factor in prop::array::uniform4(-1.0..1.0_f64),
+        ) {
+            let factor = Matrix2::from_column_slice(&factor);
+            let measurement_noise = factor * factor.transpose() + Matrix2::identity() * 0.1;
+            let sensor = LinearMeasurement::new(Matrix2::new(1.0, 0.5, 0.0, 2.0), measurement_noise)?;
+            let (state, measurement) = (Vector2::from(x), Vector2::from(z));
+            let residual = measurement - sensor.observation_matrix() * state;
+            let expected = -0.5
+                * ((residual.transpose() * measurement_noise.try_inverse().unwrap() * residual).x
+                    + (measurement_noise * 2.0 * PI).determinant().ln());
+            prop_assert!((sensor.log_likelihood(&state, &measurement)? - expected).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn gaussian_likelihood_errors() {
+        let indefinite = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(-1.0)).unwrap();
+        assert_eq!(
+            indefinite.log_likelihood(&Vector2::zeros(), &Vector1::new(0.0)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(
+            Broken.log_likelihood(&Vector1::new(-1.0), &Vector1::new(0.0)),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn gaussian_likelihood_checks_dyn_measurement_length() {
+        use nalgebra::{DMatrix, DVector};
+        let sensor = LinearMeasurement::new(DMatrix::<f64>::identity(2, 2), DMatrix::identity(2, 2)).unwrap();
+        assert_eq!(
+            sensor.log_likelihood(&DVector::zeros(2), &DVector::zeros(3)),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
+        );
+    }
+
+    #[test]
+    fn non_gaussian_models_implement_the_capabilities_directly() {
+        /// Two cells; stays with probability 0.9.
+        struct Sticky;
+        impl ProcessModel<usize> for Sticky {
+            type Input = ();
+        }
+        impl TransitionDensity<usize> for Sticky {
+            type Scalar = f64;
+            fn log_transition(&self, next: &usize, state: &usize, _input: &()) -> Result<f64, FilterError> {
+                Ok(if next == state { 0.9_f64.ln() } else { 0.1_f64.ln() })
+            }
+        }
+        impl MeasurementModel<usize> for Sticky {
+            type Z = bool;
+        }
+        impl Likelihood<usize> for Sticky {
+            type Scalar = f64;
+            fn log_likelihood(&self, state: &usize, lit: &bool) -> Result<f64, FilterError> {
+                Ok(if (*state == 1) == *lit {
+                    0.8_f64.ln()
+                } else {
+                    0.2_f64.ln()
+                })
+            }
+        }
+        let total: f64 = (0..2)
+            .map(|next| Sticky.log_transition(&next, &1, &()).unwrap().exp())
+            .sum();
+        assert!((total - 1.0).abs() < 1e-12);
+        assert_eq!(Sticky.log_likelihood(&1, &true), Ok(0.8_f64.ln()));
     }
 }
