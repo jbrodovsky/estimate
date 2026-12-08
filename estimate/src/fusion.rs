@@ -7,6 +7,11 @@
 //! - [`Rollback`] — exact and general: a fixed-capacity history of $(t, \text{filter}, \text{step})$;
 //!   a late measurement restores the snapshot before it, is applied, and every later step is
 //!   replayed. Memory is $O(N \cdot \text{filter})$, which is large for a particle filter.
+//! - [`DelayedHorizon`] — cheap and approximate: the filter runs a fixed `D` steps behind the
+//!   present, so measurements up to `D` steps late arrive on time for it, and an output predictor
+//!   ([`PropagateEstimate`]) carries a point estimate to the present with a complementary
+//!   correction. Memory is $O(D)$ inputs and states, no filter snapshots, and each step costs the
+//!   same.
 //! - [`Models`] — what a wrapper replays: how to predict and update the inner filter. Inputs and
 //!   measurements are user types (usually enums over sensors), so replay stays static dispatch.
 //!
@@ -77,7 +82,11 @@
 use core::cmp::Ordering;
 
 use crate::FilterError;
+use nalgebra::allocator::Allocator;
+use nalgebra::{ComplexField, DefaultAllocator};
+
 use crate::filter::{Estimate, Filter};
+use crate::manifold::Manifold;
 
 /// How a fusion wrapper predicts and updates its inner filter.
 ///
@@ -231,7 +240,7 @@ struct Entry<F, I, Z, Time> {
 
 /// The ring of stored steps.
 type History<F, M, Time, const N: usize> =
-    [Option<Entry<F, <M as Models<F>>::Input, <M as Models<F>>::Measurement, Time>>; N];
+    Ring<Entry<F, <M as Models<F>>::Input, <M as Models<F>>::Measurement, Time>, N>;
 
 /// Rollback for delayed and out-of-sequence measurements around any filter.
 ///
@@ -301,8 +310,6 @@ pub struct Rollback<F, M: Models<F>, Time, const N: usize> {
     time: Time,
     horizon: Time,
     history: History<F, M, Time, N>,
-    start: usize,
-    len: usize,
 }
 
 impl<F, M, Time, const N: usize> Rollback<F, M, Time, N>
@@ -345,9 +352,7 @@ where
             models,
             time,
             horizon: time,
-            history: core::array::from_fn(|_| None),
-            start: 0,
-            len: 0,
+            history: Ring::new(),
         }
     }
 
@@ -611,7 +616,7 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn len(&self) -> usize {
-        self.len
+        self.history.len()
     }
 
     /// Whether the history is empty.
@@ -636,65 +641,35 @@ where
     /// assert!(rollback.is_empty());
     /// ```
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.history.len() == 0
     }
 
     /// The stored entries, oldest first.
     fn entries(&self) -> impl Iterator<Item = &Entry<F, M::Input, M::Measurement, Time>> {
-        (0..self.len).filter_map(|logical| {
-            ring_slot(self.start, logical, N)
-                .and_then(|slot| self.history.get(slot))
-                .and_then(Option::as_ref)
-        })
+        self.history.iter()
     }
 
     /// Appends an entry, dropping the oldest when full.
     fn push(&mut self, entry: Entry<F, M::Input, M::Measurement, Time>) {
-        if self.len >= N {
-            self.evict_oldest();
-        }
-        match ring_slot(self.start, self.len, N).and_then(|slot| self.history.get_mut(slot)) {
-            Some(cell) => {
-                *cell = Some(entry);
-                self.len = self.len.saturating_add(1);
-            }
-            // N = 0: nothing is kept, and the horizon follows the filter.
-            None => self.horizon = entry.time,
-        }
-    }
-
-    /// Drops the oldest entry; the horizon moves to its time.
-    fn evict_oldest(&mut self) {
-        if let Some(oldest) = ring_slot(self.start, 0, N).and_then(|slot| self.history.get_mut(slot)) {
-            if let Some(entry) = oldest.take() {
-                self.horizon = entry.time;
-            }
-            self.start = ring_slot(self.start, 1, N).unwrap_or(0);
-            self.len = self.len.saturating_sub(1);
+        if let Some(dropped) = self.history.push_back(entry) {
+            self.horizon = dropped.time;
         }
     }
 
     /// Applies a measurement at `position` in the history and replays every later step.
     fn replay(&mut self, position: usize, measurement: M::Measurement, time: Time) -> Result<(), FilterError> {
-        let Some(origin) = self.entry(position).map(|entry| entry.before.clone()) else {
+        let Some(origin) = self.history.get(position).map(|entry| entry.before.clone()) else {
             // Not reachable: a time before the current one has a stored step after it.
             return Err(FilterError::UnalignedTime);
         };
         let mut filter = origin.clone();
         self.models.update(&mut filter, &measurement)?;
-        for index in position..self.len {
-            let Some(slot) = ring_slot(self.start, index, N) else {
-                continue;
-            };
-            let Some(entry) = self.history.get_mut(slot).and_then(Option::as_mut) else {
+        for index in position..self.history.len() {
+            let Some(entry) = self.history.get_mut(index) else {
                 continue;
             };
             entry.before = filter.clone();
-            let result = match &entry.step {
-                Step::Predict(input) => self.models.predict(&mut filter, input),
-                Step::Update(stored) => self.models.update(&mut filter, stored),
-            };
-            if let Err(error) = result {
+            if let Err(error) = apply(&self.models, &mut filter, &entry.step) {
                 self.restore(position, index, origin);
                 return Err(error);
             }
@@ -716,19 +691,13 @@ where
     fn restore(&mut self, first: usize, last: usize, origin: F) {
         let mut filter = origin;
         for index in first..=last {
-            let Some(entry) = ring_slot(self.start, index, N)
-                .and_then(|slot| self.history.get_mut(slot))
-                .and_then(Option::as_mut)
-            else {
+            let Some(entry) = self.history.get_mut(index) else {
                 continue;
             };
             entry.before = filter.clone();
             if index < last {
                 // These steps succeeded on this same filter before; `Models` is deterministic.
-                let _ = match &entry.step {
-                    Step::Predict(input) => self.models.predict(&mut filter, input),
-                    Step::Update(stored) => self.models.update(&mut filter, stored),
-                };
+                let _ = apply(&self.models, &mut filter, &entry.step);
             }
         }
     }
@@ -736,40 +705,124 @@ where
     /// Inserts an entry at a logical position, dropping the oldest when full.
     fn insert(&mut self, position: usize, entry: Entry<F, M::Input, M::Measurement, Time>) {
         let mut position = position;
-        if self.len >= N {
+        if self.history.is_full() {
             if position == 0 {
                 // The new entry would be the oldest: its effect is already in every later
                 // snapshot, so the horizon moves to its time and it is not kept.
                 self.horizon = entry.time;
                 return;
             }
-            self.evict_oldest();
+            if let Some(dropped) = self.history.pop_front() {
+                self.horizon = dropped.time;
+            }
             position = position.saturating_sub(1);
         }
-        let end = self.len;
+        let end = self.history.len();
         self.push(entry);
         // Swap it down from the end to `position`.
         for index in (position..end).rev() {
-            if let (Some(lower), Some(upper)) = (
-                ring_slot(self.start, index, N),
-                ring_slot(self.start, index.saturating_add(1), N),
-            ) {
-                self.history.swap(lower, upper);
-            }
+            self.history.swap(index, index.saturating_add(1));
         }
-    }
-
-    /// The entry at a logical position (0 is the oldest).
-    fn entry(&self, logical: usize) -> Option<&Entry<F, M::Input, M::Measurement, Time>> {
-        ring_slot(self.start, logical, N)
-            .and_then(|slot| self.history.get(slot))
-            .and_then(Option::as_ref)
     }
 }
 
-/// The array slot of a logical ring position, or `None` for an empty ring.
-fn ring_slot(start: usize, logical: usize, capacity: usize) -> Option<usize> {
-    start.checked_add(logical)?.checked_rem(capacity)
+/// Applies one stored step to a filter.
+fn apply<F, M: Models<F>>(
+    models: &M,
+    filter: &mut F,
+    step: &Step<M::Input, M::Measurement>,
+) -> Result<(), FilterError> {
+    match step {
+        Step::Predict(input) => models.predict(filter, input),
+        Step::Update(measurement) => models.update(filter, measurement),
+    }
+}
+
+/// A fixed-capacity ring buffer: `N` slots, oldest first, no allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ring<E, const N: usize> {
+    slots: [Option<E>; N],
+    start: usize,
+    len: usize,
+}
+
+impl<E, const N: usize> Ring<E, N> {
+    fn new() -> Self {
+        Self {
+            slots: core::array::from_fn(|_| None),
+            start: 0,
+            len: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn is_full(&self) -> bool {
+        self.len >= N
+    }
+
+    /// The array slot of a logical position, or `None` for an empty ring.
+    fn slot(&self, logical: usize) -> Option<usize> {
+        self.start.checked_add(logical)?.checked_rem(N)
+    }
+
+    fn get(&self, logical: usize) -> Option<&E> {
+        if logical >= self.len {
+            return None;
+        }
+        self.slots.get(self.slot(logical)?)?.as_ref()
+    }
+
+    fn get_mut(&mut self, logical: usize) -> Option<&mut E> {
+        if logical >= self.len {
+            return None;
+        }
+        let slot = self.slot(logical)?;
+        self.slots.get_mut(slot)?.as_mut()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &E> {
+        (0..self.len).filter_map(|logical| self.get(logical))
+    }
+
+    /// Appends at the back; when full, the oldest entry is removed and returned (with `N = 0`,
+    /// the new entry itself).
+    fn push_back(&mut self, entry: E) -> Option<E> {
+        let dropped = if self.is_full() { self.pop_front() } else { None };
+        match self.slot(self.len) {
+            Some(slot) => {
+                if let Some(cell) = self.slots.get_mut(slot) {
+                    *cell = Some(entry);
+                    self.len = self.len.saturating_add(1);
+                }
+                dropped
+            }
+            None => Some(entry),
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<E> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = self.slot(0)?;
+        let entry = self.slots.get_mut(slot)?.take();
+        self.start = self.slot(1).unwrap_or(0);
+        self.len = self.len.saturating_sub(1);
+        entry
+    }
+
+    /// Swaps two logical positions; out-of-range positions are ignored.
+    fn swap(&mut self, first: usize, second: usize) {
+        if first < self.len
+            && second < self.len
+            && let (Some(first), Some(second)) = (self.slot(first), self.slot(second))
+        {
+            self.slots.swap(first, second);
+        }
+    }
 }
 
 impl<F, M, Time, const N: usize> Clone for Rollback<F, M, Time, N>
@@ -787,8 +840,6 @@ where
             time: self.time.clone(),
             horizon: self.horizon.clone(),
             history: self.history.clone(),
-            start: self.start,
-            len: self.len,
         }
     }
 }
@@ -809,8 +860,6 @@ where
             .field("time", &self.time)
             .field("horizon", &self.horizon)
             .field("history", &self.history)
-            .field("start", &self.start)
-            .field("len", &self.len)
             .finish()
     }
 }
@@ -829,8 +878,6 @@ where
             && self.time == other.time
             && self.horizon == other.horizon
             && self.history == other.history
-            && self.start == other.start
-            && self.len == other.len
     }
 }
 
@@ -857,6 +904,867 @@ where
     /// The inner filter's estimate.
     fn estimate(&self) -> Result<F::State, FilterError> {
         self.filter.estimate()
+    }
+}
+
+/// How a delayed-horizon estimator propagates its present-time estimate.
+///
+/// The output predictor runs at the present with the newest inputs, on a point estimate only (no
+/// covariance): $\hat x \leftarrow f(\hat x, u)$, the process model's mean.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::filter::{Predict, Update};
+/// use estimate::fusion::{Models, PropagateEstimate};
+/// use estimate::gaussian::Kf;
+/// use estimate::model::{GaussianProcess, LinearMeasurement, LinearProcess};
+/// use estimate::nalgebra::{U1, U2, Vector1, Vector2};
+///
+/// struct Tracking {
+///     motion: LinearProcess<f64, U2, U1>,
+///     position: LinearMeasurement<f64, U1, U2>,
+/// }
+///
+/// impl Models<Kf<Vector2<f64>>> for Tracking {
+///     type Input = f64;
+///     type Measurement = f64;
+///     fn predict(&self, filter: &mut Kf<Vector2<f64>>, acceleration: &f64) -> Result<(), FilterError> {
+///         filter.predict(&self.motion, &Vector1::new(*acceleration))
+///     }
+///     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<(), FilterError> {
+///         filter.update(&self.position, &Vector1::new(*position)).map(|_| ())
+///     }
+/// }
+///
+/// impl PropagateEstimate<Kf<Vector2<f64>>> for Tracking {
+///     fn propagate(&self, state: &Vector2<f64>, acceleration: &f64) -> Result<Vector2<f64>, FilterError> {
+///         Ok(self.motion.transition(state, &Vector1::new(*acceleration)))
+///     }
+/// }
+/// ```
+pub trait PropagateEstimate<F: Filter>: Models<F> {
+    /// The state one step later, $f(\hat x, u)$.
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The present estimate $\hat x$.
+    /// * `input` - The step's input $u$.
+    ///
+    /// # Returns
+    ///
+    /// $f(\hat x, u)$.
+    ///
+    /// # Errors
+    ///
+    /// Any [`FilterError`], for example [`FilterError::NonFinite`] for a model that overflows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::fusion::{Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::Vector1;
+    /// /// Drifts by the input.
+    /// struct Drift;
+    /// # impl Models<Kf<Vector1<f64>>> for Drift {
+    /// #     type Input = f64;
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &f64) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// impl PropagateEstimate<Kf<Vector1<f64>>> for Drift {
+    ///     fn propagate(&self, state: &Vector1<f64>, drift: &f64) -> Result<Vector1<f64>, FilterError> {
+    ///         Ok(state.add_scalar(*drift))
+    ///     }
+    /// }
+    /// assert_eq!(Drift.propagate(&Vector1::new(1.0), &0.5)?, Vector1::new(1.5));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn propagate(&self, state: &F::State, input: &Self::Input) -> Result<F::State, FilterError>;
+}
+
+/// What one [`DelayedHorizon::step`] did.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::fusion::StepReport;
+///
+/// let report = StepReport::default();
+/// assert_eq!((report.fused, report.rejected, report.advanced), (0, 0, false));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepReport {
+    /// Whether the delayed filter advanced (it waits until `D` inputs are buffered).
+    pub advanced: bool,
+    /// Buffered measurements fused into the delayed filter.
+    pub fused: usize,
+    /// Buffered measurements the delayed filter rejected (gated or failed); they are dropped.
+    pub rejected: usize,
+}
+
+/// An input waiting for the delayed filter, with the output predictor's state at its time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pending<Time, I, X> {
+    time: Time,
+    input: I,
+    output: X,
+}
+
+/// A buffered measurement, with its arrival order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Buffered<Time, Z> {
+    arrival: u64,
+    time: Time,
+    measurement: Z,
+}
+
+/// A delayed-horizon estimator: the filter runs `D` steps behind, an output predictor runs ahead.
+///
+/// This is the approach of PX4's EKF2.
+///
+/// Each [`step`](Self::step) buffers the newest input. Once `D` inputs are waiting, the oldest is
+/// applied to the inner (delayed) filter, followed by every buffered measurement stamped at that
+/// step's time, so a measurement up to `D` steps late arrives "on time" for the delayed filter.
+/// Meanwhile the output predictor propagates a point estimate at the present with the newest
+/// inputs, $\hat x_{\text{out}} \leftarrow f(\hat x_{\text{out}}, u)$
+/// ([`PropagateEstimate`]), and is pulled toward the delayed filter with a complementary
+/// correction each time that filter changes:
+///
+/// ```math
+/// e = \hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d), \qquad
+/// \hat x_{\text{out}}(s) \leftarrow \hat x_{\text{out}}(s) \boxplus \tau e
+/// \quad \text{for every stored } s \in [t - d, t]
+/// ```
+///
+/// where $\hat x_{\text{out}}(t - d)$ is the output predictor's own value at the delayed filter's
+/// time, kept in the input buffer, and $\tau \in (0, 1]$ is
+/// [`correction_gain`](Self::correction_gain). With $\tau = 1$ the output state at the delayed
+/// time snaps to the delayed estimate; smaller values smooth the jumps a measurement causes.
+///
+/// - **Against [`Rollback`].** Memory is $O(D \cdot (\text{input} + \text{state}) + K \cdot
+///   \text{measurement})$ with no filter snapshots, and each step costs one predict plus the
+///   measurements due, never a replay. But the present estimate is approximate (mean propagation
+///   and a correction, no covariance), there is one fixed delay (a measurement more than `D`
+///   steps late is rejected; a measurement on time waits `D` steps anyway), and it needs a
+///   [`PropagateEstimate`] model.
+/// - **Measurements** go in a `K`-slot buffer until the delayed filter reaches their time; one
+///   stamped at the delayed filter's current time is fused at once. A rejected buffered
+///   measurement is dropped and counted in the [`StepReport`].
+/// - **Errors.** On `Err` from [`step`](Self::step) or [`measure`](Self::measure), the estimator
+///   is unchanged.
+///
+/// # Examples
+///
+/// A position fix that arrives two steps late, with `D = 2`:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::Dense;
+/// use estimate::filter::{Filter, Predict, Update};
+/// use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+/// use estimate::gaussian::Kf;
+/// use estimate::model::{GaussianProcess, LinearMeasurement, LinearProcess};
+/// use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, U1, U2, Vector1, Vector2};
+///
+/// struct Tracking {
+///     motion: LinearProcess<f64, U2, U1>,
+///     position: LinearMeasurement<f64, U1, U2>,
+/// }
+/// impl Models<Kf<Vector2<f64>>> for Tracking {
+///     type Input = ();
+///     type Measurement = f64;
+///     fn predict(&self, filter: &mut Kf<Vector2<f64>>, _input: &()) -> Result<(), FilterError> {
+///         filter.predict(&self.motion, &Vector1::zeros())
+///     }
+///     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<(), FilterError> {
+///         filter.update(&self.position, &Vector1::new(*position)).map(|_| ())
+///     }
+/// }
+/// impl PropagateEstimate<Kf<Vector2<f64>>> for Tracking {
+///     fn propagate(&self, state: &Vector2<f64>, _input: &()) -> Result<Vector2<f64>, FilterError> {
+///         Ok(self.motion.transition(state, &Vector1::zeros()))
+///     }
+/// }
+///
+/// let models = Tracking {
+///     motion: LinearProcess::new(Matrix2::new(1.0, 1.0, 0.0, 1.0), Matrix2x1::zeros(), Matrix2::identity() * 0.01)?,
+///     position: LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5))?,
+/// };
+/// let start = Kf::new(Vector2::new(0.0, 1.0), Dense::new(Matrix2::identity())?)?;
+/// let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(start, models, 0)?;
+///
+/// estimator.step((), 1)?;
+/// estimator.step((), 2)?;
+/// estimator.measure(0.9, 1)?; // taken at t = 1, arrives at t = 2: buffered
+/// let report = estimator.step((), 3)?; // the delayed filter reaches t = 1 and fuses it
+/// assert_eq!((report.advanced, report.fused), (true, 1));
+/// assert_eq!((estimator.delayed_time(), estimator.time()), (1, 3));
+/// assert!((estimator.output().x - 3.0).abs() < 0.2);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub struct DelayedHorizon<F, M, Time, const D: usize, const K: usize>
+where
+    F: Filter,
+    F::State: Manifold,
+    M: Models<F>,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    filter: F,
+    models: M,
+    time: Time,
+    delayed_time: Time,
+    output: F::State,
+    delayed_output: F::State,
+    correction_gain: <F::State as Manifold>::Scalar,
+    inputs: Ring<Pending<Time, M::Input, F::State>, D>,
+    measurements: [Option<Buffered<Time, M::Measurement>>; K],
+    arrivals: u64,
+}
+
+impl<F, M, Time, const D: usize, const K: usize> DelayedHorizon<F, M, Time, D, K>
+where
+    F: Estimate,
+    F::State: Manifold,
+    M: PropagateEstimate<F>,
+    Time: PartialOrd + Copy,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    /// A delayed-horizon estimator around a filter at a start time.
+    ///
+    /// The buffers start empty and the correction gain at 1.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The inner filter, at `time`.
+    /// * `models` - How to predict, update and propagate the estimate.
+    /// * `time` - The start time, for both the present and the delayed filter.
+    ///
+    /// # Returns
+    ///
+    /// The estimator, with the output predictor at the filter's estimate.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the filter's [`Estimate::estimate`] returns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let estimator = DelayedHorizon::<_, _, f64, 3, 8>::new(start, Still, 0.0)?;
+    /// assert_eq!(*estimator.output(), Vector1::new(2.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(filter: F, models: M, time: Time) -> Result<Self, FilterError> {
+        let output = filter.estimate()?;
+        Ok(Self {
+            filter,
+            models,
+            time,
+            delayed_time: time,
+            delayed_output: output.clone(),
+            output,
+            correction_gain: nalgebra::one(),
+            inputs: Ring::new(),
+            measurements: core::array::from_fn(|_| None),
+            arrivals: 0,
+        })
+    }
+
+    /// The same estimator with a different correction gain $\tau$.
+    ///
+    /// # Arguments
+    ///
+    /// * `correction_gain` - $\tau \in (0, 1]$: the fraction of the error removed per correction.
+    ///
+    /// # Returns
+    ///
+    /// The estimator.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] unless $0 < \tau \le 1$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let estimator = DelayedHorizon::<_, _, f64, 3, 8>::new(start, Still, 0.0)?.with_correction_gain(0.2)?;
+    /// assert_eq!(estimator.correction_gain(), 0.2);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn with_correction_gain(
+        mut self,
+        correction_gain: <F::State as Manifold>::Scalar,
+    ) -> Result<Self, FilterError> {
+        let zero: <F::State as Manifold>::Scalar = nalgebra::zero();
+        let one = nalgebra::one();
+        if correction_gain > zero && correction_gain <= one {
+            self.correction_gain = correction_gain;
+            Ok(self)
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+
+    /// Advances the present by one step.
+    ///
+    /// The output predictor propagates with `input`, and the input is buffered. When `D` inputs
+    /// were already waiting, the oldest is applied to the delayed filter, then every buffered
+    /// measurement stamped at its time, then the output is corrected.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The newest input $u$.
+    /// * `time` - The present time it reaches, at or after [`time`](Self::time).
+    ///
+    /// # Returns
+    ///
+    /// A [`StepReport`]: whether the delayed filter advanced, and how many measurements it fused
+    /// or rejected.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::UnalignedTime`] if `time` is before the present (or unordered), and whatever
+    /// the output propagation or the delayed filter's predict returns. The estimator is then
+    /// unchanged. Rejected measurements are not errors.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Drift;
+    /// # impl Models<Kf<Vector1<f64>>> for Drift {
+    /// #     type Input = f64;
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &f64) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Drift {
+    /// #     fn propagate(&self, state: &Vector1<f64>, drift: &f64) -> Result<Vector1<f64>, FilterError> { Ok(state.add_scalar(*drift)) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 1, 4>::new(start, Drift, 0)?;
+    /// assert!(!estimator.step(1.0, 1)?.advanced); // buffered
+    /// assert!(estimator.step(1.0, 2)?.advanced); // the delayed filter reaches t = 1
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn step(&mut self, input: M::Input, time: Time) -> Result<StepReport, FilterError> {
+        if !matches!(time.partial_cmp(&self.time), Some(Ordering::Greater | Ordering::Equal)) {
+            return Err(FilterError::UnalignedTime);
+        }
+        let output = self.models.propagate(&self.output, &input)?;
+        let pending = Pending {
+            time,
+            input,
+            output: output.clone(),
+        };
+        // The step the delayed filter takes now, if any: the oldest buffered one (or this one
+        // when D = 0).
+        let due = if self.inputs.is_full() {
+            let oldest = self.inputs.get(0).unwrap_or(&pending);
+            self.models.predict(&mut self.filter, &oldest.input)?;
+            self.inputs.push_back(pending)
+        } else {
+            let _ = self.inputs.push_back(pending);
+            None
+        };
+        self.output = output;
+        self.time = time;
+        let Some(due) = due else {
+            return Ok(StepReport::default());
+        };
+        self.delayed_time = due.time;
+        self.delayed_output = due.output;
+        let (fused, rejected) = self.fuse_due();
+        self.correct();
+        Ok(StepReport {
+            advanced: true,
+            fused,
+            rejected,
+        })
+    }
+
+    /// Takes a measurement stamped at a past or present step.
+    ///
+    /// Stamped at the delayed filter's time, it is fused at once and the output corrected; later,
+    /// it is buffered until the delayed filter gets there.
+    ///
+    /// # Arguments
+    ///
+    /// * `measurement` - The measurement.
+    /// * `time` - When it was taken: the [`delayed_time`](Self::delayed_time) or the time of a
+    ///   buffered step.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once it is fused or buffered.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::OutsideHorizon`] if `time` is before the delayed filter's (more than `D`
+    /// steps late), [`FilterError::UnalignedTime`] if it falls between step times or after the
+    /// present, [`FilterError::BufferFull`] when all `K` measurement slots are taken, and whatever
+    /// the delayed filter's update returns for an immediate fusion. The estimator is then
+    /// unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 1, 1>::new(start, Still, 0)?;
+    /// estimator.step((), 1)?;
+    /// estimator.measure((), 1)?; // buffered for t = 1
+    /// assert_eq!(estimator.measure((), 1), Err(FilterError::BufferFull));
+    /// assert_eq!(estimator.measure((), 2), Err(FilterError::UnalignedTime)); // the future
+    /// estimator.step((), 2)?;
+    /// assert_eq!(estimator.measure((), 0), Err(FilterError::OutsideHorizon));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn measure(&mut self, measurement: M::Measurement, time: Time) -> Result<(), FilterError> {
+        match time.partial_cmp(&self.delayed_time) {
+            Some(Ordering::Less) => return Err(FilterError::OutsideHorizon),
+            Some(Ordering::Equal) => {
+                self.models.update(&mut self.filter, &measurement)?;
+                self.correct();
+                return Ok(());
+            }
+            Some(Ordering::Greater) => {}
+            None => return Err(FilterError::UnalignedTime),
+        }
+        if !self
+            .inputs
+            .iter()
+            .any(|pending| pending.time.partial_cmp(&time) == Some(Ordering::Equal))
+        {
+            return Err(FilterError::UnalignedTime);
+        }
+        let arrival = self.arrivals;
+        let cell = self
+            .measurements
+            .iter_mut()
+            .find(|cell| cell.is_none())
+            .ok_or(FilterError::BufferFull)?;
+        *cell = Some(Buffered {
+            arrival,
+            time,
+            measurement,
+        });
+        self.arrivals = arrival.wrapping_add(1);
+        Ok(())
+    }
+
+    /// The inner filter, at [`delayed_time`](Self::delayed_time).
+    ///
+    /// # Returns
+    ///
+    /// The delayed filter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Filter;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let estimator = DelayedHorizon::<_, _, f64, 3, 8>::new(start, Still, 0.0)?;
+    /// assert_eq!(*estimator.filter().belief().mean(), Vector1::new(2.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn filter(&self) -> &F {
+        &self.filter
+    }
+
+    /// The models.
+    ///
+    /// # Returns
+    ///
+    /// The models the estimator predicts, updates and propagates with.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// struct Still(u8);
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let estimator = DelayedHorizon::<_, _, f64, 3, 8>::new(start, Still(7), 0.0)?;
+    /// assert_eq!(estimator.models().0, 7);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn models(&self) -> &M {
+        &self.models
+    }
+
+    /// The output predictor's estimate at the present, [`time`](Self::time).
+    ///
+    /// # Returns
+    ///
+    /// $\hat x_{\text{out}}(t)$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Drift;
+    /// # impl Models<Kf<Vector1<f64>>> for Drift {
+    /// #     type Input = f64;
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &f64) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Drift {
+    /// #     fn propagate(&self, state: &Vector1<f64>, drift: &f64) -> Result<Vector1<f64>, FilterError> { Ok(state.add_scalar(*drift)) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 4, 4>::new(start, Drift, 0)?;
+    /// estimator.step(0.5, 1)?;
+    /// assert_eq!(*estimator.output(), Vector1::new(0.5));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn output(&self) -> &F::State {
+        &self.output
+    }
+
+    /// The present time.
+    ///
+    /// # Returns
+    ///
+    /// The time of the latest [`step`](Self::step).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, f64, 3, 8>::new(start, Still, 0.0)?;
+    /// estimator.step((), 0.1)?;
+    /// assert_eq!(estimator.time(), 0.1);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn time(&self) -> Time {
+        self.time
+    }
+
+    /// The delayed filter's time, `D` steps behind the present once the buffer has filled.
+    ///
+    /// # Returns
+    ///
+    /// The time of the delayed filter, and the oldest time a measurement can still carry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 2, 8>::new(start, Still, 0)?;
+    /// for time in 1..=5 {
+    ///     estimator.step((), time)?;
+    /// }
+    /// assert_eq!(estimator.delayed_time(), 3);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn delayed_time(&self) -> Time {
+        self.delayed_time
+    }
+
+    /// The correction gain $\tau$.
+    ///
+    /// # Returns
+    ///
+    /// $\tau \in (0, 1]$; 1 unless set with [`with_correction_gain`](Self::with_correction_gain).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Still;
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let estimator = DelayedHorizon::<_, _, f64, 3, 8>::new(start, Still, 0.0)?;
+    /// assert_eq!(estimator.correction_gain(), 1.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn correction_gain(&self) -> <F::State as Manifold>::Scalar {
+        self.correction_gain.clone()
+    }
+
+    /// Fuses every buffered measurement stamped at the delayed time, in arrival order.
+    fn fuse_due(&mut self) -> (usize, usize) {
+        let (mut fused, mut rejected) = (0_usize, 0_usize);
+        loop {
+            let delayed_time = self.delayed_time;
+            let next = self
+                .measurements
+                .iter_mut()
+                .filter(|cell| {
+                    cell.as_ref()
+                        .is_some_and(|buffered| buffered.time.partial_cmp(&delayed_time) != Some(Ordering::Greater))
+                })
+                .min_by_key(|cell| cell.as_ref().map_or(u64::MAX, |buffered| buffered.arrival));
+            let Some(buffered) = next.and_then(Option::take) else {
+                break;
+            };
+            // A measurement left behind by an earlier step (none should be) is dropped as late.
+            if buffered.time.partial_cmp(&delayed_time) == Some(Ordering::Equal)
+                && self.models.update(&mut self.filter, &buffered.measurement).is_ok()
+            {
+                fused = fused.saturating_add(1);
+            } else {
+                rejected = rejected.saturating_add(1);
+            }
+        }
+        (fused, rejected)
+    }
+
+    /// Pulls the output predictor toward the delayed estimate: every stored output state moves by
+    /// $\tau (\hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d))$.
+    fn correct(&mut self) {
+        let Ok(delayed) = self.filter.estimate() else {
+            return;
+        };
+        if delayed.tangent_dim() != self.delayed_output.tangent_dim() {
+            return;
+        }
+        let correction = delayed.boxminus(&self.delayed_output) * self.correction_gain.clone();
+        if !correction.iter().all(ComplexField::is_finite) {
+            return;
+        }
+        self.delayed_output = self.delayed_output.boxplus(&correction);
+        self.output = self.output.boxplus(&correction);
+        for index in 0..self.inputs.len() {
+            if let Some(pending) = self.inputs.get_mut(index) {
+                pending.output = pending.output.boxplus(&correction);
+            }
+        }
+    }
+}
+
+impl<F, M, Time, const D: usize, const K: usize> Clone for DelayedHorizon<F, M, Time, D, K>
+where
+    F: Filter + Clone,
+    F::State: Manifold,
+    M: Models<F> + Clone,
+    M::Input: Clone,
+    M::Measurement: Clone,
+    Time: Clone,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    fn clone(&self) -> Self {
+        Self {
+            filter: self.filter.clone(),
+            models: self.models.clone(),
+            time: self.time.clone(),
+            delayed_time: self.delayed_time.clone(),
+            output: self.output.clone(),
+            delayed_output: self.delayed_output.clone(),
+            correction_gain: self.correction_gain.clone(),
+            inputs: self.inputs.clone(),
+            measurements: self.measurements.clone(),
+            arrivals: self.arrivals,
+        }
+    }
+}
+
+impl<F, M, Time, const D: usize, const K: usize> core::fmt::Debug for DelayedHorizon<F, M, Time, D, K>
+where
+    F: Filter + core::fmt::Debug,
+    F::State: Manifold + core::fmt::Debug,
+    M: Models<F> + core::fmt::Debug,
+    M::Input: core::fmt::Debug,
+    M::Measurement: core::fmt::Debug,
+    Time: core::fmt::Debug,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DelayedHorizon")
+            .field("filter", &self.filter)
+            .field("models", &self.models)
+            .field("time", &self.time)
+            .field("delayed_time", &self.delayed_time)
+            .field("output", &self.output)
+            .field("delayed_output", &self.delayed_output)
+            .field("correction_gain", &self.correction_gain)
+            .field("inputs", &self.inputs)
+            .field("measurements", &self.measurements)
+            .field("arrivals", &self.arrivals)
+            .finish()
+    }
+}
+
+impl<F, M, Time, const D: usize, const K: usize> PartialEq for DelayedHorizon<F, M, Time, D, K>
+where
+    F: Filter + PartialEq,
+    F::State: Manifold + PartialEq,
+    M: Models<F> + PartialEq,
+    M::Input: PartialEq,
+    M::Measurement: PartialEq,
+    Time: PartialEq,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.filter == other.filter
+            && self.models == other.models
+            && self.time == other.time
+            && self.delayed_time == other.delayed_time
+            && self.output == other.output
+            && self.delayed_output == other.delayed_output
+            && self.correction_gain == other.correction_gain
+            && self.inputs == other.inputs
+            && self.measurements == other.measurements
+            && self.arrivals == other.arrivals
+    }
+}
+
+impl<F, M, Time, const D: usize, const K: usize> Filter for DelayedHorizon<F, M, Time, D, K>
+where
+    F: Filter,
+    F::State: Manifold,
+    M: Models<F>,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    type State = F::State;
+    type Belief = F::Belief;
+
+    /// The delayed filter's belief, at [`delayed_time`](DelayedHorizon::delayed_time).
+    fn belief(&self) -> &F::Belief {
+        self.filter.belief()
+    }
+}
+
+impl<F, M, Time, const D: usize, const K: usize> Estimate for DelayedHorizon<F, M, Time, D, K>
+where
+    F: Filter,
+    F::State: Manifold,
+    M: Models<F>,
+    DefaultAllocator: Allocator<<F::State as Manifold>::Dim>,
+{
+    /// The output predictor's estimate at the present.
+    fn estimate(&self) -> Result<F::State, FilterError> {
+        Ok(self.output.clone())
     }
 }
 
@@ -1148,5 +2056,231 @@ mod tests {
         assert_eq!(rollback.models(), &Tracking::new());
         assert_eq!(rollback.time(), 2);
         let _: &Kf<Vector2<f64>> = rollback.filter();
+    }
+
+    // ---- Delayed horizon ----
+
+    use super::{DelayedHorizon, PropagateEstimate, StepReport};
+    use crate::model::GaussianProcess;
+
+    impl PropagateEstimate<Kf<Vector2<f64>>> for Tracking {
+        fn propagate(&self, state: &Vector2<f64>, acceleration: &f64) -> Result<Vector2<f64>, FilterError> {
+            Ok(self.motion.transition(state, &Vector1::new(*acceleration)))
+        }
+    }
+
+    fn start_filter() -> Kf<Vector2<f64>> {
+        let (mean, covariance) = prior();
+        Kf::new(mean, covariance).unwrap()
+    }
+
+    #[test]
+    fn zero_delay_is_the_plain_filter() {
+        let models = Tracking::new();
+        let mut plain = start_filter();
+        let mut delayed = DelayedHorizon::<_, _, u32, 0, 2>::new(start_filter(), Tracking::new(), 0).unwrap();
+        for time in 1..=STEPS {
+            plain
+                .predict(&models.motion, &Vector1::new(acceleration(time)))
+                .unwrap();
+            let report = delayed.step(acceleration(time), time).unwrap();
+            assert!(report.advanced);
+            for reading in readings(time, false) {
+                Models::update(&models, &mut plain, &reading).unwrap();
+                delayed.measure(reading, time).unwrap();
+            }
+            assert_eq!(delayed.delayed_time(), time);
+            assert!((delayed.belief().mean() - plain.belief().mean()).norm() < 1e-12);
+            // τ = 1 and no delay: the output is the filter's estimate.
+            assert!((delayed.estimate().unwrap() - plain.belief().mean()).norm() < 1e-12);
+        }
+    }
+
+    /// Measurements exactly `D` steps late, delivered just before (buffered) or just after (fused
+    /// on arrival) the step that brings the delayed filter to their time: the delayed filter is
+    /// the on-time filter at that time.
+    #[test]
+    fn exact_delay_matches_on_time_filtering() {
+        const DELAY: u32 = 3;
+        for buffered in [true, false] {
+            let mut on_time = Rollback::<_, _, u32, 4>::new(start_filter(), Tracking::new(), 0);
+            let mut history = std::vec![on_time.belief().clone()];
+            let mut delayed = DelayedHorizon::<_, _, u32, 3, 4>::new(start_filter(), Tracking::new(), 0).unwrap();
+            for time in 1..=STEPS {
+                on_time.predict(acceleration(time), time).unwrap();
+                for reading in readings(time, false) {
+                    on_time.update(reading, time).unwrap();
+                }
+                history.push(on_time.belief().clone());
+                let stamp = time.checked_sub(DELAY);
+                // Buffered: delivered just before the step that brings the delayed filter to it.
+                if buffered && let Some(stamp) = stamp.filter(|&stamp| stamp >= 1) {
+                    for reading in readings(stamp, false) {
+                        delayed.measure(reading, stamp).unwrap();
+                    }
+                }
+                let report = delayed.step(acceleration(time), time).unwrap();
+                assert_eq!(report.advanced, time > DELAY);
+                if !buffered {
+                    if let Some(stamp) = stamp.filter(|&stamp| stamp >= 1) {
+                        for reading in readings(stamp, false) {
+                            delayed.measure(reading, stamp).unwrap();
+                        }
+                    }
+                } else if time > DELAY {
+                    assert_eq!(
+                        report,
+                        StepReport {
+                            advanced: true,
+                            fused: 1,
+                            rejected: 0
+                        }
+                    );
+                }
+                let expected = history.get(usize::try_from(delayed.delayed_time()).unwrap()).unwrap();
+                assert!((delayed.filter().belief().mean() - expected.mean()).norm() < 1e-12);
+                assert!(
+                    (delayed.filter().belief().covariance().dense() - expected.covariance().dense()).norm() < 1e-12
+                );
+            }
+            assert_eq!(delayed.delayed_time(), STEPS - DELAY);
+        }
+    }
+
+    /// A small deterministic noise source (SplitMix64 + Box–Muller).
+    struct Noise(u64);
+
+    impl Noise {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (f64::from(u32::try_from(z >> 32).unwrap()) + 1.0) / 4_294_967_296.0
+        }
+
+        fn normal(&mut self) -> f64 {
+            let (u1, u2) = (self.uniform(), self.uniform());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * core::f64::consts::PI * u2).cos()
+        }
+    }
+
+    /// The present-time output tracks a constant-velocity target with bounded error, close to the
+    /// delayed estimate propagated to the present through the buffered inputs.
+    #[test]
+    fn output_tracks_the_truth() {
+        const DELAY: usize = 4;
+        let models = Tracking::new();
+        let mut noise = Noise(7);
+        for correction_gain in [1.0, 0.3] {
+            let mut delayed = DelayedHorizon::<_, _, u32, DELAY, 8>::new(start_filter(), Tracking::new(), 0)
+                .unwrap()
+                .with_correction_gain(correction_gain)
+                .unwrap();
+            let mut truth = std::vec![Vector2::new(0.0, 1.0)];
+            let (mut output_error, mut propagated_error, mut count) = (0.0, 0.0, 0.0);
+            for time in 1..=200_u32 {
+                let previous = *truth.last().unwrap();
+                let next = models.motion.transition(&previous, &Vector1::new(acceleration(time)))
+                    + Vector2::new(0.1 * noise.normal(), 0.2 * noise.normal());
+                truth.push(next);
+                delayed.step(acceleration(time), time).unwrap();
+                if let Some(stamp) = usize::try_from(time)
+                    .unwrap()
+                    .checked_sub(DELAY)
+                    .filter(|&stamp| stamp >= 1)
+                {
+                    let position = truth.get(stamp).unwrap().x + 0.5 * noise.normal();
+                    delayed
+                        .measure(Reading::Position(position), u32::try_from(stamp).unwrap())
+                        .unwrap();
+                }
+                if time > 20 {
+                    output_error += (delayed.output().x - next.x).powi(2);
+                    // The best a mean-only predictor can do: the delayed estimate propagated
+                    // through the buffered inputs.
+                    let mut propagated = *delayed.filter().belief().mean();
+                    for step in delayed.delayed_time().saturating_add(1)..=time {
+                        propagated = models.motion.transition(&propagated, &Vector1::new(acceleration(step)));
+                    }
+                    propagated_error += (propagated.x - next.x).powi(2);
+                    count += 1.0;
+                }
+            }
+            let (output_rmse, propagated_rmse) = ((output_error / count).sqrt(), (propagated_error / count).sqrt());
+            std::println!("τ = {correction_gain}: output RMSE {output_rmse}, propagated RMSE {propagated_rmse}");
+            // τ = 1 is within 10% of the ideal; a smaller τ trades accuracy for smoothness.
+            let allowance = if correction_gain < 1.0 { 1.5 } else { 1.1 };
+            assert!(
+                output_rmse < allowance * propagated_rmse,
+                "output RMSE {output_rmse} vs {propagated_rmse}"
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_horizon_errors_leave_it_unchanged() {
+        let mut delayed = DelayedHorizon::<_, _, u32, 2, 1>::new(start_filter(), Tracking::new(), 0).unwrap();
+        delayed.step(0.0, 1).unwrap();
+        delayed.step(0.0, 2).unwrap();
+        delayed.step(0.0, 3).unwrap();
+        let before = delayed.clone();
+        assert_eq!(delayed.step(0.0, 2), Err(FilterError::UnalignedTime));
+        assert_eq!(
+            delayed.measure(Reading::Position(0.0), 0),
+            Err(FilterError::OutsideHorizon)
+        );
+        assert_eq!(
+            delayed.measure(Reading::Position(0.0), 4),
+            Err(FilterError::UnalignedTime)
+        );
+        // Fused on arrival at the delayed time, so a failure is the caller's.
+        assert_eq!(
+            delayed.measure(
+                Reading::Gated {
+                    position: 50.0,
+                    limit: 1.0
+                },
+                1
+            ),
+            Err(FilterError::Gated)
+        );
+        assert_eq!(delayed, before);
+        delayed
+            .measure(
+                Reading::Gated {
+                    position: 50.0,
+                    limit: 1.0,
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(delayed.measure(Reading::Position(2.0), 3), Err(FilterError::BufferFull));
+        // A buffered measurement the filter rejects is dropped and counted.
+        let report = delayed.step(0.0, 4).unwrap();
+        assert_eq!(
+            report,
+            StepReport {
+                advanced: true,
+                fused: 0,
+                rejected: 1
+            }
+        );
+        assert!(
+            DelayedHorizon::<_, _, u32, 2, 1>::new(start_filter(), Tracking::new(), 0)
+                .unwrap()
+                .with_correction_gain(0.0)
+                .is_err()
+        );
+        assert!(
+            DelayedHorizon::<_, _, u32, 2, 1>::new(start_filter(), Tracking::new(), 0)
+                .unwrap()
+                .with_correction_gain(1.5)
+                .is_err()
+        );
+        assert!(std::format!("{delayed:?}").starts_with("DelayedHorizon"));
+        assert_eq!(delayed.models(), &Tracking::new());
+        assert_eq!((delayed.time(), delayed.correction_gain()), (4, 1.0));
     }
 }

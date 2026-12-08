@@ -143,6 +143,17 @@ decisions that shape the code.
     replay the overwritten snapshots are recomputed from the original, so `Models` must be
     deterministic (a filter's RNG is part of its snapshot). New errors: `OutsideHorizon`,
     `UnalignedTime`.
+21. **Delayed horizon:** `fusion::DelayedHorizon<F, M, Time, const D: usize, const K: usize>`
+    runs `F` (an `Estimate` with a `Manifold` state) `D` steps behind: a `D`-slot ring of
+    `(time, input, output state)` and `K` unordered measurement slots (arrival-ordered), no
+    snapshots and no `alloc`. The output predictor needs the narrow capability
+    `fusion::PropagateEstimate<F>: Models<F>`, $f(\hat x, u)$ on a point estimate. Whenever the
+    delayed filter changes, $e = \hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d)$
+    and every stored output state (and the present one) moves by $\boxplus\, \tau e$,
+    $\tau \in (0, 1]$, default 1. A measurement at the delayed time is fused on arrival (its
+    error is the caller's); buffered ones that the filter rejects are dropped and counted in
+    `StepReport`. New error `BufferFull`. `Rollback` and `DelayedHorizon` share a private
+    `Ring<E, N>`.
 
 ## Constraints
 
