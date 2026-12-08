@@ -43,6 +43,15 @@ decisions that shape the code.
     `Dyn` shapes are checked and returned as `DimensionMismatch`, since the
     `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
 
+11. **Model traits:** `ProcessModel<X> { Input }` and `MeasurementModel<X> { Z }` put no bound on
+    `X` (histogram states are not manifolds). `GaussianProcess<X: Manifold>` gives `f`, `q`;
+    `GaussianMeasurement<X: Manifold>` requires `Z: Manifold<Scalar = X::Scalar>` and gives `h`,
+    `r`, so the innovation is $z \boxminus h(x)$. `f`, `h`, `q`, `r` are infallible (plain math;
+    filters check outputs for non-finite values). `LinearizeProcess::jacobian_f` and
+    `LinearizeMeasurement::jacobian_h` return `Result` and default to central differences with an
+    absolute step $\varepsilon^{1/3}$; the dimensions come from $x \boxminus x$, so `Dyn` needs
+    no size conversion. Method names follow the symbols ($f$, $h$, $Q$, $R$).
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,

@@ -1,8 +1,26 @@
 # Models
 
-Models own $f$, $h$ and the noise; they never see a filter. Base traits carry only types
-(`ProcessModel { Input }`, `MeasurementModel { Z }`). Capabilities layer on top, and each filter's
-`impl` names only the ones it needs, so a model works with every filter whose requirements it meets.
+Models own $f$, $h$ and the noise; they never see a filter. Base traits carry only types, with the
+state as a type parameter (`ProcessModel<X> { type Input }`, `MeasurementModel<X> { type Z }`), so
+one model type can serve several state types. Capabilities layer on top, and each filter's `impl`
+names only the ones it needs, so a model works with every filter whose requirements it meets.
+
+Time enters through `Input`: a model that needs $\Delta t$ takes it there. The measurement `Z` of a
+Gaussian measurement is itself a manifold, so the innovation is $z \boxminus h(x)$ and a bearing on
+SO(2) wraps correctly.
+
+```rust
+impl ProcessModel<Vector2<f64>> for ConstantVelocity { type Input = f64; } // Δt
+impl GaussianProcess<Vector2<f64>> for ConstantVelocity {
+    fn f(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> { /* x' = [p + v Δt, v] */ }
+    fn q(&self, state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> { /* Q(Δt) */ }
+}
+impl LinearizeProcess<Vector2<f64>> for ConstantVelocity {} // finite-difference F
+```
+
+$f$, $h$, $Q$ and $R$ return plain values; filters check them for NaN and $\pm\infty$. Only
+linearization returns `Result`, so a model that breaks at the evaluation points is reported as
+`FilterError::NonFinite` rather than producing a NaN Jacobian.
 
 | Capability             | Provides                          | Required by          |
 |------------------------|-----------------------------------|----------------------|
@@ -22,5 +40,7 @@ $$
 F = \left.\frac{\partial \left[ f(x \boxplus \delta, u) \boxminus f(x, u) \right]}{\partial \delta}\right|_{\delta = 0}
 $$
 
-The linearization traits default to central finite differences of this definition. Override the
-method to supply an analytic Jacobian.
+The linearization traits default to central finite differences of this definition, with an
+absolute tangent step $\epsilon = \varepsilon^{1/3}$ ($6 \times 10^{-6}$ in `f64`). Override
+`jacobian_f` / `jacobian_h` to supply an analytic Jacobian, which you should do for states whose
+tangent coordinates are far from order one.
