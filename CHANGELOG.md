@@ -17,7 +17,8 @@ minor version bump (0.x) may contain breaking changes.
 - `Manifold` for `nalgebra::OVector<T, D>`: $\mathbb{R}^n$ for both `Const<N>` (`SVector`) and
   `Dyn` (`DVector`, with `alloc`).
 - `manifold::so2::So2<T>`: $SO(2)$ stored as a unit complex number, with $\boxminus$ wrapped to
-  $(-\pi, \pi]$.
+  $(-\pi, \pi]$. Angles cross the API with the unit in the name: `from_radians` / `radians()`
+  and `from_degrees` / `degrees()`.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.

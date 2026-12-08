@@ -43,7 +43,7 @@ apply. `cargo xtask doc-lint` (CI job `doc-lint`, `just doc-lint`) enforces it; 
 /// ```
 /// # use estimate::FilterError;
 /// let moved = step(&state, &delta)?;
-/// assert!((moved.angle() - 0.5).abs() < 1e-12);
+/// assert!((moved.radians() - 0.5).abs() < 1e-12);
 /// # Ok::<(), FilterError>(())
 /// ```
 pub fn step(state: &Circle, delta: &Vector1<f64>) -> Result<Circle, FilterError>

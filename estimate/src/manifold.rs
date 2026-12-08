@@ -1152,10 +1152,10 @@ pub mod euclidean {
 /// use estimate::manifold::{Manifold, axioms};
 /// use estimate::nalgebra::Vector1;
 ///
-/// let heading = So2::from_angle(3.0);
+/// let heading = So2::from_radians(3.0);
 /// let turned = heading.boxplus(&Vector1::new(0.5));
 /// // 3.5 rad is past π, so the angle wraps to 3.5 − 2π.
-/// assert!((turned.angle() - (3.5 - 2.0 * PI)).abs() < 1e-12);
+/// assert!((turned.radians() - (3.5 - 2.0 * PI)).abs() < 1e-12);
 /// assert!((turned.boxminus(&heading).x - 0.5).abs() < 1e-12);
 /// axioms::check(&heading, &turned, &Vector1::new(0.5), 1e-12)?;
 /// # Ok::<(), axioms::AxiomViolation<f64>>(())
@@ -1171,8 +1171,8 @@ pub mod so2 {
     /// ([`nalgebra::UnitComplex`]), not as a bare angle $\theta$. Composition is then a complex
     /// product, $\operatorname{Log}$ is a single `atan2`, and there is no wrap state to keep
     /// normalized: $\theta$ and $\theta + 2\pi$ are the same element. The representation is
-    /// private, so it can change without breaking callers; [`angle`](So2::angle) and
-    /// [`from_angle`](So2::from_angle) convert at the boundary.
+    /// private, so it can change without breaking callers; [`radians`](So2::radians) and
+    /// [`from_radians`](So2::from_radians) convert at the boundary.
     ///
     /// $\boxplus$ renormalizes the result, so the stored complex number stays on the unit circle
     /// however many steps a filter takes.
@@ -1184,7 +1184,7 @@ pub mod so2 {
     /// use estimate::manifold::Manifold;
     /// use estimate::manifold::so2::So2;
     ///
-    /// let (start, end) = (So2::from_angle(3.0), So2::from_angle(-3.0));
+    /// let (start, end) = (So2::from_radians(3.0), So2::from_radians(-3.0));
     /// // The short way round, across ±π, rather than back through 0.
     /// assert!((end.boxminus(&start).x - (2.0 * PI - 6.0)).abs() < 1e-12);
     /// ```
@@ -1206,7 +1206,7 @@ pub mod so2 {
         /// ```
         /// use estimate::manifold::so2::So2;
         ///
-        /// assert_eq!(So2::<f64>::identity().angle(), 0.0);
+        /// assert_eq!(So2::<f64>::identity().radians(), 0.0);
         /// ```
         pub fn identity() -> Self {
             Self {
@@ -1214,16 +1214,19 @@ pub mod so2 {
             }
         }
 
-        /// The rotation by an angle $\theta$.
+        /// The rotation by an angle $\theta$ given in radians.
         ///
         /// ```math
         /// x = \operatorname{Exp}(\theta) = \cos\theta + i \sin\theta
         /// ```
         ///
+        /// The unit is in the name so a call site that passes degrees reads as wrong; use
+        /// [`from_degrees`](So2::from_degrees) for degrees.
+        ///
         /// # Arguments
         ///
-        /// * `angle` - The angle $\theta$ in radians. Any real value; $\theta$ and $\theta + 2\pi$
-        ///   give the same rotation.
+        /// * `radians` - The angle $\theta$ in radians. Any real value; $\theta$ and
+        ///   $\theta + 2\pi$ give the same rotation.
         ///
         /// # Returns
         ///
@@ -1235,13 +1238,41 @@ pub mod so2 {
         /// use core::f64::consts::PI;
         /// use estimate::manifold::so2::So2;
         ///
-        /// let heading = So2::from_angle(0.5 + 2.0 * PI);
-        /// assert!((heading.angle() - 0.5).abs() < 1e-12);
+        /// let heading = So2::from_radians(0.5 + 2.0 * PI);
+        /// assert!((heading.radians() - 0.5).abs() < 1e-12);
         /// ```
-        pub fn from_angle(angle: T) -> Self {
+        pub fn from_radians(radians: T) -> Self {
             Self {
-                rotation: UnitComplex::new(angle),
+                rotation: UnitComplex::new(radians),
             }
+        }
+
+        /// The rotation by an angle given in degrees.
+        ///
+        /// ```math
+        /// x = \operatorname{Exp}\left(\frac{\pi}{180} \theta_\text{deg}\right)
+        /// ```
+        ///
+        /// # Arguments
+        ///
+        /// * `degrees` - The angle in degrees. Any real value; $360°$ apart gives the same
+        ///   rotation.
+        ///
+        /// # Returns
+        ///
+        /// The same rotation as [`from_radians`](So2::from_radians) with the angle converted.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use core::f64::consts::FRAC_PI_2;
+        /// use estimate::manifold::so2::So2;
+        ///
+        /// let heading = So2::from_degrees(90.0);
+        /// assert!((heading.radians() - FRAC_PI_2).abs() < 1e-12);
+        /// ```
+        pub fn from_degrees(degrees: T) -> Self {
+            Self::from_radians(degrees * T::pi() / nalgebra::convert::<f64, T>(180.0))
         }
 
         /// Wraps an existing unit complex number.
@@ -1261,13 +1292,13 @@ pub mod so2 {
         /// use estimate::nalgebra::UnitComplex;
         ///
         /// let heading = So2::from_unit_complex(UnitComplex::new(0.5_f64));
-        /// assert!((heading.angle() - 0.5).abs() < 1e-12);
+        /// assert!((heading.radians() - 0.5).abs() < 1e-12);
         /// ```
         pub const fn from_unit_complex(rotation: UnitComplex<T>) -> Self {
             Self { rotation }
         }
 
-        /// The angle $\theta \in (-\pi, \pi]$ of this rotation.
+        /// The angle $\theta \in (-\pi, \pi]$ of this rotation, in radians.
         ///
         /// ```math
         /// \theta = \operatorname{Log}(x) = \operatorname{atan2}(\sin\theta, \cos\theta)
@@ -1283,11 +1314,32 @@ pub mod so2 {
         /// use core::f64::consts::PI;
         /// use estimate::manifold::so2::So2;
         ///
-        /// assert!((So2::from_angle(3.5).angle() - (3.5 - 2.0 * PI)).abs() < 1e-12);
-        /// assert_eq!(So2::from_angle(-PI).angle(), PI);
+        /// assert!((So2::from_radians(3.5).radians() - (3.5 - 2.0 * PI)).abs() < 1e-12);
+        /// assert_eq!(So2::from_radians(-PI).radians(), PI);
         /// ```
-        pub fn angle(&self) -> T {
+        pub fn radians(&self) -> T {
             log(&self.rotation)
+        }
+
+        /// The angle of this rotation, in degrees.
+        ///
+        /// ```math
+        /// \theta_\text{deg} = \frac{180}{\pi} \operatorname{Log}(x)
+        /// ```
+        ///
+        /// # Returns
+        ///
+        /// The angle in degrees, in $(-180°, 180°]$.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use estimate::manifold::so2::So2;
+        ///
+        /// assert!((So2::from_degrees(270.0_f64).degrees() + 90.0).abs() < 1e-9);
+        /// ```
+        pub fn degrees(&self) -> T {
+            self.radians() * nalgebra::convert::<f64, T>(180.0) / T::pi()
         }
 
         /// The rotation as a unit complex number.
@@ -1301,7 +1353,7 @@ pub mod so2 {
         /// ```
         /// use estimate::manifold::so2::So2;
         ///
-        /// let quarter = So2::from_angle(core::f64::consts::FRAC_PI_2);
+        /// let quarter = So2::from_radians(core::f64::consts::FRAC_PI_2);
         /// assert!((quarter.unit_complex().sin_angle() - 1.0).abs() < 1e-12);
         /// ```
         pub const fn unit_complex(&self) -> &UnitComplex<T> {
@@ -1353,25 +1405,25 @@ pub mod so2 {
         proptest! {
             #[test]
             fn axioms_f64(x in -PI..=PI, y in -PI..=PI, d in -MAX_STEP..MAX_STEP) {
-                axioms::check(&So2::from_angle(x), &So2::from_angle(y), &Vector1::new(d), 1e-12)?;
+                axioms::check(&So2::from_radians(x), &So2::from_radians(y), &Vector1::new(d), 1e-12)?;
             }
 
             #[test]
             fn axioms_f32(x in -PI..=PI, y in -PI..=PI, d in -MAX_STEP..MAX_STEP) {
                 let (x, y, d): (f32, f32, f32) = (nalgebra::convert(x), nalgebra::convert(y), nalgebra::convert(d));
-                axioms::check(&So2::from_angle(x), &So2::from_angle(y), &Vector1::new(d), 1e-5)?;
+                axioms::check(&So2::from_radians(x), &So2::from_radians(y), &Vector1::new(d), 1e-5)?;
             }
 
             #[test]
             fn boxminus_is_in_half_open_range(x in -10.0..10.0_f64, y in -10.0..10.0_f64) {
-                let d = So2::from_angle(y).boxminus(&So2::from_angle(x)).x;
+                let d = So2::from_radians(y).boxminus(&So2::from_radians(x)).x;
                 prop_assert!(-PI < d && d <= PI, "{d} outside (-π, π]");
             }
 
             /// Repeated small steps keep the stored complex number on the unit circle.
             #[test]
             fn boxplus_stays_normalized(steps in prop::collection::vec(-MAX_STEP..MAX_STEP, 1..2000)) {
-                let mut x = So2::from_angle(0.3);
+                let mut x = So2::from_radians(0.3);
                 for d in steps {
                     x = x.boxplus(&Vector1::new(d));
                 }
@@ -1382,9 +1434,9 @@ pub mod so2 {
         /// The acceptance case: $3.0 \boxplus 0.5 = 3.5 - 2\pi$, and $\boxminus$ gives $0.5$ back.
         #[test]
         fn turning_past_pi_wraps() {
-            let heading = So2::from_angle(3.0);
+            let heading = So2::from_radians(3.0);
             let turned = heading.boxplus(&Vector1::new(0.5));
-            assert!((turned.angle() - (3.5 - 2.0 * PI)).abs() < 1e-12);
+            assert!((turned.radians() - (3.5 - 2.0 * PI)).abs() < 1e-12);
             assert!((turned.boxminus(&heading).x - 0.5).abs() < 1e-12);
         }
 
@@ -1394,7 +1446,7 @@ pub mod so2 {
             let identity = So2::<f64>::identity();
             for im in [0.0, -0.0] {
                 let half = So2::from_unit_complex(UnitComplex::new_unchecked(Complex::new(-1.0, im)));
-                assert_eq!(half.angle(), PI);
+                assert_eq!(half.radians(), PI);
                 assert_eq!(half.boxminus(&identity).x, PI);
             }
         }
@@ -1409,7 +1461,7 @@ pub mod so2 {
                 (-PI + 1e-9, -PI + 1e-9),
                 (-PI - 1e-9, PI - 1e-9),
             ] {
-                let d = So2::from_angle(angle).boxminus(&x).x;
+                let d = So2::from_radians(angle).boxminus(&x).x;
                 assert!(-PI < d && d <= PI, "{angle}: {d} outside (-π, π]");
                 assert!((d - expected).abs() < 1e-12, "{angle}: {d} != {expected}");
             }
@@ -1420,7 +1472,7 @@ pub mod so2 {
         fn axioms_near_pi() {
             for x in [PI, -PI, PI - 1e-9, -PI + 1e-9] {
                 for d in [MAX_STEP, -MAX_STEP, 1e-12, -1e-12] {
-                    let (x, d) = (So2::from_angle(x), Vector1::new(d));
+                    let (x, d) = (So2::from_radians(x), Vector1::new(d));
                     axioms::check(&x, &x.boxplus(&d), &d, 1e-12).unwrap();
                 }
             }
