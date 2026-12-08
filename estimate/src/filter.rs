@@ -16,6 +16,7 @@
 //!   [`UpdateReport`]
 //! - [`UpdateReport`] — exposes $\log p(z_k \mid z_{1:k-1})$, the one diagnostic every filter
 //!   family can compute
+//! - [`Estimate`] — a point estimate $\hat x_k$ from any belief
 //!
 //! Both steps are generic over the model and dispatch statically. A filter's requirements live on
 //! its `impl`, not on the trait: the EKF implements `Predict<P>` for every
@@ -489,4 +490,73 @@ pub trait UpdateReport {
     /// assert_eq!(Report(-2.0).log_marginal_likelihood(), -2.0);
     /// ```
     fn log_marginal_likelihood(&self) -> Self::Scalar;
+}
+
+/// A point estimate of the state, read from the belief.
+///
+/// What "the estimate" is depends on the family: the mean for a Gaussian filter, the weighted
+/// manifold mean for a particle filter, the most probable cell for a histogram filter. Code that
+/// only needs a single state, such as an output predictor, a plot or a controller, asks for this
+/// and works with any filter.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::filter::{Estimate, Filter};
+///
+/// /// Three equally weighted samples of a scalar.
+/// struct Samples([f64; 3]);
+/// impl Filter for Samples {
+///     type State = f64;
+///     type Belief = [f64; 3];
+///     fn belief(&self) -> &[f64; 3] {
+///         &self.0
+///     }
+/// }
+///
+/// impl Estimate for Samples {
+///     /// x̂ = (1/N) Σ xᵢ
+///     fn estimate(&self) -> Result<f64, FilterError> {
+///         Ok(self.0.iter().sum::<f64>() / 3.0)
+///     }
+/// }
+///
+/// assert_eq!(Samples([1.0, 2.0, 3.0]).estimate()?, 2.0);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub trait Estimate: Filter {
+    /// The point estimate $\hat x_k$ of the state.
+    ///
+    /// # Returns
+    ///
+    /// A single state summarizing the belief.
+    ///
+    /// # Errors
+    ///
+    /// A [`FilterError`] if the estimate cannot be computed, for example
+    /// [`FilterError::NotConverged`] for a manifold mean of widely spread particles.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::filter::{Estimate, Filter};
+    /// # struct Constant(f64);
+    /// # impl Filter for Constant {
+    /// #     type State = f64;
+    /// #     type Belief = f64;
+    /// #     fn belief(&self) -> &f64 {
+    /// #         &self.0
+    /// #     }
+    /// # }
+    /// # impl Estimate for Constant {
+    /// #     fn estimate(&self) -> Result<f64, FilterError> {
+    /// #         Ok(self.0)
+    /// #     }
+    /// # }
+    /// assert_eq!(Constant(4.0).estimate()?, 4.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn estimate(&self) -> Result<Self::State, FilterError>;
 }

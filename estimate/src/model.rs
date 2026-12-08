@@ -1358,13 +1358,23 @@ where
     Ok(jacobian)
 }
 
-/// A uniform draw on $(0, 1]$ with 53 random bits, so its logarithm is always finite.
-fn uniform_open_closed<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
+/// A uniform integer on $[0, 2^{53})$, as an `f64` (exactly representable).
+fn random_53_bits<R: Rng + ?Sized>(rng: &mut R) -> f64 {
     let bits = rng.next_u64() >> 11;
     let high = u32::try_from(bits >> 32).unwrap_or(0);
     let low = u32::try_from(bits & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
+/// A uniform draw on $[0, 1)$ with 53 random bits.
+pub(crate) fn uniform<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
+    nalgebra::convert(random_53_bits(rng) / 9_007_199_254_740_992.0)
+}
+
+/// A uniform draw on $(0, 1]$ with 53 random bits, so its logarithm is always finite.
+pub(crate) fn uniform_open_closed<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
     // (k + 1) / 2⁵³ for k uniform on [0, 2⁵³).
-    nalgebra::convert((f64::from(high) * 4_294_967_296.0 + f64::from(low) + 1.0) / 9_007_199_254_740_992.0)
+    nalgebra::convert((random_53_bits(rng) + 1.0) / 9_007_199_254_740_992.0)
 }
 
 /// A standard normal draw $\xi \sim \mathcal{N}(0, 1)$, by Box–Muller.
