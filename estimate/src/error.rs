@@ -88,6 +88,16 @@ pub enum FilterError {
     /// after the maximum number of iterations, usually because the points are spread too widely
     /// on a curved manifold.
     NotConverged,
+    /// A measurement is older than the stored history, so it cannot be fused.
+    ///
+    /// Raised by [`Rollback`](crate::fusion::Rollback) when the measurement's time is before its
+    /// horizon, the oldest state it can still restore.
+    OutsideHorizon,
+    /// A time does not match a step the filter took.
+    ///
+    /// Raised by [`Rollback`](crate::fusion::Rollback) for a measurement stamped between stored
+    /// step times or after the latest one, and for a predict to a time before the latest.
+    UnalignedTime,
 }
 
 impl core::fmt::Display for FilterError {
@@ -101,6 +111,8 @@ impl core::fmt::Display for FilterError {
                 write!(f, "dimension mismatch: expected {expected}, found {found}")
             }
             Self::NotConverged => write!(f, "iteration did not converge"),
+            Self::OutsideHorizon => write!(f, "time is older than the stored history"),
+            Self::UnalignedTime => write!(f, "time does not match a step the filter took"),
         }
     }
 }
@@ -112,13 +124,15 @@ mod tests {
     use super::FilterError;
     use core::error::Error;
 
-    const ALL: [FilterError; 6] = [
+    const ALL: [FilterError; 8] = [
         FilterError::NotPositiveDefinite,
         FilterError::NonFinite,
         FilterError::Degenerate,
         FilterError::Gated,
         FilterError::DimensionMismatch { expected: 3, found: 4 },
         FilterError::NotConverged,
+        FilterError::OutsideHorizon,
+        FilterError::UnalignedTime,
     ];
 
     #[test]
@@ -135,6 +149,14 @@ mod tests {
             "dimension mismatch: expected 3, found 4"
         );
         assert_eq!(FilterError::NotConverged.to_string(), "iteration did not converge");
+        assert_eq!(
+            FilterError::OutsideHorizon.to_string(),
+            "time is older than the stored history"
+        );
+        assert_eq!(
+            FilterError::UnalignedTime.to_string(),
+            "time does not match a step the filter took"
+        );
     }
 
     #[test]
