@@ -14,10 +14,11 @@ example and checks it end to end on the simplest possible system.
 | `Summary` | The printed table: RMSE, mean NEES and NIS against their 95% $\chi^2$ bounds, the percentage of steps inside them, and µs per step. |
 | `Csv` | One file per run under `target/examples/<example>/`, read by `docs/scripts/plot.py`. |
 
-The error is taken with $\boxminus$, so manifold states need nothing extra:
+The error is taken with $\boxminus$ in the tangent space at the estimate, where $P_k$ lives, so
+manifold states need nothing extra:
 
 $$
-e_k = \hat x_k \boxminus x_k, \qquad
+e_k = x_k \boxminus \hat x_k, \qquad
 \text{NEES}_k = e_k^\top P_k^{-1} e_k, \qquad
 \text{NIS}_k = y_k^\top S_k^{-1} y_k
 $$

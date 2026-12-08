@@ -47,7 +47,7 @@ test:
 
 # examples: every example with a short horizon; each fails if its NEES/NIS leave their bounds.
 examples:
-    for file in estimate-examples/examples/*.rs; do cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100; done
+    for file in estimate-examples/examples/*.rs; do cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100 || exit 1; done
 
 # rustdoc
 rustdoc:

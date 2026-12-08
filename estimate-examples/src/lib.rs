@@ -11,11 +11,12 @@
 //! - [`MonteCarlo`] — RMSE, NEES and NIS over runs, against two-sided $\chi^2$ bounds
 //! - [`Csv`] — one file per run, for the plotting script in `docs/scripts/`
 //!
-//! The metrics, with the error taken through $\boxminus$ so manifold states work unchanged:
+//! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
+//! (where its covariance lives), so manifold states work unchanged:
 //!
 //! ```math
 //! \begin{aligned}
-//! e_k &= \hat x_k \boxminus x_k, &
+//! e_k &= x_k \boxminus \hat x_k, &
 //! \text{RMSE} &= \sqrt{\tfrac{1}{K} \textstyle\sum_k \lVert e_k \rVert^2} \\
 //! \text{NEES}_k &= e_k^\top P_k^{-1} e_k, &
 //! \text{NIS}_k &= y_k^\top S_k^{-1} y_k
@@ -70,7 +71,7 @@ use estimate::gaussian::GaussianReport;
 use estimate::manifold::{Manifold, Tangent};
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel, StateMatrix};
 use estimate::nalgebra::allocator::Allocator;
-use estimate::nalgebra::{Cholesky, DefaultAllocator, Dim, OMatrix, OVector};
+use estimate::nalgebra::{Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn, OMatrix, OVector, SymmetricEigen};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
@@ -173,6 +174,9 @@ impl Options {
                 "--steps" => options.steps = value.parse().map_err(|_| bad())?,
                 _ => return Err(format!("unknown option {flag} (expected --seed, --runs or --steps)")),
             }
+        }
+        if options.runs == 0 || options.steps == 0 {
+            return Err("--runs and --steps must be at least 1, or nothing is checked".to_owned());
         }
         Ok(options)
     }
@@ -310,8 +314,9 @@ impl Simulator {
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] if $\Sigma$ cannot be factored even after a tiny
-    /// diagonal jitter (which admits semi-definite $\Sigma$), and
+    /// [`FilterError::NotPositiveDefinite`] if $\Sigma$ has a negative eigenvalue (beyond round-off)
+    /// or a non-finite entry; semi-definite $\Sigma$ is fine, and its zero-variance directions get
+    /// no noise. Also
     /// [`FilterError::DimensionMismatch`] if $\Sigma$ is not $n \times n$.
     ///
     /// # Examples
@@ -351,15 +356,40 @@ impl Simulator {
                 found: covariance.nrows(),
             });
         }
-        // A jitter of 1e-12 (relative) lets semi-definite noise, such as a constant-velocity Q, factor.
-        let jitter = 1e-12 * covariance.diagonal().amax().max(1.0);
-        let (rows, columns) = covariance.shape_generic();
-        let identity = OMatrix::<f64, D, D>::identity_generic(rows, columns);
-        let shifted = covariance.zip_map(&identity, |entry, unit| jitter.mul_add(unit, entry));
-        let factor = Cholesky::new(shifted).ok_or(FilterError::NotPositiveDefinite)?;
         let standard = zero.map(|_| self.standard_normal());
         let mut sample = zero.clone_owned();
-        sample.gemv(1.0, &factor.l(), &standard, 0.0);
+        if let Some(factor) = Cholesky::new(covariance.clone_owned()) {
+            // Positive definite: Σ = L Lᵀ, sample = L z, with Σ used exactly as given.
+            sample.gemv(1.0, &factor.l(), &standard, 0.0);
+            return Ok(sample);
+        }
+        // Semi-definite (a constant-velocity Q, a noise-free state): Σ = V Λ Vᵀ, and
+        // sample = V Λ^{1/2} z with negative round-off eigenvalues clamped to 0, so zero-variance
+        // directions get exactly no noise.
+        let dense: DMatrix<f64> = DMatrix::from_iterator(dimension, dimension, covariance.iter().copied());
+        let decomposition = SymmetricEigen::<f64, Dyn>::new(dense);
+        let tolerance = -1e-9 * decomposition.eigenvalues.amax().max(f64::MIN_POSITIVE);
+        if decomposition
+            .eigenvalues
+            .iter()
+            .any(|value| !value.is_finite() || *value < tolerance)
+        {
+            return Err(FilterError::NotPositiveDefinite);
+        }
+        let scaled = DVector::from_iterator(
+            dimension,
+            decomposition
+                .eigenvalues
+                .iter()
+                .zip(standard.iter())
+                .map(|(value, draw)| value.max(0.0).sqrt() * draw),
+        );
+        let mut rotated = DVector::zeros(dimension);
+        rotated.gemv(1.0, &decomposition.eigenvectors, &scaled, 0.0);
+        sample
+            .iter_mut()
+            .zip(rotated.iter())
+            .for_each(|(entry, value)| *entry = *value);
         Ok(sample)
     }
 
@@ -524,7 +554,7 @@ impl Simulator {
 /// The normalized estimation error squared of one estimate.
 ///
 /// ```math
-/// e = \hat x \boxminus x, \qquad \text{NEES} = e^\top P^{-1} e
+/// e = x \boxminus \hat x, \qquad \text{NEES} = e^\top P^{-1} e
 /// ```
 ///
 /// # Arguments
@@ -557,7 +587,8 @@ where
     X: Manifold<Scalar = f64>,
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
 {
-    let error = estimate.boxminus(truth);
+    // In the tangent space at the estimate, where P lives.
+    let error = truth.boxminus(estimate);
     let dimension = error.nrows();
     if covariance.shape() != (dimension, dimension) {
         return Err(FilterError::DimensionMismatch {
@@ -571,17 +602,19 @@ where
 
 /// Two-sided 95% $\chi^2$ bounds on an average of $N$ samples.
 ///
-/// Each sample is $\chi^2$ with `dof` degrees of freedom. The average is $\chi^2_{N \cdot \text{dof}} / N$. Quantiles use the Wilson–Hilferty
-/// approximation, accurate to well under 1% for $N \cdot \text{dof} \ge 10$:
+/// Each sample is $\chi^2$ with `dof` degrees of freedom, so the average is
+/// $\chi^2_{k} / N$ with $k = N \cdot \text{dof}$. The quantiles are exact to about $10^{-9}$, found by
+/// bisection on the regularized lower incomplete gamma function, so the bounds hold for any $k$,
+/// including a single run of a scalar filter:
 ///
 /// ```math
-/// \chi^2_k(p) \approx k \left( 1 - \frac{2}{9k} + z_p \sqrt{\frac{2}{9k}} \right)^3
+/// P\!\left(\tfrac{k}{2}, \tfrac{\chi^2_k(p)}{2}\right) = p, \qquad p \in \{0.025,\ 0.975\}
 /// ```
 ///
 /// # Arguments
 ///
-/// * `samples` - The number of samples $N$ averaged.
-/// * `dof` - Degrees of freedom of each sample: $n$ for NEES, $m$ for NIS.
+/// * `samples` - The number of samples $N$ averaged (at least 1).
+/// * `dof` - Degrees of freedom of each sample: $n$ for NEES, $m$ for NIS (at least 1).
 ///
 /// # Returns
 ///
@@ -594,18 +627,107 @@ where
 ///
 /// // 50 runs of a 2-state filter: the average NEES should lie in about [1.48, 2.59].
 /// let (lower, upper) = chi_squared_bounds(50, 2);
-/// assert!((lower - 1.48).abs() < 0.01 && (upper - 2.59).abs() < 0.01);
+/// assert!((lower - 1.484).abs() < 0.001 && (upper - 2.591).abs() < 0.001);
+/// // One run, one degree of freedom: chi-squared(1) quantiles 0.00098 and 5.02.
+/// let (lower, upper) = chi_squared_bounds(1, 1);
+/// assert!(lower > 0.0 && (lower - 0.000_982).abs() < 1e-6 && (upper - 5.0239).abs() < 1e-3);
 /// ```
 pub fn chi_squared_bounds(samples: u32, dof: u32) -> (f64, f64) {
-    /// $z_{0.975}$, the standard normal quantile for a two-sided 95% interval.
-    const NORMAL_QUANTILE: f64 = 1.959_963_984_540_054;
     let runs = f64::from(samples.max(1));
     let total_dof = runs * f64::from(dof.max(1));
-    let quantile = |normal_quantile: f64| {
-        let spread = 2.0 / (9.0 * total_dof);
-        total_dof * (1.0 - spread + normal_quantile * spread.sqrt()).powi(3)
-    };
-    (quantile(-NORMAL_QUANTILE) / runs, quantile(NORMAL_QUANTILE) / runs)
+    (
+        chi_squared_quantile(0.025, total_dof) / runs,
+        chi_squared_quantile(0.975, total_dof) / runs,
+    )
+}
+
+/// The $p$-quantile of $\chi^2_k$, by bisection on its CDF $P(k/2, x/2)$.
+fn chi_squared_quantile(probability: f64, dof: f64) -> f64 {
+    let shape = 0.5 * dof;
+    let cdf = |value: f64| regularized_lower_gamma(shape, 0.5 * value);
+    let mut low = 0.0;
+    // The mean plus 40 standard deviations is far beyond any 97.5% quantile.
+    let mut high = 40.0f64.mul_add((2.0 * dof).sqrt(), dof) + 10.0;
+    for _ in 0..200 {
+        let middle = f64::midpoint(low, high);
+        if cdf(middle) < probability {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    f64::midpoint(low, high)
+}
+
+/// $\ln \Gamma(x)$ for $x > 0$ (Lanczos, about 15 digits).
+fn ln_gamma(value: f64) -> f64 {
+    const COEFFICIENTS: [f64; 6] = [
+        76.180_091_729_471_46,
+        -86.505_320_329_416_77,
+        24.014_098_240_830_91,
+        -1.231_739_572_450_155,
+        0.001_208_650_973_866_179,
+        -0.000_005_395_239_384_953,
+    ];
+    let shifted = value + 5.5;
+    let correction = (value + 0.5).mul_add(-shifted.ln(), shifted);
+    let mut denominator = value;
+    let series = COEFFICIENTS.iter().fold(1.000_000_000_190_015, |sum, coefficient| {
+        denominator += 1.0;
+        sum + coefficient / denominator
+    });
+    -correction + (2.506_628_274_631_000_5 * series / value).ln()
+}
+
+/// The regularized lower incomplete gamma function $P(a, x)$: a series below $x = a + 1$, a
+/// continued fraction (modified Lentz) above it.
+fn regularized_lower_gamma(shape: f64, value: f64) -> f64 {
+    const TOLERANCE: f64 = 1e-15;
+    const TINY: f64 = 1e-300;
+    if value <= 0.0 {
+        return 0.0;
+    }
+    let prefactor = (shape.mul_add(value.ln(), -value) - ln_gamma(shape)).exp();
+    if value < shape + 1.0 {
+        let mut term = 1.0 / shape;
+        let mut sum = term;
+        let mut denominator = shape;
+        for _ in 0..1000 {
+            denominator += 1.0;
+            term *= value / denominator;
+            sum += term;
+            if term.abs() < sum.abs() * TOLERANCE {
+                break;
+            }
+        }
+        sum * prefactor
+    } else {
+        let mut offset = value + 1.0 - shape;
+        let mut lentz_c = 1.0 / TINY;
+        let mut lentz_d = 1.0 / offset;
+        let mut fraction = lentz_d;
+        let mut index = 0.0;
+        for _ in 0..1000 {
+            index += 1.0;
+            let numerator = -index * (index - shape);
+            offset += 2.0;
+            lentz_d = numerator.mul_add(lentz_d, offset);
+            if lentz_d.abs() < TINY {
+                lentz_d = TINY;
+            }
+            lentz_c = offset + numerator / lentz_c;
+            if lentz_c.abs() < TINY {
+                lentz_c = TINY;
+            }
+            lentz_d = 1.0 / lentz_d;
+            let step = lentz_d * lentz_c;
+            fraction *= step;
+            if (step - 1.0).abs() < TOLERANCE {
+                break;
+            }
+        }
+        1.0 - prefactor * fraction
+    }
 }
 
 /// One consistency statistic (NEES or NIS) over $N$ runs and $K$ steps.
@@ -777,7 +899,7 @@ impl MonteCarlo {
         DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim> + Allocator<M> + Allocator<M, M>,
     {
         let value = nees(estimate, covariance, truth)?;
-        let error = estimate.boxminus(truth);
+        let error = truth.boxminus(estimate);
         self.squared_error.0 += error.norm_squared();
         self.squared_error.1 += 1.0;
         let state_dof = u32::try_from(error.nrows()).unwrap_or(u32::MAX);
@@ -1018,6 +1140,34 @@ impl Csv {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Flushes the file and closes it, reporting any write error.
+    ///
+    /// Dropping a `Csv` also flushes, but the drop cannot report a failure, so a full disk would
+    /// leave a truncated file unnoticed. Call this at the end of each run.
+    ///
+    /// # Returns
+    ///
+    /// The path of the finished file.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error from the final flush.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use estimate_examples::Csv;
+    /// let mut csv = Csv::create("random_walk", "run-0.csv", &["time"])?;
+    /// csv.row(&[1.0])?;
+    /// let path = csv.finish()?;
+    /// # let _ = path;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn finish(mut self) -> io::Result<PathBuf> {
+        self.writer.flush()?;
+        Ok(self.path)
+    }
 }
 
 /// `$ESTIMATE_OUTPUT`, or `target/examples` in the workspace.
@@ -1036,8 +1186,9 @@ fn output_directory() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{MonteCarlo, Options, chi_squared_bounds};
+    use crate::{Simulator, nees};
 
-    /// Wilson–Hilferty against tabulated $\chi^2$ quantiles.
+    /// Bounds against tabulated $\chi^2$ quantiles.
     #[test]
     fn chi_squared_bounds_match_tables() {
         // χ²_100(0.025) = 74.222, χ²_100(0.975) = 129.561.
@@ -1064,6 +1215,8 @@ mod tests {
         );
         assert!(Options::parse_from(["--runs"], defaults).is_err());
         assert!(Options::parse_from(["--runs", "x"], defaults).is_err());
+        assert!(Options::parse_from(["--runs", "0"], defaults).is_err());
+        assert!(Options::parse_from(["--steps", "0"], defaults).is_err());
     }
 
     #[test]
@@ -1071,5 +1224,61 @@ mod tests {
         let summary = MonteCarlo::new(0, 0).summary("empty");
         assert!(summary.nees.mean.is_nan());
         assert_eq!(summary.nees.steps_checked, 0);
+    }
+
+    /// Quantiles against tabulated values, including small k, where the Wilson–Hilferty
+    /// approximation (used before) gave a negative lower bound.
+    #[test]
+    fn chi_squared_quantiles_match_tables() {
+        for (probability, dof, expected) in [
+            (0.025, 1.0, 0.000_982_069),
+            (0.975, 1.0, 5.023_886),
+            (0.025, 2.0, 0.050_635_6),
+            (0.975, 3.0, 9.348_404),
+            (0.025, 100.0, 74.221_93),
+            (0.975, 100.0, 129.561_2),
+        ] {
+            let quantile = super::chi_squared_quantile(probability, dof);
+            assert!(
+                (quantile - expected).abs() < 1e-5 * expected.max(1.0),
+                "{probability} {dof}: {quantile}"
+            );
+        }
+    }
+
+    /// Semi-definite noise keeps its zero-variance directions noise-free, and positive-definite
+    /// noise is used exactly (no jitter).
+    #[test]
+    fn simulated_noise_respects_the_covariance() {
+        use estimate::nalgebra::{Matrix2, Vector2};
+        let mut simulator = Simulator::new(3);
+        let singular = Matrix2::new(1.0, 0.0, 0.0, 0.0);
+        for _ in 0..100 {
+            let draw = simulator.tangent_noise(&Vector2::new(0.0, 0.0), &singular).unwrap();
+            assert_eq!(draw.y, 0.0);
+        }
+        let tiny = Matrix2::new(1e-16, 0.0, 0.0, 1e-16);
+        let spread: f64 = (0..200)
+            .map(|_| {
+                simulator
+                    .tangent_noise(&Vector2::new(0.0, 0.0), &tiny)
+                    .unwrap()
+                    .norm_squared()
+            })
+            .sum::<f64>()
+            / 200.0;
+        assert!(spread < 1e-15, "{spread}");
+    }
+
+    /// NEES takes the error in the tangent space at the estimate.
+    #[test]
+    fn nees_error_is_based_at_the_estimate() {
+        use estimate::manifold::so2::So2;
+        use estimate::nalgebra::Matrix1;
+        let estimate = So2::from_angle(3.0);
+        let truth = So2::from_angle(-3.0);
+        let value = nees(&estimate, &Matrix1::new(1.0), &truth).unwrap();
+        let expected = (2.0 * core::f64::consts::PI - 6.0).powi(2);
+        assert!((value - expected).abs() < 1e-12);
     }
 }

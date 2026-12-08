@@ -81,7 +81,7 @@ jobs:
       # Every example, few runs and steps. An example fails if its NEES/NIS leave their bounds.
       - run: |
           for file in estimate-examples/examples/*.rs; do
-            cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100
+            cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100 || exit 1
           done
 
   rustdoc:

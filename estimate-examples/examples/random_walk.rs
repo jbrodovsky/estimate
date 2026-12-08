@@ -71,6 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 covariance.x.sqrt(),
             ])?;
         }
+        csv.finish()?;
     }
 
     let summary = metrics.summary("KF");
@@ -81,7 +82,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// Fails if NEES or NIS is outside its bounds on too many steps.
 fn check(summary: &Summary) -> Result<(), Box<dyn Error>> {
     for (name, statistic) in [("NEES", &summary.nees), ("NIS", &summary.nis)] {
-        if statistic.fraction_inside < MINIMUM_FRACTION_INSIDE {
+        // A NaN fraction (nothing was checked) fails too.
+        if statistic.fraction_inside.is_nan() || statistic.fraction_inside < MINIMUM_FRACTION_INSIDE {
             return Err(format!(
                 "{name} inside its bounds on {:.1}% of steps, below {:.0}%",
                 100.0 * statistic.fraction_inside,
