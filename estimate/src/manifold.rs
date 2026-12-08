@@ -1527,7 +1527,7 @@ pub mod so2 {
 pub mod so3 {
     use core::marker::PhantomData;
 
-    use nalgebra::{Quaternion, RealField, U3, UnitQuaternion, Vector3};
+    use nalgebra::{Quaternion, RealField, U3, Unit, UnitQuaternion, Vector3};
 
     use super::{Manifold, Tangent};
 
@@ -1706,7 +1706,7 @@ pub mod so3 {
             }
         }
 
-        /// The rotation by a rotation vector $\phi$ (axis times angle).
+        /// The rotation by a rotation vector $\phi$ (axis times angle, angle in radians).
         ///
         /// ```math
         /// x = \operatorname{Exp}(\phi)
@@ -1714,10 +1714,14 @@ pub mod so3 {
         /// \qquad \theta = \lVert\phi\rVert
         /// ```
         ///
+        /// For an axis and a separate angle, [`from_axis_radians`](So3::from_axis_radians) and
+        /// [`from_axis_degrees`](So3::from_axis_degrees) put the unit in the call.
+        ///
         /// # Arguments
         ///
-        /// * `phi` - The rotation vector $\phi$ in radians. Any length; below a small threshold
-        ///   a Taylor series replaces $\sin(\theta/2)/\theta$, so $\phi = 0$ is exact.
+        /// * `rotation_vector` - The rotation vector $\phi$; its length is the angle in radians.
+        ///   Any length; below a small threshold a Taylor series replaces
+        ///   $\sin(\theta/2)/\theta$, so $\phi = 0$ is exact.
         ///
         /// # Returns
         ///
@@ -1729,12 +1733,70 @@ pub mod so3 {
         /// use estimate::manifold::so3::{Right, So3};
         /// use estimate::nalgebra::Vector3;
         ///
-        /// let phi = Vector3::new(0.1, -0.2, 0.3);
-        /// let attitude: So3<f64, Right> = So3::from_rotation_vector(&phi);
-        /// assert!((attitude.rotation_vector() - phi).norm() < 1e-15);
+        /// let rotation_vector = Vector3::new(0.1, -0.2, 0.3);
+        /// let attitude: So3<f64, Right> = So3::from_rotation_vector(&rotation_vector);
+        /// assert!((attitude.rotation_vector() - rotation_vector).norm() < 1e-15);
         /// ```
-        pub fn from_rotation_vector(phi: &Vector3<T>) -> Self {
-            Self::from_unit_quaternion(exp(phi))
+        pub fn from_rotation_vector(rotation_vector: &Vector3<T>) -> Self {
+            Self::from_unit_quaternion(exp(rotation_vector))
+        }
+
+        /// The rotation about an axis by an angle given in radians.
+        ///
+        /// ```math
+        /// x = \operatorname{Exp}(\theta\, \hat{n})
+        /// ```
+        ///
+        /// # Arguments
+        ///
+        /// * `axis` - The unit axis $\hat{n}$.
+        /// * `radians` - The angle $\theta$ in radians, right-handed about `axis`.
+        ///
+        /// # Returns
+        ///
+        /// The rotation by `radians` about `axis`.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use estimate::manifold::so3::{Right, So3};
+        /// use estimate::nalgebra::Vector3;
+        ///
+        /// let attitude: So3<f64, Right> = So3::from_axis_radians(&Vector3::z_axis(), 0.5);
+        /// assert!((attitude.rotation_vector() - Vector3::new(0.0, 0.0, 0.5)).norm() < 1e-15);
+        /// ```
+        pub fn from_axis_radians(axis: &Unit<Vector3<T>>, radians: T) -> Self {
+            Self::from_rotation_vector(&axis.scale(radians))
+        }
+
+        /// The rotation about an axis by an angle given in degrees.
+        ///
+        /// ```math
+        /// x = \operatorname{Exp}\left(\frac{\pi}{180} \theta_\text{deg}\, \hat{n}\right)
+        /// ```
+        ///
+        /// # Arguments
+        ///
+        /// * `axis` - The unit axis $\hat{n}$.
+        /// * `degrees` - The angle in degrees, right-handed about `axis`.
+        ///
+        /// # Returns
+        ///
+        /// The same rotation as [`from_axis_radians`](So3::from_axis_radians) with the angle
+        /// converted.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use core::f64::consts::FRAC_PI_2;
+        /// use estimate::manifold::so3::{Right, So3};
+        /// use estimate::nalgebra::Vector3;
+        ///
+        /// let attitude: So3<f64, Right> = So3::from_axis_degrees(&Vector3::z_axis(), 90.0);
+        /// assert!((attitude.rotation_vector().z - FRAC_PI_2).abs() < 1e-12);
+        /// ```
+        pub fn from_axis_degrees(axis: &Unit<Vector3<T>>, degrees: T) -> Self {
+            Self::from_axis_radians(axis, degrees * T::pi() / nalgebra::convert::<f64, T>(180.0))
         }
 
         /// The rotation vector $\phi$ (axis times angle) of this rotation.

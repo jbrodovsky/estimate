@@ -21,7 +21,8 @@ minor version bump (0.x) may contain breaking changes.
   and `from_degrees` / `degrees()`.
 - `manifold::so3::So3<T, P>`: $SO(3)$ stored as a unit quaternion, with the perturbation side
   (`Right` body frame, `Left` world frame) as a type parameter, and in-house $\operatorname{Exp}$ /
-  $\operatorname{Log}$ accurate at $\theta \to 0$ and $\theta \to \pi$.
+  $\operatorname{Log}$ accurate at $\theta \to 0$ and $\theta \to \pi$. Axis-angle
+  constructors carry the unit: `from_axis_radians` / `from_axis_degrees`.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.
