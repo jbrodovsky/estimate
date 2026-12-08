@@ -62,8 +62,9 @@ todo = "warn"
 unimplemented = "deny"
 # `v[i]` and `v[a..b]` panic when out of bounds; use `.get()` and return an error.
 indexing_slicing = "deny"
-# Integer arithmetic that can overflow, and operators on types that can panic (e.g. matrix
-# products with mismatched dynamic dimensions); use checked_* or prove the shape first.
+# Integer arithmetic that can overflow, and operators on types that can panic. Float scalars
+# (`T`) and nalgebra matrices are allowed in clippy.toml: `Dyn` shapes are checked up front and
+# reported as `FilterError::DimensionMismatch` instead.
 arithmetic_side_effects = "deny"
 # Every pub fn returning Result documents its failures under `# Errors`.
 missing_errors_doc = "deny"
