@@ -119,6 +119,18 @@ decisions that shape the code.
     (`NotConverged` when the bound is hit). `UnscentedParameters { spread α, distribution_correction
     β, secondary_scaling κ }`, default $\alpha = 1$, $\beta = 2$, $\kappa = 0$ (a tiny $\alpha$
     makes $w_0$ large and negative). No covariance transport after the update (second order).
+19. **Information filter:** `gaussian::InformationFilter<T, N>` on `OVector` states only
+    ($y = Y x$ needs a vector space), needing `Gaussian` + `Linearize` models like the EKF.
+    Belief `Information { vector, matrix }`, where $Y = 0$ is valid; `mean()`/`covariance()`
+    return `NotPositiveDefinite` until every Cholesky pivot of $Y$ clears $16 n \varepsilon \max
+    Y_{ii}$, so rounding cannot invent a mean for an unobserved direction. Models are linearized
+    at the mean, or at the origin while there is none (exact for linear models). Predict uses
+    $Y^- = (I + MQ)^{-1} M$, $M = F^{-\top} Y F^{-1}$, with $(I + MQ)^{-1}$ by Woodbury on
+    $Q = L L^\top$ (a Cholesky solve; any $Y$, any rank of $Q$); with $F$ singular it falls back
+    to covariance form, which needs $Y$ positive definite. An update is
+    `fuse(contribution(model, z))`; `InformationContribution`s add with `combined`, for
+    decentralized fusion in any order. `InformationReport::log_likelihood()` is `Option<T>`:
+    `None` under an improper prior, where `log_marginal_likelihood()` returns $0$.
 
 ## Constraints
 

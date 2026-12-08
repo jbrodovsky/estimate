@@ -60,6 +60,10 @@ minor version bump (0.x) may contain breaking changes.
   allocation for `Const` states, scaled by `UnscentedParameters`.
 - `Covariance::from_dense`, `Covariance::square_root`, `Covariance::update_from_gain` and
   `Gain::from_cross_covariance`, for filters that have no observation Jacobian.
+- `gaussian::InformationFilter`: the information filter and extended information filter on
+  $\mathbb{R}^n$, starting from no prior ($Y = 0$) if need be, with `Information` beliefs and
+  summable `InformationContribution`s for decentralized fusion (`contribution`, `combined`,
+  `fuse`). Its `InformationReport` gives the log-likelihood only once the prior is proper.
 
 ### Changed
 
