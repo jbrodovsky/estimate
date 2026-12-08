@@ -54,7 +54,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OVector, RealField};
+use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 
 /// A tangent vector $\delta \in \mathbb{R}^n$ of the manifold `X`.
 ///
@@ -294,6 +294,47 @@ where
     /// ```
     #[must_use]
     fn boxminus(&self, x: &Self) -> Tangent<Self>;
+
+    /// The covariance-reset Jacobian $G$ at a correction $c$, if it is known in closed form.
+    ///
+    /// After an update moves the mean from $x$ to $x \boxplus c$, the covariance must be
+    /// re-expressed in the tangent space at the new mean:
+    ///
+    /// ```math
+    /// G = \left. \frac{\partial}{\partial \delta}
+    ///     \Big[ \big(x \boxplus (c + \delta)\big) \boxminus (x \boxplus c) \Big] \right|_{\delta = 0}
+    /// ```
+    ///
+    /// Filters fall back to central differences through $\boxplus$ / $\boxminus$ when this returns
+    /// `None`, the default. Override it when an exact $G$ is cheap, or when the state's
+    /// coordinates are so large that a finite-difference step rounds away (on $\mathbb{R}^n$,
+    /// $G = I$ exactly, and the provided impl says so).
+    ///
+    /// # Arguments
+    ///
+    /// * `correction` - The correction $c$, in the tangent space at `self`.
+    ///
+    /// # Returns
+    ///
+    /// `Some(G)`, $n \times n$, or `None` to use finite differences.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::manifold::Manifold;
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let state = Vector2::new(1e12_f64, -3.0);
+    /// assert_eq!(state.reset_jacobian(&Vector2::new(0.5, 0.5)), Some(Matrix2::identity()));
+    /// ```
+    #[must_use]
+    fn reset_jacobian(&self, correction: &Tangent<Self>) -> Option<OMatrix<Self::Scalar, Self::Dim, Self::Dim>>
+    where
+        DefaultAllocator: Allocator<Self::Dim, Self::Dim>,
+    {
+        let _ = correction;
+        None
+    }
 }
 
 /// Checks of the $\boxplus$/$\boxminus$ axioms for any [`Manifold`], for property-based tests.
@@ -929,7 +970,7 @@ pub mod axioms {
 /// # Ok::<(), axioms::AxiomViolation<f64>>(())
 /// ```
 pub mod euclidean {
-    use super::{Allocator, DefaultAllocator, Dim, Manifold, OVector, RealField, Tangent};
+    use super::{Allocator, DefaultAllocator, Dim, Manifold, OMatrix, OVector, RealField, Tangent};
 
     impl<T, D> Manifold for OVector<T, D>
     where
@@ -949,6 +990,14 @@ pub mod euclidean {
         /// $y \boxminus x = y - x$.
         fn boxminus(&self, x: &Self) -> Tangent<Self> {
             self - x
+        }
+        /// $G = I$: translation does not change the tangent space.
+        fn reset_jacobian(&self, correction: &Tangent<Self>) -> Option<OMatrix<T, D, D>>
+        where
+            DefaultAllocator: Allocator<D, D>,
+        {
+            let (rows, _) = correction.shape_generic();
+            Some(OMatrix::identity_generic(rows, rows))
         }
     }
     #[cfg(test)]
@@ -1383,8 +1432,8 @@ pub mod so2 {
             Self { rotation }
         }
         /// $y \boxminus x = \operatorname{Log}(x^{-1} \cdot y) \in (-\pi, \pi]$.
-        fn boxminus(&self, x: &Self) -> Tangent<Self> {
-            Vector1::new(log(&(x.rotation.inverse() * self.rotation.clone())))
+        fn boxminus(&self, base: &Self) -> Tangent<Self> {
+            Vector1::new(log(&(base.rotation.inverse() * self.rotation.clone())))
         }
     }
 
@@ -1404,30 +1453,30 @@ pub mod so2 {
 
         proptest! {
             #[test]
-            fn axioms_f64(x in -PI..=PI, y in -PI..=PI, d in -MAX_STEP..MAX_STEP) {
-                axioms::check(&So2::from_radians(x), &So2::from_radians(y), &Vector1::new(d), 1e-12)?;
+            fn axioms_f64(state in -PI..=PI, target in -PI..=PI, delta in -MAX_STEP..MAX_STEP) {
+                axioms::check(&So2::from_radians(state), &So2::from_radians(target), &Vector1::new(delta), 1e-12)?;
             }
 
             #[test]
-            fn axioms_f32(x in -PI..=PI, y in -PI..=PI, d in -MAX_STEP..MAX_STEP) {
-                let (x, y, d): (f32, f32, f32) = (nalgebra::convert(x), nalgebra::convert(y), nalgebra::convert(d));
-                axioms::check(&So2::from_radians(x), &So2::from_radians(y), &Vector1::new(d), 1e-5)?;
+            fn axioms_f32(state in -PI..=PI, target in -PI..=PI, delta in -MAX_STEP..MAX_STEP) {
+                let (state, target, delta): (f32, f32, f32) = (nalgebra::convert(state), nalgebra::convert(target), nalgebra::convert(delta));
+                axioms::check(&So2::from_radians(state), &So2::from_radians(target), &Vector1::new(delta), 1e-5)?;
             }
 
             #[test]
-            fn boxminus_is_in_half_open_range(x in -10.0..10.0_f64, y in -10.0..10.0_f64) {
-                let d = So2::from_radians(y).boxminus(&So2::from_radians(x)).x;
-                prop_assert!(-PI < d && d <= PI, "{d} outside (-π, π]");
+            fn boxminus_is_in_half_open_range(state in -10.0..10.0_f64, target in -10.0..10.0_f64) {
+                let delta = So2::from_radians(target).boxminus(&So2::from_radians(state)).x;
+                prop_assert!(-PI < delta && delta <= PI, "{delta} outside (-π, π]");
             }
 
             /// Repeated small steps keep the stored complex number on the unit circle.
             #[test]
             fn boxplus_stays_normalized(steps in prop::collection::vec(-MAX_STEP..MAX_STEP, 1..2000)) {
-                let mut x = So2::from_radians(0.3);
-                for d in steps {
-                    x = x.boxplus(&Vector1::new(d));
+                let mut state = So2::from_radians(0.3);
+                for delta in steps {
+                    state = state.boxplus(&Vector1::new(delta));
                 }
-                prop_assert!((x.unit_complex().norm() - 1.0).abs() < 4.0 * f64::EPSILON);
+                prop_assert!((state.unit_complex().norm() - 1.0).abs() < 4.0 * f64::EPSILON);
             }
         }
 
@@ -1444,8 +1493,8 @@ pub mod so2 {
         #[test]
         fn half_turn_is_plus_pi() {
             let identity = So2::<f64>::identity();
-            for im in [0.0, -0.0] {
-                let half = So2::from_unit_complex(UnitComplex::new_unchecked(Complex::new(-1.0, im)));
+            for imaginary in [0.0, -0.0] {
+                let half = So2::from_unit_complex(UnitComplex::new_unchecked(Complex::new(-1.0, imaginary)));
                 assert_eq!(half.radians(), PI);
                 assert_eq!(half.boxminus(&identity).x, PI);
             }
@@ -1454,26 +1503,26 @@ pub mod so2 {
         /// Just either side of $\pm\pi$: the result stays in $(-\pi, \pi]$ and on the short side.
         #[test]
         fn near_pi_stays_in_range() {
-            let x = So2::<f64>::identity();
+            let state = So2::<f64>::identity();
             for (angle, expected) in [
                 (PI - 1e-9, PI - 1e-9),
                 (PI + 1e-9, -PI + 1e-9),
                 (-PI + 1e-9, -PI + 1e-9),
                 (-PI - 1e-9, PI - 1e-9),
             ] {
-                let d = So2::from_radians(angle).boxminus(&x).x;
-                assert!(-PI < d && d <= PI, "{angle}: {d} outside (-π, π]");
-                assert!((d - expected).abs() < 1e-12, "{angle}: {d} != {expected}");
+                let delta = So2::from_radians(angle).boxminus(&state).x;
+                assert!(-PI < delta && delta <= PI, "{angle}: {delta} outside (-π, π]");
+                assert!((delta - expected).abs() < 1e-12, "{angle}: {delta} != {expected}");
             }
         }
 
         /// Axioms at targeted points near the wrap, with steps near the injectivity radius.
         #[test]
         fn axioms_near_pi() {
-            for x in [PI, -PI, PI - 1e-9, -PI + 1e-9] {
-                for d in [MAX_STEP, -MAX_STEP, 1e-12, -1e-12] {
-                    let (x, d) = (So2::from_radians(x), Vector1::new(d));
-                    axioms::check(&x, &x.boxplus(&d), &d, 1e-12).unwrap();
+            for state in [PI, -PI, PI - 1e-9, -PI + 1e-9] {
+                for delta in [MAX_STEP, -MAX_STEP, 1e-12, -1e-12] {
+                    let (state, delta) = (So2::from_radians(state), Vector1::new(delta));
+                    axioms::check(&state, &state.boxplus(&delta), &delta, 1e-12).unwrap();
                 }
             }
         }
@@ -1539,9 +1588,9 @@ pub mod so3 {
         /// How $\boxplus$ and $\boxminus$ compose the perturbation with the state.
         pub trait Side {
             /// The state moved by the perturbation $e = \operatorname{Exp}(\delta)$.
-            fn compose<T: RealField>(x: &UnitQuaternion<T>, e: &UnitQuaternion<T>) -> UnitQuaternion<T>;
+            fn compose<T: RealField>(state: &UnitQuaternion<T>, perturbation: &UnitQuaternion<T>) -> UnitQuaternion<T>;
             /// The perturbation $e$ that takes $x$ to $y$.
-            fn difference<T: RealField>(y: &UnitQuaternion<T>, x: &UnitQuaternion<T>) -> UnitQuaternion<T>;
+            fn difference<T: RealField>(target: &UnitQuaternion<T>, state: &UnitQuaternion<T>) -> UnitQuaternion<T>;
         }
     }
 
@@ -1605,24 +1654,24 @@ pub mod so3 {
 
     impl sealed::Side for Right {
         /// $x \cdot e$.
-        fn compose<T: RealField>(x: &UnitQuaternion<T>, e: &UnitQuaternion<T>) -> UnitQuaternion<T> {
-            x * e
+        fn compose<T: RealField>(state: &UnitQuaternion<T>, perturbation: &UnitQuaternion<T>) -> UnitQuaternion<T> {
+            state * perturbation
         }
         /// $x^{-1} y$.
-        fn difference<T: RealField>(y: &UnitQuaternion<T>, x: &UnitQuaternion<T>) -> UnitQuaternion<T> {
-            x.inverse() * y
+        fn difference<T: RealField>(target: &UnitQuaternion<T>, state: &UnitQuaternion<T>) -> UnitQuaternion<T> {
+            state.inverse() * target
         }
     }
     impl Perturbation for Right {}
 
     impl sealed::Side for Left {
         /// $e \cdot x$.
-        fn compose<T: RealField>(x: &UnitQuaternion<T>, e: &UnitQuaternion<T>) -> UnitQuaternion<T> {
-            e * x
+        fn compose<T: RealField>(state: &UnitQuaternion<T>, perturbation: &UnitQuaternion<T>) -> UnitQuaternion<T> {
+            perturbation * state
         }
         /// $y\, x^{-1}$.
-        fn difference<T: RealField>(y: &UnitQuaternion<T>, x: &UnitQuaternion<T>) -> UnitQuaternion<T> {
-            y * x.inverse()
+        fn difference<T: RealField>(target: &UnitQuaternion<T>, state: &UnitQuaternion<T>) -> UnitQuaternion<T> {
+            target * state.inverse()
         }
     }
     impl Perturbation for Left {}
@@ -1695,8 +1744,8 @@ pub mod so3 {
         /// use estimate::manifold::so3::{Left, So3};
         /// use estimate::nalgebra::{UnitQuaternion, Vector3};
         ///
-        /// let q = UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, 0.5_f64));
-        /// let attitude: So3<f64, Left> = So3::from_unit_quaternion(q);
+        /// let quaternion = UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, 0.5_f64));
+        /// let attitude: So3<f64, Left> = So3::from_unit_quaternion(quaternion);
         /// assert!((attitude.rotation_vector().z - 0.5).abs() < 1e-12);
         /// ```
         pub const fn from_unit_quaternion(rotation: UnitQuaternion<T>) -> Self {
@@ -1865,27 +1914,32 @@ pub mod so3 {
     /// k(\theta) = \frac{\sin(\theta/2)}{\theta} \approx \frac{1}{2} - \frac{\theta^2}{48}
     /// \quad (\theta < \sqrt[4]{\varepsilon})
     /// ```
-    fn exp<T: RealField>(phi: &Vector3<T>) -> UnitQuaternion<T> {
-        let theta = overflow_safe_norm(phi);
+    fn exp<T: RealField>(rotation_vector: &Vector3<T>) -> UnitQuaternion<T> {
+        let angle = overflow_safe_norm(rotation_vector);
         let half: T = nalgebra::convert(0.5);
-        let half_theta = theta.clone() * half.clone();
-        let k = if theta < small_angle() {
-            half - theta.clone() * theta / nalgebra::convert(48.0)
+        let half_angle = angle.clone() * half.clone();
+        let scale = if angle < small_angle() {
+            half - angle.clone() * angle / nalgebra::convert(48.0)
         } else {
-            half_theta.clone().sin() / theta
+            half_angle.clone().sin() / angle
         };
-        let v = phi * k;
-        UnitQuaternion::new_unchecked(Quaternion::new(half_theta.cos(), v.x.clone(), v.y.clone(), v.z.clone()))
+        let vector_part = rotation_vector * scale;
+        UnitQuaternion::new_unchecked(Quaternion::new(
+            half_angle.cos(),
+            vector_part.x.clone(),
+            vector_part.y.clone(),
+            vector_part.z.clone(),
+        ))
     }
 
-    /// $\lVert \phi \rVert$ with the largest component factored out, so the squares cannot overflow
-    /// (or underflow) for any finite $\phi$.
-    fn overflow_safe_norm<T: RealField>(phi: &Vector3<T>) -> T {
-        let scale = phi.amax();
+    /// $\lVert v \rVert$ with the largest component factored out, so the squares cannot overflow
+    /// (or underflow) for any finite $v$.
+    fn overflow_safe_norm<T: RealField>(vector: &Vector3<T>) -> T {
+        let scale = vector.amax();
         if scale == T::zero() || !scale.is_finite() {
-            return phi.norm();
+            return vector.norm();
         }
-        (phi / scale.clone()).norm() * scale
+        (vector / scale.clone()).norm() * scale
     }
 
     /// Whether the first non-zero component of `axis` is negative: the tie-break that makes
@@ -1910,21 +1964,24 @@ pub mod so3 {
     /// \quad (\lVert v \rVert < \sqrt[4]{\varepsilon})
     /// ```
     fn log<T: RealField>(rotation: &UnitQuaternion<T>) -> Vector3<T> {
-        let q = rotation.quaternion();
-        let (w, v) = if q.w < T::zero() || (q.w == T::zero() && leading_component_negative(&q.imag())) {
-            (-q.w.clone(), -q.imag())
+        let quaternion = rotation.quaternion();
+        let (scalar_part, vector_part) = if quaternion.w < T::zero()
+            || (quaternion.w == T::zero() && leading_component_negative(&quaternion.imag()))
+        {
+            (-quaternion.w.clone(), -quaternion.imag())
         } else {
-            (q.w.clone(), q.imag())
+            (quaternion.w.clone(), quaternion.imag())
         };
-        let n = v.norm();
+        let vector_norm = vector_part.norm();
         let two: T = nalgebra::convert(2.0);
-        let g = if n < small_angle() {
+        let scale = if vector_norm < small_angle() {
             let three: T = nalgebra::convert(3.0);
-            two / w.clone() * (T::one() - n.clone() * n / (three * w.clone() * w))
+            two / scalar_part.clone()
+                * (T::one() - vector_norm.clone() * vector_norm / (three * scalar_part.clone() * scalar_part))
         } else {
-            two * n.clone().atan2(w) / n
+            two * vector_norm.clone().atan2(scalar_part) / vector_norm
         };
-        v * g
+        vector_part * scale
     }
 
     impl<T: RealField, P: Perturbation> Manifold for So3<T, P> {
@@ -1942,8 +1999,8 @@ pub mod so3 {
         }
         /// $y \boxminus x = \operatorname{Log}(x^{-1} y)$ (right) or
         /// $\operatorname{Log}(y\, x^{-1})$ (left).
-        fn boxminus(&self, x: &Self) -> Tangent<Self> {
-            log(&P::difference(&self.rotation, &x.rotation))
+        fn boxminus(&self, base: &Self) -> Tangent<Self> {
+            log(&P::difference(&self.rotation, &base.rotation))
         }
     }
 
@@ -1970,55 +2027,57 @@ pub mod so3 {
 
         /// A random rotation, built with nalgebra's own exponential so it is independent of ours.
         fn rotation<P: Perturbation>() -> impl Strategy<Value = So3<f64, P>> {
-            rotation_vector(PI).prop_map(|phi| So3::from_unit_quaternion(UnitQuaternion::from_scaled_axis(phi)))
+            rotation_vector(PI).prop_map(|rotation_vector| {
+                So3::from_unit_quaternion(UnitQuaternion::from_scaled_axis(rotation_vector))
+            })
         }
 
         proptest! {
             #[test]
-            fn axioms_right(x in rotation::<Right>(), y in rotation::<Right>(), d in rotation_vector(MAX_ANGLE)) {
-                axioms::check(&x, &y, &d, 1e-9)?;
+            fn axioms_right(state in rotation::<Right>(), target in rotation::<Right>(), delta in rotation_vector(MAX_ANGLE)) {
+                axioms::check(&state, &target, &delta, 1e-9)?;
             }
 
             #[test]
-            fn axioms_left(x in rotation::<Left>(), y in rotation::<Left>(), d in rotation_vector(MAX_ANGLE)) {
-                axioms::check(&x, &y, &d, 1e-9)?;
+            fn axioms_left(state in rotation::<Left>(), target in rotation::<Left>(), delta in rotation_vector(MAX_ANGLE)) {
+                axioms::check(&state, &target, &delta, 1e-9)?;
             }
 
             #[test]
-            fn axioms_f32(x in rotation_vector(PI), y in rotation_vector(PI), d in rotation_vector(3.1)) {
-                let to_f32 = |v: Vector3<f64>| v.map(|c| -> f32 { nalgebra::convert(c) });
-                let x = So3::<f32, Right>::from_rotation_vector(&to_f32(x));
-                let y = So3::<f32, Right>::from_rotation_vector(&to_f32(y));
-                axioms::check(&x, &y, &to_f32(d), 1e-3)?;
+            fn axioms_f32(state in rotation_vector(PI), target in rotation_vector(PI), delta in rotation_vector(3.1)) {
+                let to_f32 = |vector_part: Vector3<f64>| vector_part.map(|c| -> f32 { nalgebra::convert(c) });
+                let state = So3::<f32, Right>::from_rotation_vector(&to_f32(state));
+                let target = So3::<f32, Right>::from_rotation_vector(&to_f32(target));
+                axioms::check(&state, &target, &to_f32(delta), 1e-3)?;
             }
 
             /// $\lVert y \boxminus x \rVert \le \pi$ for any pair, either side.
             #[test]
-            fn boxminus_is_shortest(x in rotation::<Right>(), y in rotation::<Right>()) {
-                prop_assert!(y.boxminus(&x).norm() <= PI);
-                let (xl, yl) = (So3::<f64, Left>::from_unit_quaternion(x.rotation), So3::<f64, Left>::from_unit_quaternion(y.rotation));
-                prop_assert!(yl.boxminus(&xl).norm() <= PI);
+            fn boxminus_is_shortest(state in rotation::<Right>(), target in rotation::<Right>()) {
+                prop_assert!(target.boxminus(&state).norm() <= PI);
+                let (left_state, left_target) = (So3::<f64, Left>::from_unit_quaternion(state.rotation), So3::<f64, Left>::from_unit_quaternion(target.rotation));
+                prop_assert!(left_target.boxminus(&left_state).norm() <= PI);
             }
 
             /// The two sides are related by the adjoint: $\delta_{\text{left}} = R(x)\, \delta_{\text{right}}$.
             #[test]
-            fn sides_related_by_adjoint(x in rotation::<Right>(), d in rotation_vector(MAX_ANGLE)) {
-                let xl = So3::<f64, Left>::from_unit_quaternion(x.rotation);
-                let d_left = x.rotation * d;
+            fn sides_related_by_adjoint(state in rotation::<Right>(), delta in rotation_vector(MAX_ANGLE)) {
+                let left_state = So3::<f64, Left>::from_unit_quaternion(state.rotation);
+                let left_delta = state.rotation * delta;
                 // Same rotation reached both ways…
-                prop_assert!(x.boxplus(&d).rotation.angle_to(&xl.boxplus(&d_left).rotation) < 1e-12);
+                prop_assert!(state.boxplus(&delta).rotation.angle_to(&left_state.boxplus(&left_delta).rotation) < 1e-12);
                 // …and ⊟ recovers each side's own tangent vector.
-                prop_assert!((xl.boxplus(&d_left).boxminus(&xl) - d_left).norm() < 1e-9);
+                prop_assert!((left_state.boxplus(&left_delta).boxminus(&left_state) - left_delta).norm() < 1e-9);
             }
 
             /// Many steps keep the quaternion on the unit sphere.
             #[test]
             fn boxplus_stays_normalized(steps in prop::collection::vec(rotation_vector(1.0), 1..2000)) {
-                let mut x = So3::<f64, Right>::identity();
-                for d in steps {
-                    x = x.boxplus(&d);
+                let mut state = So3::<f64, Right>::identity();
+                for delta in steps {
+                    state = state.boxplus(&delta);
                 }
-                prop_assert!((x.rotation.norm() - 1.0).abs() < 4.0 * f64::EPSILON);
+                prop_assert!((state.rotation.norm() - 1.0).abs() < 4.0 * f64::EPSILON);
             }
         }
 
@@ -2042,8 +2101,8 @@ pub mod so3 {
                 3.0,
                 PI - 1e-6,
             ] {
-                let phi = axis * angle;
-                let err = (log(&exp(&phi)) - phi).norm();
+                let rotation_vector = axis * angle;
+                let err = (log(&exp(&rotation_vector)) - rotation_vector).norm();
                 assert!(
                     err <= 4.0 * f64::EPSILON * angle.max(1e-300),
                     "angle {angle}: error {err}"
@@ -2054,32 +2113,36 @@ pub mod so3 {
         /// Our $\operatorname{Exp}$ agrees with nalgebra's away from the edge cases.
         #[test]
         fn exp_matches_nalgebra() {
-            let phi = Vector3::new(0.3, -1.1, 0.7);
-            assert!(exp(&phi).angle_to(&UnitQuaternion::from_scaled_axis(phi)) < 1e-15);
+            let rotation_vector = Vector3::new(0.3, -1.1, 0.7);
+            assert!(exp(&rotation_vector).angle_to(&UnitQuaternion::from_scaled_axis(rotation_vector)) < 1e-15);
         }
 
         /// Double cover: $q$ and $-q$ give the same $\boxminus$, and a turn just short of $\pi$ is
         /// not reported as the long way round.
         #[test]
         fn double_cover_near_pi() {
-            let d = Vector3::new(0.0, 0.6, 0.8) * (PI - 1e-9);
-            let x = So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.2, 0.1, -0.4));
-            let y = x.boxplus(&d);
-            let q = y.rotation.quaternion();
-            let y_neg =
-                So3::<f64, Right>::from_unit_quaternion(UnitQuaternion::new_unchecked(Quaternion::from(-q.coords)));
-            assert!((y.boxminus(&x) - d).norm() < 1e-9);
-            assert!((y_neg.boxminus(&x) - d).norm() < 1e-9);
-            assert!(y.boxminus(&x).norm() <= PI);
+            let delta = Vector3::new(0.0, 0.6, 0.8) * (PI - 1e-9);
+            let state = So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.2, 0.1, -0.4));
+            let target = state.boxplus(&delta);
+            let quaternion = target.rotation.quaternion();
+            let negated_target = So3::<f64, Right>::from_unit_quaternion(UnitQuaternion::new_unchecked(
+                Quaternion::from(-quaternion.coords),
+            ));
+            assert!((target.boxminus(&state) - delta).norm() < 1e-9);
+            assert!((negated_target.boxminus(&state) - delta).norm() < 1e-9);
+            assert!(target.boxminus(&state).norm() <= PI);
         }
 
         /// Exactly a half turn: $\lVert y \boxminus x \rVert = \pi$, with either sign of $q$.
         #[test]
         fn exact_half_turn() {
             let identity = So3::<f64, Right>::identity();
-            for w in [0.0, -0.0] {
+            for scalar_part in [0.0, -0.0] {
                 let half = So3::<f64, Right>::from_unit_quaternion(UnitQuaternion::new_unchecked(Quaternion::new(
-                    w, 0.0, 0.0, 1.0,
+                    scalar_part,
+                    0.0,
+                    0.0,
+                    1.0,
                 )));
                 assert!((half.boxminus(&identity).norm() - PI).abs() < 1e-15);
             }
@@ -2125,10 +2188,10 @@ pub mod so3 {
         /// Left and right differ in general: $\operatorname{Exp}(\delta) \cdot x \ne x \cdot \operatorname{Exp}(\delta)$.
         #[test]
         fn sides_differ() {
-            let phi = Vector3::new(0.0, 0.0, 1.0);
-            let d = Vector3::new(0.3, 0.0, 0.0);
-            let right = So3::<f64, Right>::from_rotation_vector(&phi).boxplus(&d);
-            let left = So3::<f64, Left>::from_rotation_vector(&phi).boxplus(&d);
+            let rotation_vector = Vector3::new(0.0, 0.0, 1.0);
+            let delta = Vector3::new(0.3, 0.0, 0.0);
+            let right = So3::<f64, Right>::from_rotation_vector(&rotation_vector).boxplus(&delta);
+            let left = So3::<f64, Left>::from_rotation_vector(&rotation_vector).boxplus(&delta);
             assert!(right.rotation.angle_to(&left.rotation) > 0.1);
         }
 
@@ -2136,13 +2199,13 @@ pub mod so3 {
         #[test]
         fn axioms_targeted() {
             let axis = Vector3::new(0.3, -0.4, 0.5).normalize();
-            let x = Vector3::new(1.0, 2.0, -0.5);
+            let state = Vector3::new(1.0, 2.0, -0.5);
             for angle in [0.0, 1e-12, 1e-8, 1e-4, MAX_ANGLE] {
-                let d = axis * angle;
-                let xr = So3::<f64, Right>::from_rotation_vector(&x);
-                let xl = So3::<f64, Left>::from_rotation_vector(&x);
-                axioms::check(&xr, &xr.boxplus(&d), &d, 1e-12).unwrap();
-                axioms::check(&xl, &xl.boxplus(&d), &d, 1e-12).unwrap();
+                let delta = axis * angle;
+                let right_state = So3::<f64, Right>::from_rotation_vector(&state);
+                let left_state = So3::<f64, Left>::from_rotation_vector(&state);
+                axioms::check(&right_state, &right_state.boxplus(&delta), &delta, 1e-12).unwrap();
+                axioms::check(&left_state, &left_state.boxplus(&delta), &delta, 1e-12).unwrap();
             }
         }
     }

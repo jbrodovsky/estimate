@@ -23,6 +23,19 @@ minor version bump (0.x) may contain breaking changes.
   (`Right` body frame, `Left` world frame) as a type parameter, and in-house $\operatorname{Exp}$ /
   $\operatorname{Log}$ accurate at $\theta \to 0$ and $\theta \to \pi$. Axis-angle
   constructors carry the unit: `from_axis_radians` / `from_axis_degrees`.
+- `covariance::Covariance` (propagate, gain, update) and `covariance::Dense`, a full-matrix
+  covariance with a Joseph-form update. `Gain` carries $K$, $S$, NIS and the measurement
+  log-likelihood.
+- Model traits: `ProcessModel<X>`, `MeasurementModel<X>`, `GaussianProcess`,
+  `GaussianMeasurement`, and `LinearizeProcess` / `LinearizeMeasurement` with a default
+  central-finite-difference Jacobian taken through $\boxplus$ / $\boxminus$.
+- Filter traits `Predict<P>`, `Update<H>` and `UpdateReport` (`log_marginal_likelihood`), with
+  the unchanged-on-error contract, and `gaussian::GaussianReport` (innovation, $S$, NIS).
+- `Manifold::reset_jacobian`, a provided method for an exact covariance-reset Jacobian ($I$ on
+  $\mathbb{R}^n$), and `covariance::Gain::new` for covariance representations other than `Dense`.
+- `gaussian::KalmanFilter`: the KF, EKF and ESKF as one type, with aliases `Kf`, `Ekf` and
+  `EkfDyn`, an opt-in covariance reset, and `model::LinearProcess` / `LinearMeasurement` for the
+  linear case.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.

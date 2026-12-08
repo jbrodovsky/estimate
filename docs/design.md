@@ -34,6 +34,55 @@ decisions that shape the code.
    not a proptest dependency. Implementors supply the sampling (δ inside the injectivity radius)
    and call `check` from `proptest!`; `AxiomViolation: Error`, so `?` reports it. Equality on 𝓜
    is measured through ⊟, so the harness needs nothing beyond the trait.
+10. **Covariance trait:** `Covariance<T, N>` owns propagate ($FPF^\top + Q$), gain
+    ($S$, $K$ by Cholesky solve, never $S^{-1}$) and update (Joseph form in `Dense`); filters
+    never read or write $P$ except through it, and `dense()` is for reports only. `Gain` keeps
+    the Cholesky factor of $S$ so NIS and $\log p(z_k \mid z_{1:k-1})$ need no second
+    factorization. Square-root and UD forms fit without forming $P$. The UKF's
+    $P \leftarrow P - K S K^\top$ will be a second update method on the trait, added in v0.2.
+    `Dyn` shapes are checked and returned as `DimensionMismatch`, since the
+    `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
+
+11. **Model traits:** `ProcessModel<X> { Input }` and `MeasurementModel<X> { Z }` put no bound on
+    `X` (histogram states are not manifolds). `GaussianProcess<X: Manifold>` gives
+    `transition` ($f$) and `process_noise` ($Q$); `GaussianMeasurement<X: Manifold>` requires
+    `Z: Manifold<Scalar = X::Scalar>` and gives `observe` ($h$) and `measurement_noise` ($R$), so
+    the innovation is $z \boxminus h(x)$. These are infallible (plain math; filters check outputs
+    for non-finite values). `LinearizeProcess::transition_jacobian` ($F$) and
+    `LinearizeMeasurement::observation_jacobian` ($H$) return `Result` and default to central
+    differences with an absolute step $\varepsilon^{1/3}$; the dimensions come from
+    $x \boxminus x$, so `Dyn` needs no size conversion. Names describe the quantity, not the
+    symbol (James, 2026-12-08); docs give the symbol alongside.
+
+12. **Filter traits:** `Predict<P: ProcessModel<Self::State>>` and
+    `Update<H: MeasurementModel<Self::State>>` on top of `Filter`, static dispatch only, with
+    requirements on the `impl`. `Update` has an associated `Report: UpdateReport`;
+    `UpdateReport { type Scalar; fn log_marginal_likelihood() }` puts no `Manifold` bound on
+    anything, so histogram filters fit. Gaussian filters report `gaussian::GaussianReport`
+    (innovation, $S$, NIS). Contract: on `Err` the belief is unchanged, including `Gated`.
+    Generic code over a filter names its state: `F: Filter<State = X> + Predict<P> + Update<H>`.
+    - **RBPF check:** `Rbpf<Pf, G>` holds particles of the nonlinear substate, each carrying a
+      `G: Filter` over the linear substate. `impl<P> Predict<P> for Rbpf<..>` where `P` splits
+      into a `SampleProcess` for $x^n$ and a `GaussianProcess` conditioned on it, calling
+      `G::predict` per particle; `Update<H>` calls `G::update` per particle and uses each
+      report's `log_marginal_likelihood()` as that particle's log-weight increment. Nothing
+      beyond these traits is needed.
+    - **Rollback check:** `Rollback<F: Filter + Clone>` keeps `(t, F, input)` snapshots and
+      implements `Predict<P>`/`Update<H>` wherever `F` does, forwarding; an out-of-sequence
+      update restores the snapshot before $t$, applies it, and re-predicts. It relies on the
+      unchanged-on-`Err` contract so a failed replay can restore the pre-replay filter.
+
+13. **One Kalman filter:** `gaussian::KalmanFilter<X, C>` is the KF, EKF and ESKF. `Kf<X>` and
+    `Ekf<X>` are aliases of it with `C = Dense`, and `EkfDyn = Ekf<DVector<f64>>` (alloc). There is
+    no linear-only code path: `model::LinearProcess` / `LinearMeasurement` implement the
+    linearization traits with their exact matrices. The covariance reset $P \leftarrow G P G^\top$
+    is opt-in (`with_covariance_reset`), off by default. $G$ comes from the provided
+    `Manifold::reset_jacobian` when a state knows it ($\mathbb{R}^n$ returns $I$ exactly), else
+    central differences, which round away for states with very large coordinates. Predict and update compute into temporaries and commit last, so
+    a failed step leaves the belief bit-identical. Approved by James, 2026-12-08.
+14. **Naming:** functions and variables have descriptive names (`transition`, `observe`,
+    `process_noise`, `measurement_noise`, `kalman_gain`, `innovation_covariance`), never bare
+    math symbols. Docs give the symbol next to the name. Standing rule from James, 2026-12-08.
 
 ## Constraints
 

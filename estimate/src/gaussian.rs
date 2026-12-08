@@ -1,3 +1,1079 @@
 //! Gaussian filters: mean on the manifold, covariance in its tangent space.
 //!
 //! Roadmap: KF and EKF/ESKF (v0.1); UKF and information filter (v0.2); EnKF (v0.3).
+//!
+//! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`], [`Ekf`] and
+//!   `EkfDyn` are aliases of it, not separate types
+//! - [`Gaussian`] — the belief: a mean $x \in \mathcal{M}$ and a covariance in its tangent space
+//! - [`GaussianReport`] — what a Gaussian update reports: innovation, its covariance, NIS and
+//!   $\log p(z_k \mid z_{1:k-1})$
+//!
+//! # Examples
+//!
+//! ```
+//! use estimate::FilterError;
+//! use estimate::covariance::{Covariance, Dense};
+//! use estimate::filter::UpdateReport;
+//! use estimate::gaussian::GaussianReport;
+//! use estimate::nalgebra::{Matrix1, Vector1};
+//!
+//! let gain = Dense::new(Matrix1::new(3.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+//! let report = GaussianReport::new(&gain, Vector1::new(2.0))?;
+//! assert_eq!(report.nis(), 1.0);
+//! assert!(report.log_marginal_likelihood() < 0.0);
+//! # Ok::<(), FilterError>(())
+//! ```
+
+use nalgebra::allocator::Allocator;
+use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
+
+use crate::FilterError;
+use crate::covariance::{Covariance, Dense, Gain};
+use crate::filter::{Filter, Predict, Update, UpdateReport};
+use crate::manifold::{Manifold, Tangent};
+use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, central_difference};
+
+/// The report of a Gaussian measurement update.
+///
+/// ```math
+/// y = z \boxminus h(x), \qquad S = H P H^\top + R, \qquad
+/// \epsilon_\nu = y^\top S^{-1} y, \qquad
+/// \log p(z_k \mid z_{1:k-1}) = -\tfrac{1}{2} \left( \epsilon_\nu + \log\lvert 2\pi S \rvert \right)
+/// ```
+///
+/// The innovation $y$ and its covariance $S$ are what a Gaussian filter knows beyond the
+/// log-likelihood. The NIS $\epsilon_\nu$ is $\chi^2_m$-distributed for a consistent filter, so
+/// it is the usual statistic for gating and for consistency tests.
+///
+/// # Examples
+///
+/// Gating on the NIS at the 99% point of $\chi^2_1$:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::gaussian::GaussianReport;
+/// use estimate::nalgebra::{Matrix1, Vector1};
+///
+/// let gain = Dense::new(Matrix1::new(0.5))?.gain(&Matrix1::new(1.0), &Matrix1::new(0.5))?;
+/// let outlier = GaussianReport::new(&gain, Vector1::new(10.0))?;
+/// assert!(outlier.nis() > 6.63);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GaussianReport<T: RealField, M: Dim>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M>,
+{
+    /// $y = z \boxminus h(x)$.
+    innovation: OVector<T, M>,
+    /// $S$.
+    innovation_covariance: OMatrix<T, M, M>,
+    /// $y^\top S^{-1} y$.
+    nis: T,
+    /// $\log p(z_k \mid z_{1:k-1})$.
+    log_likelihood: T,
+}
+
+impl<T: RealField, M: Dim> GaussianReport<T, M>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M>,
+{
+    /// Builds the report from the update's gain and innovation.
+    ///
+    /// # Arguments
+    ///
+    /// * `gain` - The [`Gain`] used for the update; supplies $S$ and its Cholesky factor.
+    /// * `innovation` - The innovation $y = z \boxminus h(x)$, with $m$ rows.
+    ///
+    /// # Returns
+    ///
+    /// The report, with NIS and log-likelihood computed from the stored factor of $S$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $y$ does not have $m$ rows, and
+    /// [`FilterError::NonFinite`] if the NIS or log-likelihood is not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::gaussian::GaussianReport;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let gain = Dense::new(Matrix1::new(3.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// let report = GaussianReport::new(&gain, Vector1::new(2.0))?;
+    /// assert_eq!(report.innovation(), &Vector1::new(2.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new<N: Dim>(gain: &Gain<T, N, M>, innovation: OVector<T, M>) -> Result<Self, FilterError>
+    where
+        DefaultAllocator: Allocator<N, M>,
+    {
+        let nis = gain.nis(&innovation)?;
+        let log_likelihood = gain.log_likelihood(&innovation)?;
+        Ok(Self {
+            innovation,
+            innovation_covariance: gain.innovation_covariance().clone(),
+            nis,
+            log_likelihood,
+        })
+    }
+
+    /// The innovation $y = z \boxminus h(x)$.
+    ///
+    /// # Returns
+    ///
+    /// $y$, $m$ rows, in the tangent space of the predicted measurement.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::{Covariance, Dense};
+    /// # use estimate::gaussian::GaussianReport;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # let gain = Dense::new(Matrix1::new(3.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// let report = GaussianReport::new(&gain, Vector1::new(-0.5))?;
+    /// assert_eq!(report.innovation().x, -0.5);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn innovation(&self) -> &OVector<T, M> {
+        &self.innovation
+    }
+
+    /// The innovation covariance $S = H P H^\top + R$.
+    ///
+    /// # Returns
+    ///
+    /// $S$, $m \times m$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::{Covariance, Dense};
+    /// # use estimate::gaussian::GaussianReport;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let gain = Dense::new(Matrix1::new(3.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// let report = GaussianReport::new(&gain, Vector1::new(0.0))?;
+    /// assert_eq!(report.innovation_covariance(), &Matrix1::new(4.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn innovation_covariance(&self) -> &OMatrix<T, M, M> {
+        &self.innovation_covariance
+    }
+
+    /// The normalized innovation squared $\epsilon_\nu = y^\top S^{-1} y$.
+    ///
+    /// # Returns
+    ///
+    /// $\epsilon_\nu \ge 0$; $\chi^2_m$-distributed for a consistent filter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::{Covariance, Dense};
+    /// # use estimate::gaussian::GaussianReport;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let gain = Dense::new(Matrix1::new(3.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// assert_eq!(GaussianReport::new(&gain, Vector1::new(2.0))?.nis(), 1.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn nis(&self) -> T {
+        self.nis.clone()
+    }
+}
+
+impl<T: RealField, M: Dim> UpdateReport for GaussianReport<T, M>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M>,
+{
+    type Scalar = T;
+    fn log_marginal_likelihood(&self) -> T {
+        self.log_likelihood.clone()
+    }
+}
+
+/// A Gaussian belief on a manifold.
+///
+/// The mean $x \in \mathcal{M}$ is a state; the covariance $P$ lives in the tangent space at $x$.
+///
+/// ```math
+/// x_{\text{true}} = x \boxplus \delta, \qquad \delta \sim \mathcal{N}(0, P)
+/// ```
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::filter::Filter;
+/// use estimate::gaussian::Ekf;
+/// use estimate::nalgebra::{Matrix2, Vector2};
+///
+/// let filter = Ekf::new(Vector2::new(1.0, 0.0), Dense::new(Matrix2::identity())?)?;
+/// assert_eq!(filter.belief().mean(), &Vector2::new(1.0, 0.0));
+/// assert_eq!(filter.belief().covariance().dense(), Matrix2::identity());
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gaussian<X, C> {
+    /// $x$.
+    mean: X,
+    /// $P$, in the tangent space at $x$.
+    covariance: C,
+}
+
+impl<X, C> Gaussian<X, C> {
+    /// The mean $x \in \mathcal{M}$.
+    ///
+    /// # Returns
+    ///
+    /// A reference to $x$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Filter;
+    /// # use estimate::gaussian::Ekf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let filter = Ekf::new(Vector1::new(3.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// assert_eq!(filter.belief().mean().x, 3.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn mean(&self) -> &X {
+        &self.mean
+    }
+
+    /// The covariance representation of $P$.
+    ///
+    /// # Returns
+    ///
+    /// A reference to the representation; call [`Covariance::dense`] for the matrix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::{Covariance, Dense};
+    /// # use estimate::filter::Filter;
+    /// # use estimate::gaussian::Ekf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let filter = Ekf::new(Vector1::new(3.0), Dense::new(Matrix1::new(2.0))?)?;
+    /// assert_eq!(filter.belief().covariance().dense(), Matrix1::new(2.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn covariance(&self) -> &C {
+        &self.covariance
+    }
+}
+
+/// The Kalman filter on a manifold: one type that is the KF, the EKF and the ESKF.
+///
+/// **There is no separate EKF type.** [`Kf`] and [`Ekf`] are both aliases of this struct with a
+/// dense covariance; which one you write documents your model, not a different algorithm.
+///
+/// ```math
+/// \begin{aligned}
+/// \text{predict:}\quad & x^- = f(x, u), \qquad P^- = F P F^\top + Q \\
+/// \text{update:}\quad & y = z \boxminus h(x^-), \qquad S = H P^- H^\top + R,
+///   \qquad K = P^- H^\top S^{-1} \\
+/// & x = x^- \boxplus K y, \qquad
+///   P = (I - K H) P^- (I - K H)^\top + K R K^\top
+/// \end{aligned}
+/// ```
+///
+/// $F$ and $H$ come from the model's [`LinearizeProcess`] and [`LinearizeMeasurement`] at the
+/// current estimate.
+///
+/// - **KF:** a linear model on $\mathbb{R}^n$ (e.g. [`LinearProcess`](crate::model::LinearProcess)).
+///   $F$ and $H$ are the model's own matrices and $\boxplus$, $\boxminus$ are $+$, $-$, so these
+///   are the textbook equations, and the result is exact.
+/// - **EKF:** a nonlinear model. The same code, linearized at the estimate; the result is a
+///   first-order approximation.
+/// - **ESKF:** a state on a manifold such as $SO(3)$. The covariance lives in the tangent space,
+///   so $\delta$ is the error state, and $x^- \boxplus K y$ is the error injection. Nothing else
+///   changes.
+///
+/// # Covariance reset
+///
+/// After $x = x^- \boxplus K y$, $P$ is still expressed in the tangent space at $x^-$. The
+/// optional reset moves it to the tangent space at $x$:
+///
+/// ```math
+/// P \leftarrow G P G^\top, \qquad
+/// G = \left. \frac{\partial \left[ (x^- \boxplus (K y + \delta)) \boxminus (x^- \boxplus K y)
+///   \right]}{\partial \delta} \right|_{\delta = 0}
+/// ```
+///
+/// It is off by default; turn it on with [`with_covariance_reset`](KalmanFilter::with_covariance_reset).
+/// On $\mathbb{R}^n$, $G = I$, so it changes nothing. On a manifold, $G \approx I$ for small
+/// corrections, which is why many ESKFs skip it; it matters after large corrections, such as the
+/// first GNSS fix or a large attitude error. $G$ is taken by central finite differences, which
+/// costs $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
+///
+/// # Error handling
+///
+/// [`predict`](Predict::predict) and [`update`](Update::update) never panic. On any error the
+/// belief is bit-for-bit unchanged: everything is computed into temporaries and committed last.
+///
+/// # Examples
+///
+/// A constant-velocity tracker on $\mathbb{R}^2$ (position, velocity):
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::Dense;
+/// use estimate::filter::{Filter, Predict, Update, UpdateReport};
+/// use estimate::gaussian::Kf;
+/// use estimate::model::{LinearMeasurement, LinearProcess};
+/// use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Vector1, Vector2};
+///
+/// let dt = 1.0;
+/// let motion = LinearProcess::new(
+///     Matrix2::new(1.0, dt, 0.0, 1.0),
+///     Matrix2x1::zeros(),
+///     Matrix2::new(0.25, 0.5, 0.5, 1.0) * 0.01,
+/// )?;
+/// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5))?;
+///
+/// let mut filter = Kf::new(Vector2::new(0.0_f64, 0.0), Dense::new(Matrix2::identity() * 10.0)?)?;
+/// for (k, position) in [1.1, 1.9, 3.2, 3.9, 5.1].iter().enumerate() {
+///     filter.predict(&motion, &Vector1::zeros())?;
+///     let report = filter.update(&sensor, &Vector1::new(*position))?;
+///     assert!(report.log_marginal_likelihood().is_finite(), "step {k}");
+/// }
+/// // Moving at about one unit per step.
+/// assert!((filter.belief().mean().y - 1.0).abs() < 0.2);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KalmanFilter<X, C> {
+    /// The belief $\mathcal{N}(x, P)$.
+    belief: Gaussian<X, C>,
+    /// Whether to apply $P \leftarrow G P G^\top$ after each update.
+    covariance_reset: bool,
+}
+
+/// The Kalman filter on state `X`, with a dense covariance.
+///
+/// An alias of [`KalmanFilter`], and the same type as [`Ekf`]: there is one Kalman filter in
+/// this crate. Use this name when the model is linear, where the filter is exact.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::Dense;
+/// use estimate::gaussian::Kf;
+/// use estimate::nalgebra::{Matrix2, Vector2};
+///
+/// let filter: Kf<Vector2<f64>> = Kf::new(Vector2::zeros(), Dense::new(Matrix2::identity())?)?;
+/// # let _ = filter;
+/// # Ok::<(), FilterError>(())
+/// ```
+pub type Kf<X> = KalmanFilter<X, Dense<<X as Manifold>::Scalar, <X as Manifold>::Dim>>;
+
+/// The extended Kalman filter on state `X`, with a dense covariance.
+///
+/// An alias of [`KalmanFilter`], and the same type as [`Kf`]. The EKF is not a separate
+/// filter: it is the Kalman filter run with a nonlinear model, linearized at the current
+/// estimate. On a manifold state such as $SO(3)$ the same type is the error-state KF (ESKF).
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::Dense;
+/// use estimate::gaussian::{Ekf, Kf};
+/// use estimate::manifold::so3::{Right, So3};
+/// use estimate::nalgebra::Matrix3;
+///
+/// let attitude: Ekf<So3<f64, Right>> = Ekf::new(So3::identity(), Dense::new(Matrix3::identity() * 0.1)?)?;
+/// // The same type under its other name.
+/// let same: Kf<So3<f64, Right>> = attitude;
+/// # let _ = same;
+/// # Ok::<(), FilterError>(())
+/// ```
+pub type Ekf<X> = Kf<X>;
+
+/// An [`Ekf`] on a runtime-sized $\mathbb{R}^n$ state (`DVector<f64>`), for research code.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::Dense;
+/// use estimate::gaussian::EkfDyn;
+/// use estimate::nalgebra::{DMatrix, DVector};
+///
+/// let filter = EkfDyn::new(DVector::zeros(4), Dense::new(DMatrix::identity(4, 4))?)?;
+/// # let _ = filter;
+/// # Ok::<(), FilterError>(())
+/// ```
+#[cfg(feature = "alloc")]
+pub type EkfDyn = Ekf<nalgebra::DVector<f64>>;
+
+impl<X: Manifold, C: Covariance<X::Scalar, X::Dim>> KalmanFilter<X, C>
+where
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// A filter with prior $\mathcal{N}(x_0, P_0)$ and the covariance reset off.
+    ///
+    /// # Arguments
+    ///
+    /// * `mean` - The prior mean $x_0 \in \mathcal{M}$.
+    /// * `covariance` - The prior covariance $P_0$, in the tangent space at $x_0$.
+    ///
+    /// # Returns
+    ///
+    /// The filter.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $P_0$ is not $n \times n$ for $n$ =
+    /// `mean.tangent_dim()` (only possible with `Dyn`), and [`FilterError::NonFinite`] if $x_0$
+    /// holds a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Kf;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let bad = Kf::new(Vector1::new(f64::NAN), Dense::new(Matrix1::new(1.0))?);
+    /// assert_eq!(bad.unwrap_err(), FilterError::NonFinite);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
+        let state_dim = mean.tangent_dim();
+        let found = covariance.dense().nrows();
+        if found != state_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: state_dim,
+                found,
+            });
+        }
+        if !is_finite(&mean) {
+            return Err(FilterError::NonFinite);
+        }
+        Ok(Self {
+            belief: Gaussian { mean, covariance },
+            covariance_reset: false,
+        })
+    }
+
+    /// Turns the covariance reset $P \leftarrow G P G^\top$ on or off.
+    ///
+    /// See [Covariance reset](KalmanFilter#covariance-reset).
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Whether to reset the covariance after each update.
+    ///
+    /// # Returns
+    ///
+    /// The filter, with the setting applied.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Ekf;
+    /// use estimate::manifold::so3::{Right, So3};
+    /// use estimate::nalgebra::Matrix3;
+    ///
+    /// let filter: Ekf<So3<f64, Right>> =
+    ///     Ekf::new(So3::identity(), Dense::new(Matrix3::identity())?)?.with_covariance_reset(true);
+    /// assert!(filter.covariance_reset());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_covariance_reset(mut self, enabled: bool) -> Self {
+        self.covariance_reset = enabled;
+        self
+    }
+
+    /// Whether the covariance reset is on.
+    ///
+    /// # Returns
+    ///
+    /// `true` if updates apply $P \leftarrow G P G^\top$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Kf;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// assert!(!filter.covariance_reset());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn covariance_reset(&self) -> bool {
+        self.covariance_reset
+    }
+}
+
+impl<X, C> Filter for KalmanFilter<X, C> {
+    type State = X;
+    type Belief = Gaussian<X, C>;
+    fn belief(&self) -> &Gaussian<X, C> {
+        &self.belief
+    }
+}
+
+impl<X, C, P> Predict<P> for KalmanFilter<X, C>
+where
+    X: Manifold,
+    C: Covariance<X::Scalar, X::Dim>,
+    P: GaussianProcess<X> + LinearizeProcess<X>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// $x^- = f(x, u)$, $P^- = F P F^\top + Q$.
+    fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
+        let state = &self.belief.mean;
+        let state_dim = state.tangent_dim();
+        let transition_jacobian = model.transition_jacobian(state, input)?;
+        check_square(&transition_jacobian, state_dim)?;
+        let process_noise = model.process_noise(state, input);
+        let predicted = model.transition(state, input);
+        if predicted.tangent_dim() != state_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: state_dim,
+                found: predicted.tangent_dim(),
+            });
+        }
+        if !is_finite(&predicted) {
+            return Err(FilterError::NonFinite);
+        }
+        let mut predicted_covariance = self.belief.covariance.clone();
+        predicted_covariance.propagate(&transition_jacobian, &process_noise)?;
+        self.belief = Gaussian {
+            mean: predicted,
+            covariance: predicted_covariance,
+        };
+        Ok(())
+    }
+}
+
+impl<X, C, H> Update<H> for KalmanFilter<X, C>
+where
+    X: Manifold,
+    C: Covariance<X::Scalar, X::Dim>,
+    H: GaussianMeasurement<X> + LinearizeMeasurement<X>,
+    DefaultAllocator: Allocator<X::Dim>
+        + Allocator<X::Dim, X::Dim>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, X::Dim>
+        + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
+{
+    type Report = GaussianReport<X::Scalar, <H::Z as Manifold>::Dim>;
+
+    /// $y = z \boxminus h(x^-)$, $K = P^- H^\top S^{-1}$, $x = x^- \boxplus K y$, Joseph update
+    /// of $P$, then the optional reset.
+    fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError> {
+        let prior = &self.belief.mean;
+        let observation_jacobian = model.observation_jacobian(prior)?;
+        let measurement_noise = model.measurement_noise(prior);
+        let predicted_measurement = model.observe(prior);
+        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
+        if measurement.tangent_dim() != predicted_measurement.tangent_dim() {
+            return Err(FilterError::DimensionMismatch {
+                expected: predicted_measurement.tangent_dim(),
+                found: measurement.tangent_dim(),
+            });
+        }
+        let innovation = measurement.boxminus(&predicted_measurement);
+        let gain = self.belief.covariance.gain(&observation_jacobian, &measurement_noise)?;
+        let report = GaussianReport::new(&gain, innovation)?;
+        let correction: Tangent<X> = gain.kalman_gain() * report.innovation();
+        let posterior = prior.boxplus(&correction);
+        if !is_finite(&posterior) {
+            return Err(FilterError::NonFinite);
+        }
+        let mut covariance = self.belief.covariance.clone();
+        covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
+        if self.covariance_reset {
+            let reset_jacobian = match prior.reset_jacobian(&correction) {
+                Some(exact) => exact,
+                None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
+            };
+            let (rows, cols) = reset_jacobian.shape_generic();
+            covariance.propagate(&reset_jacobian, &OMatrix::zeros_generic(rows, cols))?;
+        }
+        self.belief = Gaussian {
+            mean: posterior,
+            covariance,
+        };
+        Ok(report)
+    }
+}
+
+/// Whether a state holds only finite values, checked through $x \boxminus x$ so it works on any
+/// manifold: a NaN or $\pm\infty$ anywhere in $x$ makes it NaN.
+fn is_finite<T: RealField, X: Manifold<Scalar = T>>(state: &X) -> bool
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    state.boxminus(state).iter().all(T::is_finite)
+}
+
+/// `Ok` if a matrix is $n \times n$.
+fn check_square<T: nalgebra::Scalar, R: Dim, C: Dim, S: nalgebra::Storage<T, R, C>>(
+    matrix: &nalgebra::Matrix<T, R, C, S>,
+    state_dim: usize,
+) -> Result<(), FilterError> {
+    let (rows, cols) = matrix.shape();
+    if rows != state_dim {
+        Err(FilterError::DimensionMismatch {
+            expected: state_dim,
+            found: rows,
+        })
+    } else if cols != state_dim {
+        Err(FilterError::DimensionMismatch {
+            expected: state_dim,
+            found: cols,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::PI;
+
+    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix3, SVector, Vector1, Vector2, Vector3};
+
+    use super::{Ekf, Kf};
+    use crate::FilterError;
+    use crate::covariance::{Covariance, Dense};
+    use crate::filter::{Filter, Predict, Update, UpdateReport};
+    use crate::manifold::Manifold;
+    use crate::manifold::so3::{Right, So3};
+    use crate::model::{
+        GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, LinearizeMeasurement, LinearizeProcess,
+        MeasurementModel, ProcessModel,
+    };
+
+    /// A small deterministic generator (SplitMix64 + Box–Muller), so Monte Carlo tests are
+    /// reproducible without a `rand` dependency.
+    struct Normal {
+        seed: u64,
+    }
+
+    impl Normal {
+        fn uniform(&mut self) -> f64 {
+            self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            // 32 random bits in (0, 1].
+            (f64::from(u32::try_from(z >> 32).unwrap()) + 1.0) / 4_294_967_296.0
+        }
+
+        fn sample(&mut self) -> f64 {
+            let (u1, u2) = (self.uniform(), self.uniform());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        }
+
+        /// A sample of $\mathcal{N}(0, \Sigma)$ via the Cholesky factor of $\Sigma$.
+        fn vector<const N: usize>(&mut self, covariance: &nalgebra::SMatrix<f64, N, N>) -> SVector<f64, N> {
+            let factor = covariance.cholesky().unwrap().l();
+            factor * SVector::<f64, N>::from_fn(|_, _| self.sample())
+        }
+    }
+
+    const DT: f64 = 1.0;
+
+    fn constant_velocity() -> LinearProcess<f64, nalgebra::U2, nalgebra::U1> {
+        let process_noise = Matrix2::new(DT.powi(3) / 3.0, DT.powi(2) / 2.0, DT.powi(2) / 2.0, DT) * 0.1;
+        LinearProcess::new(Matrix2::new(1.0, DT, 0.0, 1.0), Matrix2x1::zeros(), process_noise).unwrap()
+    }
+
+    fn position_sensor() -> LinearMeasurement<f64, nalgebra::U1, nalgebra::U2> {
+        LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5)).unwrap()
+    }
+
+    /// Three steps against the textbook equations, written out with explicit inverses.
+    #[test]
+    fn constant_velocity_matches_hand_reference() {
+        let (motion, sensor) = (constant_velocity(), position_sensor());
+        let transition = *motion.transition_matrix();
+        let process_noise = motion.process_noise(&Vector2::zeros(), &Vector1::zeros());
+        let observation = *sensor.observation_matrix();
+        let measurement_noise = Matrix1::new(0.5);
+
+        let (mut mean, mut covariance) = (Vector2::new(0.0, 1.0), Matrix2::identity() * 4.0);
+        let mut filter = Kf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        for measurement in [1.2, 1.9, 3.1] {
+            mean = transition * mean;
+            covariance = transition * covariance * transition.transpose() + process_noise;
+            let innovation_covariance = observation * covariance * observation.transpose() + measurement_noise;
+            let gain = covariance * observation.transpose() * innovation_covariance.try_inverse().unwrap();
+            mean += gain * (Vector1::new(measurement) - observation * mean);
+            covariance = (Matrix2::identity() - gain * observation) * covariance;
+
+            filter.predict(&motion, &Vector1::zeros()).unwrap();
+            filter.update(&sensor, &Vector1::new(measurement)).unwrap();
+            assert!((filter.belief().mean() - mean).norm() < 1e-12);
+            assert!((filter.belief().covariance().dense() - covariance).norm() < 1e-12);
+        }
+    }
+
+    /// $\log p(z_k \mid z_{1:k-1})$ is the density $\mathcal{N}(z; H x^-, S)$, written out.
+    #[test]
+    fn log_likelihood_matches_density() {
+        let (motion, sensor) = (constant_velocity(), position_sensor());
+        let mut filter = Kf::new(Vector2::new(0.0, 1.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
+        filter.predict(&motion, &Vector1::zeros()).unwrap();
+        let predicted_mean = *filter.belief().mean();
+        let predicted_covariance = filter.belief().covariance().dense();
+        let observation = sensor.observation_matrix();
+        let variance = (observation * predicted_covariance * observation.transpose()).x + 0.5;
+        let measurement = 2.3;
+        let residual = measurement - (observation * predicted_mean).x;
+        let expected = -0.5 * (residual * residual / variance + (2.0 * PI * variance).ln());
+        let report = filter.update(&sensor, &Vector1::new(measurement)).unwrap();
+        assert!((report.log_marginal_likelihood() - expected).abs() < 1e-12);
+        assert!((report.innovation_covariance().x - variance).abs() < 1e-12);
+    }
+
+    /// Monte Carlo consistency: average NEES $\approx n = 2$ and NIS $\approx m = 1$ over 50 runs
+    /// of 100 steps, inside their $\chi^2$ bounds.
+    #[test]
+    fn constant_velocity_is_consistent() {
+        let (motion, sensor) = (constant_velocity(), position_sensor());
+        let process_noise = motion.process_noise(&Vector2::zeros(), &Vector1::zeros());
+        let initial_covariance = Matrix2::identity();
+        let mut normal = Normal { seed: 7 };
+        let (runs, steps) = (50, 100);
+        let (mut nees_sum, mut nis_sum) = (0.0, 0.0);
+        for _ in 0..runs {
+            let mut truth = Vector2::new(0.0, 1.0);
+            let start = truth + normal.vector(&initial_covariance);
+            let mut filter = Kf::new(start, Dense::new(initial_covariance).unwrap()).unwrap();
+            for _ in 0..steps {
+                truth = motion.transition_matrix() * truth + normal.vector(&process_noise);
+                let measurement = Vector1::new(truth.x + normal.sample() * 0.5_f64.sqrt());
+                filter.predict(&motion, &Vector1::zeros()).unwrap();
+                nis_sum += filter.update(&sensor, &measurement).unwrap().nis();
+                let error = truth - filter.belief().mean();
+                let covariance = filter.belief().covariance().dense();
+                nees_sum += (error.transpose() * covariance.try_inverse().unwrap() * error).x;
+            }
+        }
+        let samples = f64::from(runs * steps);
+        let (nees, nis) = (nees_sum / samples, nis_sum / samples);
+        // 5000 samples: χ² means within a few percent; bounds leave room for time correlation.
+        std::println!("average NEES {nees}, NIS {nis}");
+        assert!((1.8..2.2).contains(&nees), "average NEES {nees}");
+        assert!((0.9..1.1).contains(&nis), "average NIS {nis}");
+    }
+
+    /// A non-positive-definite $S$ is an error, and the belief is bit-identical afterwards.
+    #[test]
+    fn failed_update_leaves_belief_unchanged() {
+        let mut filter = Kf::new(Vector2::new(1.0, 2.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
+        let before = filter.clone();
+        let broken = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(-10.0)).unwrap();
+        assert_eq!(
+            filter.update(&broken, &Vector1::new(0.0)).unwrap_err(),
+            FilterError::NotPositiveDefinite
+        );
+        assert_eq!(filter, before);
+        let nan = LinearProcess::new(Matrix2::identity(), Matrix2x1::new(1.0, 0.0), Matrix2::identity()).unwrap();
+        assert_eq!(
+            filter.predict(&nan, &Vector1::new(f64::NAN)),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(filter, before);
+    }
+
+    /// A pendulum, state (angle, rate): nonlinear transition, nonlinear horizontal-position
+    /// measurement.
+    struct Pendulum;
+
+    impl ProcessModel<Vector2<f64>> for Pendulum {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Vector2<f64>> for Pendulum {
+        fn transition(&self, state: &Vector2<f64>, _input: &()) -> Vector2<f64> {
+            let step = 0.05;
+            Vector2::new(state.x + state.y * step, state.y - 9.81 * state.x.sin() * step)
+        }
+        fn process_noise(&self, _state: &Vector2<f64>, _input: &()) -> Matrix2<f64> {
+            Matrix2::identity() * 1e-4
+        }
+    }
+
+    impl LinearizeProcess<Vector2<f64>> for Pendulum {}
+
+    /// The same pendulum with its analytic Jacobian.
+    struct AnalyticPendulum;
+
+    impl ProcessModel<Vector2<f64>> for AnalyticPendulum {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Vector2<f64>> for AnalyticPendulum {
+        fn transition(&self, state: &Vector2<f64>, input: &()) -> Vector2<f64> {
+            Pendulum.transition(state, input)
+        }
+        fn process_noise(&self, state: &Vector2<f64>, input: &()) -> Matrix2<f64> {
+            Pendulum.process_noise(state, input)
+        }
+    }
+
+    impl LinearizeProcess<Vector2<f64>> for AnalyticPendulum {
+        fn transition_jacobian(&self, state: &Vector2<f64>, _input: &()) -> Result<Matrix2<f64>, FilterError> {
+            let step = 0.05;
+            Ok(Matrix2::new(1.0, step, -9.81 * state.x.cos() * step, 1.0))
+        }
+    }
+
+    /// Horizontal position of the bob, $\sin\theta$.
+    struct BobPosition;
+
+    impl MeasurementModel<Vector2<f64>> for BobPosition {
+        type Z = Vector1<f64>;
+    }
+
+    impl GaussianMeasurement<Vector2<f64>> for BobPosition {
+        fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
+            Vector1::new(state.x.sin())
+        }
+        fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+            Matrix1::new(0.01)
+        }
+    }
+
+    impl LinearizeMeasurement<Vector2<f64>> for BobPosition {}
+
+    /// The finite-difference default and an analytic Jacobian give the same belief.
+    #[test]
+    fn finite_difference_matches_analytic_jacobian() {
+        let start = Dense::new(Matrix2::identity() * 0.1).unwrap();
+        let mut numeric = Ekf::new(Vector2::new(0.5, 0.0), start.clone()).unwrap();
+        let mut analytic = Ekf::new(Vector2::new(0.5, 0.0), start).unwrap();
+        for k in 0..40 {
+            let measurement = Vector1::new((0.6 * (f64::from(k) * 0.15).cos()).sin());
+            numeric.predict(&Pendulum, &()).unwrap();
+            analytic.predict(&AnalyticPendulum, &()).unwrap();
+            numeric.update(&BobPosition, &measurement).unwrap();
+            analytic.update(&BobPosition, &measurement).unwrap();
+        }
+        assert!((numeric.belief().mean() - analytic.belief().mean()).norm() < 1e-7);
+        let difference = numeric.belief().covariance().dense() - analytic.belief().covariance().dense();
+        assert!(difference.norm() < 1e-7);
+    }
+
+    /// On $\mathbb{R}^n$, $G = I$: the reset changes nothing.
+    #[test]
+    fn covariance_reset_is_identity_on_euclidean() {
+        let (motion, sensor) = (constant_velocity(), position_sensor());
+        let start = Dense::new(Matrix2::identity() * 4.0).unwrap();
+        let mut plain = Kf::new(Vector2::new(0.0, 1.0), start.clone()).unwrap();
+        let mut reset = Kf::new(Vector2::new(0.0, 1.0), start)
+            .unwrap()
+            .with_covariance_reset(true);
+        for measurement in [1.2, 1.9, 3.1, 4.2] {
+            for filter in [&mut plain, &mut reset] {
+                filter.predict(&motion, &Vector1::zeros()).unwrap();
+                filter.update(&sensor, &Vector1::new(measurement)).unwrap();
+            }
+        }
+        assert!((plain.belief().mean() - reset.belief().mean()).norm() < 1e-9);
+        let difference = plain.belief().covariance().dense() - reset.belief().covariance().dense();
+        assert!(difference.norm() < 1e-9);
+    }
+
+    type Attitude = So3<f64, Right>;
+
+    const GYRO_NOISE: f64 = 0.01;
+    const VECTOR_NOISE: f64 = 0.05;
+    const STEP: f64 = 0.1;
+
+    /// Attitude propagated by a measured body rate: $x' = x \operatorname{Exp}(\omega \Delta t)$.
+    struct Gyro;
+
+    impl ProcessModel<Attitude> for Gyro {
+        type Input = Vector3<f64>;
+    }
+
+    impl GaussianProcess<Attitude> for Gyro {
+        fn transition(&self, state: &Attitude, rate: &Vector3<f64>) -> Attitude {
+            state.boxplus(&(rate * STEP))
+        }
+        fn process_noise(&self, _state: &Attitude, _rate: &Vector3<f64>) -> Matrix3<f64> {
+            Matrix3::identity() * (GYRO_NOISE * STEP).powi(2)
+        }
+    }
+
+    impl LinearizeProcess<Attitude> for Gyro {}
+
+    /// A known world-frame unit vector seen in the body frame: gravity or magnetic north.
+    struct VectorSensor(Vector3<f64>);
+
+    impl MeasurementModel<Attitude> for VectorSensor {
+        type Z = Vector3<f64>;
+    }
+
+    impl GaussianMeasurement<Attitude> for VectorSensor {
+        fn observe(&self, state: &Attitude) -> Vector3<f64> {
+            state.unit_quaternion().inverse() * self.0
+        }
+        fn measurement_noise(&self, _state: &Attitude) -> Matrix3<f64> {
+            Matrix3::identity() * VECTOR_NOISE.powi(2)
+        }
+    }
+
+    impl LinearizeMeasurement<Attitude> for VectorSensor {}
+
+    /// Runs one attitude estimation; returns the final NEES over the last `tail` steps, summed,
+    /// and the final angular error.
+    fn run_attitude(normal: &mut Normal, initial_error: Vector3<f64>, initial_variance: f64, tail: u32) -> (f64, f64) {
+        let gravity = VectorSensor(Vector3::new(0.0, 0.0, 1.0));
+        let north = VectorSensor(Vector3::new(1.0, 0.0, 0.0));
+        let mut truth = Attitude::from_rotation_vector(&Vector3::new(0.3, -0.2, 1.0));
+        let start = truth.boxplus(&initial_error);
+        let mut filter = Ekf::new(start, Dense::new(Matrix3::identity() * initial_variance).unwrap()).unwrap();
+        let steps: u32 = 200;
+        let mut nees_sum = 0.0;
+        for k in 0..steps {
+            let time = f64::from(k) * STEP;
+            let rate = Vector3::new(0.5 * time.sin(), 0.3, -0.2 * time.cos());
+            truth = truth.boxplus(&(rate * STEP));
+            let measured_rate = rate + Vector3::from_fn(|_, _| normal.sample() * GYRO_NOISE);
+            filter.predict(&Gyro, &measured_rate).unwrap();
+            for sensor in [&gravity, &north] {
+                let noise = Vector3::from_fn(|_, _| normal.sample() * VECTOR_NOISE);
+                filter.update(sensor, &(sensor.observe(&truth) + noise)).unwrap();
+            }
+            if k >= steps.saturating_sub(tail) {
+                let error = truth.boxminus(filter.belief().mean());
+                let covariance = filter.belief().covariance().dense();
+                nees_sum += (error.transpose() * covariance.try_inverse().unwrap() * error).x;
+            }
+        }
+        let final_error = truth.boxminus(filter.belief().mean()).norm();
+        (nees_sum, final_error)
+    }
+
+    /// $SO(3)$ ESKF: gyro predict, gravity and north updates. Converges from a 120° error.
+    #[test]
+    fn attitude_converges_from_large_error() {
+        let mut normal = Normal { seed: 11 };
+        let initial_error = Vector3::new(1.0, -1.0, 0.5).normalize() * (2.0 * PI / 3.0);
+        let (_, final_error) = run_attitude(&mut normal, initial_error, 1.0, 1);
+        assert!(
+            final_error < 2.0_f64.to_radians(),
+            "final error {} deg",
+            final_error.to_degrees()
+        );
+    }
+
+    /// Once converged, the attitude filter is consistent: average NEES $\approx 3$.
+    #[test]
+    fn attitude_is_consistent() {
+        let mut normal = Normal { seed: 3 };
+        let (runs, tail): (u32, u32) = (30, 50);
+        let initial_variance: f64 = 0.1;
+        let mut nees_sum = 0.0;
+        for _ in 0..runs {
+            let initial_error = Vector3::from_fn(|_, _| normal.sample() * initial_variance.sqrt());
+            nees_sum += run_attitude(&mut normal, initial_error, initial_variance, tail).0;
+        }
+        let nees = nees_sum / f64::from(runs * tail);
+        std::println!("average NEES {nees}");
+        assert!((2.6..3.4).contains(&nees), "average NEES {nees}");
+    }
+
+    /// The same filter code with `Dyn` dimensions.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn dynamic_filter_matches_static() {
+        use nalgebra::{DMatrix, DVector};
+
+        use super::EkfDyn;
+
+        let motion = LinearProcess::new(
+            DMatrix::from_row_slice(2, 2, &[1.0, 1.0, 0.0, 1.0]),
+            DMatrix::zeros(2, 0),
+            DMatrix::identity(2, 2) * 0.1,
+        )
+        .unwrap();
+        let sensor =
+            LinearMeasurement::new(DMatrix::from_row_slice(1, 2, &[1.0, 0.0]), DMatrix::identity(1, 1)).unwrap();
+        let mut dynamic = EkfDyn::new(
+            DVector::from_vec(vec![0.0, 1.0]),
+            Dense::new(DMatrix::identity(2, 2)).unwrap(),
+        )
+        .unwrap();
+        let static_motion = LinearProcess::new(
+            Matrix2::new(1.0, 1.0, 0.0, 1.0),
+            nalgebra::SMatrix::<f64, 2, 0>::zeros(),
+            Matrix2::identity() * 0.1,
+        )
+        .unwrap();
+        let static_sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::identity()).unwrap();
+        let mut fixed = Kf::new(Vector2::new(0.0, 1.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
+        for measurement in [1.1, 2.2, 2.9] {
+            dynamic.predict(&motion, &DVector::zeros(0)).unwrap();
+            dynamic.update(&sensor, &DVector::from_vec(vec![measurement])).unwrap();
+            fixed.predict(&static_motion, &SVector::<f64, 0>::zeros()).unwrap();
+            fixed.update(&static_sensor, &Vector1::new(measurement)).unwrap();
+        }
+        assert!((dynamic.belief().mean()[0] - fixed.belief().mean().x).abs() < 1e-12);
+        // A mismatched input is an error, not a panic, and the belief is unchanged.
+        let before = dynamic.clone();
+        assert_eq!(
+            dynamic.predict(&motion, &DVector::zeros(3)),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(dynamic, before);
+    }
+
+    /// With the reset on, a scalar state far from the origin keeps its posterior variance: ℝⁿ's
+    /// exact reset Jacobian (I) is used, not a finite difference that rounds to zero at 1e12.
+    #[test]
+    fn covariance_reset_survives_large_offsets() {
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0)).unwrap();
+        let mut filter = Kf::new(Vector1::new(1e12_f64), Dense::new(Matrix1::new(1.0)).unwrap())
+            .unwrap()
+            .with_covariance_reset(true);
+        filter.update(&sensor, &Vector1::new(1e12 + 1.0)).unwrap();
+        assert!((filter.belief().covariance().dense().x - 0.5).abs() < 1e-12);
+    }
+
+    /// A `Dyn` measurement of the wrong length is a shape error with the belief kept, not a panic.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn wrong_length_dynamic_measurement_is_rejected() {
+        use nalgebra::{DMatrix, DVector};
+        let sensor =
+            LinearMeasurement::new(DMatrix::from_row_slice(1, 2, &[1.0, 0.0]), DMatrix::identity(1, 1)).unwrap();
+        let mut filter = Kf::new(DVector::<f64>::zeros(2), Dense::new(DMatrix::identity(2, 2)).unwrap()).unwrap();
+        let before = filter.clone();
+        assert_eq!(
+            filter.update(&sensor, &DVector::from_vec(vec![1.0, 2.0])).map(|_| ()),
+            Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
+        );
+        assert_eq!(filter, before);
+    }
+}
