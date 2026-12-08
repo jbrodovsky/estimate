@@ -43,6 +43,10 @@ minor version bump (0.x) may contain breaking changes.
 - CI and a `justfile` that mirrors it (`just ci`).
 - Community files: CONTRIBUTING, CITATION, CODE_OF_CONDUCT, SECURITY, and issue and pull
   request templates.
+- Sampling and density capabilities: `model::SampleProcess` ($x' \sim p(\cdot \mid x, u)$),
+  `model::TransitionDensity` ($\log p(x' \mid x, u)$) and `model::Likelihood`
+  ($\log p(z \mid x)$), with blanket impls from `GaussianProcess` and `GaussianMeasurement`.
+  Sampling takes the caller's `rand_core::Rng` (re-exported as `estimate::rand_core`).
 
 ### Changed
 
