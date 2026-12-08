@@ -41,7 +41,7 @@ let mut kf = Kf::new(x0, p0);
 // 3. Run the recursion. Errors never panic and leave the belief unchanged.
 kf.predict(&motion, &u)?;
 let report = kf.update(&sensor, &z)?;
-let log_likelihood = report.log_likelihood(); // log p(z_k | z_{1:k-1})
+let log_likelihood = report.log_marginal_likelihood(); // log p(z_k | z_{1:k-1})
 ```
 
 ## Building the docs

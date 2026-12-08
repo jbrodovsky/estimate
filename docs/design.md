@@ -52,6 +52,24 @@ decisions that shape the code.
     absolute step $\varepsilon^{1/3}$; the dimensions come from $x \boxminus x$, so `Dyn` needs
     no size conversion. Method names follow the symbols ($f$, $h$, $Q$, $R$).
 
+12. **Filter traits:** `Predict<P: ProcessModel<Self::State>>` and
+    `Update<H: MeasurementModel<Self::State>>` on top of `Filter`, static dispatch only, with
+    requirements on the `impl`. `Update` has an associated `Report: UpdateReport`;
+    `UpdateReport { type Scalar; fn log_marginal_likelihood() }` puts no `Manifold` bound on
+    anything, so histogram filters fit. Gaussian filters report `gaussian::GaussianReport`
+    (innovation, $S$, NIS). Contract: on `Err` the belief is unchanged, including `Gated`.
+    Generic code over a filter names its state: `F: Filter<State = X> + Predict<P> + Update<H>`.
+    - **RBPF check:** `Rbpf<Pf, G>` holds particles of the nonlinear substate, each carrying a
+      `G: Filter` over the linear substate. `impl<P> Predict<P> for Rbpf<..>` where `P` splits
+      into a `SampleProcess` for $x^n$ and a `GaussianProcess` conditioned on it, calling
+      `G::predict` per particle; `Update<H>` calls `G::update` per particle and uses each
+      report's `log_marginal_likelihood()` as that particle's log-weight increment. Nothing
+      beyond these traits is needed.
+    - **Rollback check:** `Rollback<F: Filter + Clone>` keeps `(t, F, input)` snapshots and
+      implements `Predict<P>`/`Update<H>` wherever `F` does, forwarding; an out-of-sequence
+      update restores the snapshot before $t$, applies it, and re-predicts. It relies on the
+      unchanged-on-`Err` contract so a failed replay can restore the pre-replay filter.
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,

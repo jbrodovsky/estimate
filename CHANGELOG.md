@@ -29,6 +29,8 @@ minor version bump (0.x) may contain breaking changes.
 - Model traits: `ProcessModel<X>`, `MeasurementModel<X>`, `GaussianProcess`,
   `GaussianMeasurement`, and `LinearizeProcess` / `LinearizeMeasurement` with a default
   central-finite-difference Jacobian taken through $\boxplus$ / $\boxminus$.
+- Filter traits `Predict<P>`, `Update<H>` and `UpdateReport` (`log_marginal_likelihood`), with
+  the unchanged-on-error contract, and `gaussian::GaussianReport` (innovation, $S$, NIS).
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.
