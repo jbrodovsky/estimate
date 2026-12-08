@@ -158,7 +158,7 @@ Candidates after v0.3: IMM, cubature KF, auxiliary and regularized PFs, iterated
 
 Every filter merges only with statistical evidence that it is consistent, not just unit tests that it runs.
 
-- **Analytic ground truth:** on linear-Gaussian problems, EKF, UKF, IF and EnKF must match the KF to numerical tolerance; the histogram filter must converge to the KF as grid resolution increases.
+- **Analytic ground truth:** on linear-Gaussian problems, EKF, UKF and IF must match the KF to numerical tolerance, and the EnKF must converge to it as the ensemble grows; the histogram filter must converge to the KF as grid resolution increases.
 - **Monte Carlo consistency:** NEES and NIS tests against χ² bounds over N runs, on canonical benchmarks (constant-velocity tracking, pendulum, SO(3) attitude, range-bearing localization).
 - **Manifold properties:** property-based tests (`proptest`) for the ⊞/⊟ axioms and Jacobian correctness (analytic vs. finite difference) on every provided manifold.
 - **Cross-validation:** reference results from FilterPy on shared benchmarks.
