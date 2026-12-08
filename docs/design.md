@@ -119,6 +119,17 @@ decisions that shape the code.
     entry. Its input is run 0 of the desktop example, committed as
     `estimate-battery/data/drive.bin` (86 KB) and embedded with `include_bytes!`. Cost per step
     is an instruction count under QEMU's `-icount`, since QEMU does not model cycles.
+20. **Sampling and density capabilities:** `SampleProcess<X: Manifold>`, and
+    `TransitionDensity<X>` / `Likelihood<X>` with an associated `type Scalar` (histogram states are
+    cell indices, not manifolds). Densities are log densities. Randomness is `rand_core` 0.10
+    (`default-features = false`; the trait is `rand_core::Rng`): models take
+    `R: Rng + ?Sized` per call and never construct one, and filters that need randomness own
+    their RNG as a type parameter. Blanket impls exist only where exact:
+    `GaussianProcess → SampleProcess` ($f(x, u) \boxplus L\xi$, with an in-house Box–Muller draw
+    and a Cholesky factor that tolerates a positive semi-definite $Q$) and
+    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
+    `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
+    blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
 
 ## Constraints
 

@@ -68,14 +68,14 @@ Capabilities are layered on top. A filter's impl names only the ones it needs.
 
 | Capability              | Provides                 | Required by            |
 | ----------------------- | ------------------------ | ---------------------- |
-| `GaussianProcess`     | `transition` f(x, u), `process_noise` Q(x, u) | KF, EKF, UKF, IF, EnKF |
-| `SampleProcess`       | x′ \~ p(· \| x, u)     | PF, RBPF               |
+| `GaussianProcess`     | `transition` f(x, u), `process_noise` Q(x, u) | KF, EKF, UKF, IF |
+| `SampleProcess`       | x′ \~ p(· \| x, u)     | PF, RBPF, EnKF         |
 | `TransitionDensity`   | log p(x′ \| x, u)       | Histogram              |
 | `GaussianMeasurement` | `observe` h(x), `measurement_noise` R(x) | KF, EKF, UKF, IF, EnKF |
 | `Likelihood`          | log p(z \| x)            | PF, Histogram, RBPF    |
 | `LinearizeProcess`, `LinearizeMeasurement` | `transition_jacobian` F, `observation_jacobian` H | KF, EKF, IF |
 
-Blanket impls make Gaussian models usable everywhere: every `GaussianProcess` is a `SampleProcess` (sample w in the tangent space, apply ⊞), and every `GaussianMeasurement` is a `Likelihood` (via z ⊟ h(x)). `LinearizeProcess` and `LinearizeMeasurement` have default central-difference Jacobians taken with respect to the tangent perturbation; users override them with analytic Jacobians. (The SampleProcess, TransitionDensity and Likelihood capabilities, and the blanket impls, arrive with the v0.2 filters.)
+Blanket impls make Gaussian models usable everywhere: every `GaussianProcess` is a `SampleProcess` (sample w in the tangent space, apply ⊞), and every `GaussianMeasurement` is a `Likelihood` (via z ⊟ h(x)). There is no blanket `TransitionDensity`: on a manifold the tangent Gaussian is only an approximation of that density. Sampling takes the caller's `rand_core::Rng`; the core never constructs one. `LinearizeProcess` and `LinearizeMeasurement` have default central-difference Jacobians taken with respect to the tangent perturbation; users override them with analytic Jacobians.
 
 ### Filters: belief + predict + update
 
