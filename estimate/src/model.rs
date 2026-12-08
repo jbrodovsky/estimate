@@ -1166,7 +1166,7 @@ mod tests {
         }
         impl GaussianMeasurement<Vector2<f64>> for Bearing {
             fn observe(&self, position: &Vector2<f64>) -> So2<f64> {
-                So2::from_angle(position.y.atan2(position.x))
+                So2::from_radians(position.y.atan2(position.x))
             }
             fn measurement_noise(&self, _p: &Vector2<f64>) -> Matrix1<f64> {
                 Matrix1::identity()
@@ -1182,7 +1182,7 @@ mod tests {
             (observation_matrix - analytic).norm() < 1e-8,
             "{observation_matrix} vs {analytic}"
         );
-        assert!((Bearing.observe(&position).angle() - PI).abs() < 1e-12);
+        assert!((Bearing.observe(&position).radians() - PI).abs() < 1e-12);
     }
 
     #[cfg(feature = "alloc")]
