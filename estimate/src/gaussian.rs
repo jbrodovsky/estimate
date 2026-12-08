@@ -1,6 +1,7 @@
 //! Gaussian filters: mean on the manifold, covariance in its tangent space.
 //!
-//! Roadmap: KF and EKF/ESKF (v0.1); UKF and information filter (v0.2); EnKF (v0.3).
+//! v0.1 ships the KF, EKF and ESKF; the UKF and information filter follow in v0.2 and the EnKF in
+//! v0.3.
 //!
 //! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`], [`Ekf`] and
 //!   `EkfDyn` are aliases of it, not separate types

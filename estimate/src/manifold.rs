@@ -23,33 +23,44 @@
 //!
 //! # Examples
 //!
-//! $\mathbb{R}^1$ as a manifold, where $\boxplus$ is `+` and $\boxminus$ is `-`, checked against
-//! both axioms:
+//! A compass heading lives on the circle $S^1$, not on $\mathbb{R}$: turning 0.5 rad from 3.0 rad
+//! wraps past $\pi$. Implementing [`Manifold`] is all a state type needs, and [`axioms::check`]
+//! tests the implementation. (For real code, use [`so2::So2`], which is this type done properly.)
 //!
 //! ```
+//! use core::f64::consts::PI;
 //! use estimate::manifold::{Manifold, axioms};
 //! use estimate::nalgebra::{U1, Vector1};
 //!
+//! /// A heading θ ∈ [−π, π).
 //! #[derive(Clone, Debug)]
-//! struct Position(f64);
+//! struct Heading(f64);
 //!
-//! impl Manifold for Position {
+//! /// wrap(a) = ((a + π) mod 2π) − π
+//! fn wrap(angle: f64) -> f64 {
+//!     (angle + PI).rem_euclid(2.0 * PI) - PI
+//! }
+//!
+//! impl Manifold for Heading {
 //!     type Scalar = f64;
 //!     type Dim = U1;
 //!     fn tangent_dim(&self) -> usize {
 //!         1
 //!     }
+//!     /// θ ⊞ δ = wrap(θ + δ)
 //!     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
-//!         Self(self.0 + delta.x)
+//!         Self(wrap(self.0 + delta.x))
 //!     }
-//!     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-//!         Vector1::new(self.0 - x.0)
+//!     /// φ ⊟ θ = wrap(φ − θ)
+//!     fn boxminus(&self, base: &Self) -> Vector1<f64> {
+//!         Vector1::new(wrap(self.0 - base.0))
 //!     }
 //! }
 //!
-//! let (start, end) = (Position(1.0), Position(4.0));
-//! assert_eq!(end.boxminus(&start), Vector1::new(3.0));
-//! axioms::check(&start, &end, &Vector1::new(0.5), 1e-12)?;
+//! let heading = Heading(3.0);
+//! let turned = heading.boxplus(&Vector1::new(0.5));
+//! assert!((turned.0 - (3.5 - 2.0 * PI)).abs() < 1e-12);
+//! axioms::check(&heading, &turned, &Vector1::new(0.5), 1e-12)?;
 //! # Ok::<(), axioms::AxiomViolation<f64>>(())
 //! ```
 

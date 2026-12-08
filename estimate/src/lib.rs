@@ -18,46 +18,53 @@
 //!
 //! # Examples
 //!
-//! A compass heading lives on the circle $S^1$, not on $\mathbb{R}$: turning 0.5 rad from 3.0 rad
-//! wraps past $\pi$. Implementing [`Manifold`](manifold::Manifold) is all a state type needs, and
-//! [`axioms::check`](manifold::axioms::check) tests the implementation:
+//! The whole flow: a model says what the problem is, a filter does inference with it, and each
+//! update reports how well the measurement fit. Here a constant-velocity target is tracked from
+//! noisy position readings with a Kalman filter:
+//!
+//! ```math
+//! \begin{aligned}
+//! x_k &= \begin{bmatrix} 1 & \Delta t \\ 0 & 1 \end{bmatrix} x_{k-1} + w_k, &
+//! z_k &= \begin{bmatrix} 1 & 0 \end{bmatrix} x_k + v_k
+//! \end{aligned}
+//! ```
 //!
 //! ```
-//! use core::f64::consts::PI;
-//! use estimate::manifold::{Manifold, axioms};
-//! use estimate::nalgebra::{U1, Vector1};
+//! use estimate::FilterError;
+//! use estimate::covariance::Dense;
+//! use estimate::filter::{Filter, Predict, Update, UpdateReport};
+//! use estimate::gaussian::Kf;
+//! use estimate::model::{LinearMeasurement, LinearProcess};
+//! use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, SMatrix, SVector, Vector1, Vector2};
 //!
-//! /// A heading θ ∈ [−π, π).
-//! #[derive(Clone, Debug)]
-//! struct Heading(f64);
+//! // The model: state (position, velocity), one-second steps, no control input.
+//! let time_step = 1.0;
+//! let motion = LinearProcess::new(
+//!     Matrix2::new(1.0, time_step, 0.0, 1.0),
+//!     SMatrix::<f64, 2, 0>::zeros(),
+//!     Matrix2::new(0.0025, 0.005, 0.005, 0.01),
+//! )?;
+//! let position_sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.25))?;
 //!
-//! /// wrap(a) = ((a + π) mod 2π) − π
-//! fn wrap(angle: f64) -> f64 {
-//!     (angle + PI).rem_euclid(2.0 * PI) - PI
+//! // The filter: start at rest at the origin, unsure of both.
+//! let mut filter = Kf::new(Vector2::new(0.0, 0.0), Dense::new(Matrix2::identity())?)?;
+//!
+//! let mut log_likelihood = 0.0;
+//! for reading in [1.1, 1.9, 3.2, 3.9, 5.1, 6.0] {
+//!     filter.predict(&motion, &SVector::<f64, 0>::zeros())?;
+//!     let report = filter.update(&position_sensor, &Vector1::new(reading))?;
+//!     log_likelihood += report.log_marginal_likelihood();
 //! }
 //!
-//! impl Manifold for Heading {
-//!     type Scalar = f64;
-//!     type Dim = U1;
-//!     fn tangent_dim(&self) -> usize {
-//!         1
-//!     }
-//!     /// θ ⊞ δ = wrap(θ + δ)
-//!     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
-//!         Self(wrap(self.0 + delta.x))
-//!     }
-//!     /// φ ⊟ θ = wrap(φ − θ)
-//!     fn boxminus(&self, x: &Self) -> Vector1<f64> {
-//!         Vector1::new(wrap(self.0 - x.0))
-//!     }
-//! }
-//!
-//! let heading = Heading(3.0);
-//! let turned = heading.boxplus(&Vector1::new(0.5));
-//! assert!((turned.0 - (3.5 - 2.0 * PI)).abs() < 1e-12);
-//! axioms::check(&heading, &turned, &Vector1::new(0.5), 1e-12)?;
-//! # Ok::<(), axioms::AxiomViolation<f64>>(())
+//! // The target moves at about 1 m/s, and the filter has learned that from positions alone.
+//! let velocity = filter.belief().mean().y;
+//! assert!((velocity - 1.0).abs() < 0.2);
+//! assert!(log_likelihood.is_finite());
+//! # Ok::<(), FilterError>(())
 //! ```
+//!
+//! The [`gaussian`] module explains why the same [`Kf`](gaussian::Kf) is also the EKF, and
+//! [`manifold`] shows how to give a filter a state that is not a vector.
 // Tests link `std` so they can assert on `to_string()` and friends in every feature
 // combination. The library itself stays `no_std`: the non-test lib target and the bare-metal
 // CI build check that.
