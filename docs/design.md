@@ -34,6 +34,14 @@ decisions that shape the code.
    not a proptest dependency. Implementors supply the sampling (δ inside the injectivity radius)
    and call `check` from `proptest!`; `AxiomViolation: Error`, so `?` reports it. Equality on 𝓜
    is measured through ⊟, so the harness needs nothing beyond the trait.
+10. **Covariance trait:** `Covariance<T, N>` owns propagate ($FPF^\top + Q$), gain
+    ($S$, $K$ by Cholesky solve, never $S^{-1}$) and update (Joseph form in `Dense`); filters
+    never read or write $P$ except through it, and `dense()` is for reports only. `Gain` keeps
+    the Cholesky factor of $S$ so NIS and $\log p(z_k \mid z_{1:k-1})$ need no second
+    factorization. Square-root and UD forms fit without forming $P$. The UKF's
+    $P \leftarrow P - K S K^\top$ will be a second update method on the trait, added in v0.2.
+    `Dyn` shapes are checked and returned as `DimensionMismatch`, since the
+    `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
 
 ## Constraints
 

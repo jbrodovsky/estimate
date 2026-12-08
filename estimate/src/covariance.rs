@@ -1,6 +1,821 @@
 //! Covariance representations for Gaussian filters.
 //!
-//! Decision: square-root and UD forms are a covariance-representation type parameter, not separate
-//! filters. A filter never touches $P$ directly; it asks the representation to propagate
-//! ($P \leftarrow F P F^\top + Q$), compute a gain, and apply an update. Start with a dense
-//! representation.
+//! A Gaussian filter never touches the covariance $P$ directly. It asks a [`Covariance`]
+//! representation to do the three things a Kalman-type filter does with $P$:
+//!
+//! ```math
+//! \begin{aligned}
+//! \text{propagate:}\quad & P \leftarrow F P F^\top + Q \\
+//! \text{gain:}\quad & S = H P H^\top + R, \qquad K = P H^\top S^{-1} \\
+//! \text{update:}\quad & P \leftarrow (I - K H)\, P\, (I - K H)^\top + K R K^\top
+//! \end{aligned}
+//! ```
+//!
+//! Decision 4 in `docs/design.md`: square-root and UD forms are a covariance-representation type
+//! parameter on Gaussian filters, not separate filters. Each implements these three steps on its own
+//! factors, so `Kf<X, Dense<..>>` and a later `Kf<X, SquareRoot<..>>` share all filter code.
+//!
+//! - [`Covariance`] — the trait
+//! - [`Dense`] — $P$ stored as a full matrix, updated in Joseph form
+//! - [`Gain`] — $K$ and $S$ from one measurement, with the Cholesky factor of $S$ for the
+//!   log-likelihood
+//!
+//! # Examples
+//!
+//! One scalar measurement of a scalar state: with $P = 1$, $H = 1$, $R = 1$, the gain is $1/2$
+//! and the posterior variance is $1/2$.
+//!
+//! ```
+//! use estimate::FilterError;
+//! use estimate::covariance::{Covariance, Dense};
+//! use estimate::nalgebra::Matrix1;
+//!
+//! let mut covariance = Dense::new(Matrix1::new(1.0))?;
+//! let (h, r) = (Matrix1::new(1.0), Matrix1::new(1.0));
+//! let gain = covariance.gain(&h, &r)?;
+//! assert!((gain.k().x - 0.5_f64).abs() < 1e-15);
+//! covariance.update(&gain, &h, &r)?;
+//! assert!((covariance.dense().x - 0.5_f64).abs() < 1e-15);
+//! # Ok::<(), FilterError>(())
+//! ```
+
+use nalgebra::allocator::Allocator;
+use nalgebra::{Cholesky, DefaultAllocator, Dim, Matrix, OMatrix, OVector, RealField, Storage};
+
+use crate::FilterError;
+
+/// A covariance representation: how a Gaussian filter stores and updates $P$.
+///
+/// ```math
+/// \begin{aligned}
+/// \text{propagate:}\quad & P \leftarrow F P F^\top + Q \\
+/// \text{gain:}\quad & S = H P H^\top + R, \qquad K = P H^\top S^{-1} \\
+/// \text{update:}\quad & P \leftarrow (I - K H)\, P\, (I - K H)^\top + K R K^\top
+/// \end{aligned}
+/// ```
+///
+/// `T` is the scalar and `N` the state's tangent dimension ($n$). `N` is `Const<n>` for a
+/// stack-allocated filter or `Dyn` (with `alloc`) for one sized at runtime.
+///
+/// # Contract
+///
+/// - Every method that returns `Err` leaves `self` unchanged (the [`FilterError`] invariant).
+/// - Shapes are checked: a `Dyn` matrix of the wrong size is
+///   [`FilterError::DimensionMismatch`], never a panic.
+/// - A NaN or $\pm\infty$ in an input or a result is [`FilterError::NonFinite`].
+///
+/// # For implementors
+///
+/// A square-root form (store $L$ with $P = L L^\top$) and a UD form ($P = U D U^\top$) both fit:
+/// propagate re-triangularizes the block matrix $[F L \quad Q^{1/2}]$, the gain needs only $H L$, and the update
+/// is a rank-$m$ downdate of the factor. Nothing here requires forming $P$, except
+/// [`dense`](Covariance::dense), which is for reports and diagnostics.
+///
+/// The UKF's update, $P \leftarrow P - K S K^\top$, comes from sigma-point statistics, not from
+/// $H$. It will be a second update method on this trait, added with the UKF (v0.2), so that square-root
+/// forms can implement it as a downdate.
+///
+/// # Examples
+///
+/// A filter step generic over the representation:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::nalgebra::{Matrix1, Matrix2, Matrix1x2, U2};
+///
+/// fn step<C: Covariance<f64, U2>>(covariance: &mut C) -> Result<(), FilterError> {
+///     // Constant velocity, dt = 1; measure position.
+///     let f = Matrix2::new(1.0, 1.0, 0.0, 1.0);
+///     covariance.propagate(&f, &Matrix2::identity())?;
+///     let (h, r) = (Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5));
+///     let gain = covariance.gain(&h, &r)?;
+///     covariance.update(&gain, &h, &r)
+/// }
+///
+/// let mut covariance = Dense::new(Matrix2::identity())?;
+/// step(&mut covariance)?;
+/// assert!(covariance.dense()[(0, 0)] < 0.5);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub trait Covariance<T: RealField, N: Dim>: Clone
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    /// Propagates $P$ through the linearized dynamics.
+    ///
+    /// ```math
+    /// P \leftarrow F P F^\top + Q
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The state transition Jacobian $F$, $n \times n$.
+    /// * `q` - The process noise covariance $Q$, $n \times n$.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once $P$ holds the predicted covariance.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $F$ or $Q$ is not $n \times n$, and
+    /// [`FilterError::NonFinite`] if $F$, $Q$ or the result holds a NaN or $\pm\infty$. On
+    /// error $P$ is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let mut covariance = Dense::new(Matrix1::new(1.0))?;
+    /// // Random walk: P ← 1·P·1 + 0.25.
+    /// covariance.propagate(&Matrix1::new(1.0), &Matrix1::new(0.25))?;
+    /// assert_eq!(covariance.dense(), Matrix1::new(1.25));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn propagate(&mut self, f: &OMatrix<T, N, N>, q: &OMatrix<T, N, N>) -> Result<(), FilterError>;
+
+    /// Computes the innovation covariance $S$ and the Kalman gain $K$ for one measurement.
+    ///
+    /// ```math
+    /// S = H P H^\top + R, \qquad K = P H^\top S^{-1}
+    /// ```
+    ///
+    /// $S^{-1}$ is never formed: $K$ comes from a Cholesky solve, and the factor is kept in the
+    /// [`Gain`] for the log-likelihood.
+    ///
+    /// # Arguments
+    ///
+    /// * `h` - The measurement Jacobian $H$, $m \times n$.
+    /// * `r` - The measurement noise covariance $R$, $m \times m$.
+    ///
+    /// # Returns
+    ///
+    /// The [`Gain`] holding $K$, $S$ and the Cholesky factor of $S$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $H$ is not $m \times n$ or $R$ is not $m \times m$,
+    /// [`FilterError::NonFinite`] if $H$, $R$ or the result holds a NaN or $\pm\infty$, and
+    /// [`FilterError::NotPositiveDefinite`] if $S$ cannot be Cholesky-factored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let covariance = Dense::new(Matrix1::new(3.0))?;
+    /// let gain = covariance.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// // S = 3 + 1, K = 3 / 4.
+    /// assert_eq!(gain.s(), &Matrix1::new(4.0));
+    /// assert_eq!(gain.k(), &Matrix1::new(0.75));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn gain<M: Dim>(&self, h: &OMatrix<T, M, N>, r: &OMatrix<T, M, M>) -> Result<Gain<T, N, M>, FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
+
+    /// Applies a measurement update to $P$.
+    ///
+    /// The form used must keep $P$ symmetric positive semi-definite for any gain; [`Dense`] uses
+    /// the Joseph form.
+    ///
+    /// ```math
+    /// P \leftarrow (I - K H)\, P\, (I - K H)^\top + K R K^\top
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `gain` - The [`Gain`] from [`gain`](Covariance::gain) with the same $H$ and $R$.
+    /// * `h` - The measurement Jacobian $H$, $m \times n$.
+    /// * `r` - The measurement noise covariance $R$, $m \times m$.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once $P$ holds the posterior covariance.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if a shape does not match $n$ and $m$, and
+    /// [`FilterError::NonFinite`] if an input or the result holds a NaN or $\pm\infty$. On error
+    /// $P$ is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let mut covariance = Dense::new(Matrix1::new(3.0))?;
+    /// let (h, r) = (Matrix1::new(1.0), Matrix1::new(1.0));
+    /// let gain = covariance.gain(&h, &r)?;
+    /// covariance.update(&gain, &h, &r)?;
+    /// // (1 − 3/4)² · 3 + (3/4)² · 1 = 3/4.
+    /// assert!((covariance.dense()[(0, 0)] - 0.75_f64).abs() < 1e-15);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn update<M: Dim>(
+        &mut self,
+        gain: &Gain<T, N, M>,
+        h: &OMatrix<T, M, N>,
+        r: &OMatrix<T, M, M>,
+    ) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
+
+    /// The covariance $P$ as a dense matrix.
+    ///
+    /// For reports and diagnostics (NEES, plotting). A factored representation forms $P$ here, so
+    /// filters should not call this in their predict/update path.
+    ///
+    /// # Returns
+    ///
+    /// $P$, $n \times n$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix2;
+    ///
+    /// let p = Matrix2::new(2.0, 0.5, 0.5, 1.0);
+    /// assert_eq!(Dense::new(p)?.dense(), p);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn dense(&self) -> OMatrix<T, N, N>;
+}
+
+/// The Kalman gain $K$ and innovation covariance $S$ for one measurement.
+///
+/// ```math
+/// S = H P H^\top + R, \qquad K = P H^\top S^{-1}
+/// ```
+///
+/// Made by [`Covariance::gain`] and consumed by [`Covariance::update`]. It also carries the
+/// Cholesky factor $S = L L^\top$, so the filter gets the NIS and the measurement log-likelihood
+/// without factoring $S$ again.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::nalgebra::{Matrix1, Vector1};
+///
+/// let covariance = Dense::new(Matrix1::new(3.0))?;
+/// let gain = covariance.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+/// // Innovation y = 2 with S = 4: NIS = 2²/4.
+/// assert_eq!(gain.nis(&Vector1::new(2.0))?, 1.0);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Gain<T: RealField, N: Dim, M: Dim>
+where
+    DefaultAllocator: Allocator<N, M> + Allocator<M, M>,
+{
+    /// $K$, $n \times m$.
+    k: OMatrix<T, N, M>,
+    /// $S$, $m \times m$.
+    s: OMatrix<T, M, M>,
+    /// $S = L L^\top$.
+    cholesky: Cholesky<T, M>,
+}
+
+impl<T: RealField, N: Dim, M: Dim> Gain<T, N, M>
+where
+    DefaultAllocator: Allocator<N, M> + Allocator<M, M> + Allocator<M>,
+{
+    /// The Kalman gain $K = P H^\top S^{-1}$.
+    ///
+    /// # Returns
+    ///
+    /// $K$, $n \times m$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let gain = Dense::new(Matrix1::new(1.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// assert!((gain.k().x - 0.5_f64).abs() < 1e-15);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn k(&self) -> &OMatrix<T, N, M> {
+        &self.k
+    }
+
+    /// The innovation covariance $S = H P H^\top + R$.
+    ///
+    /// # Returns
+    ///
+    /// $S$, $m \times m$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let gain = Dense::new(Matrix1::new(1.0))?.gain(&Matrix1::new(2.0), &Matrix1::new(1.0))?;
+    /// assert_eq!(gain.s(), &Matrix1::new(5.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn s(&self) -> &OMatrix<T, M, M> {
+        &self.s
+    }
+
+    /// The normalized innovation squared (NIS) of an innovation $y$.
+    ///
+    /// ```math
+    /// \epsilon_\nu = y^\top S^{-1} y
+    /// ```
+    ///
+    /// For a consistent filter it is $\chi^2_m$-distributed, which makes it the usual gating
+    /// statistic.
+    ///
+    /// # Arguments
+    ///
+    /// * `innovation` - The innovation $y = z \boxminus h(x)$, with $m$ rows.
+    ///
+    /// # Returns
+    ///
+    /// $y^\top S^{-1} y \ge 0$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $y$ does not have $m$ rows, and
+    /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let gain = Dense::new(Matrix1::new(3.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// assert_eq!(gain.nis(&Vector1::new(2.0))?, 1.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn nis(&self, innovation: &OVector<T, M>) -> Result<T, FilterError> {
+        check_shape(innovation, self.s.nrows(), 1)?;
+        let s_inv_y = self.cholesky.solve(innovation);
+        finite(innovation.dot(&s_inv_y))
+    }
+
+    /// The log-likelihood of an innovation $y$ under $\mathcal{N}(0, S)$.
+    ///
+    /// ```math
+    /// \log p(z_k \mid z_{1:k-1})
+    ///   = -\tfrac{1}{2} \left( y^\top S^{-1} y + \log\lvert S \rvert + m \log 2\pi \right)
+    /// ```
+    ///
+    /// $\log\lvert S \rvert = 2 \sum_i \log L_{ii}$ comes from the stored Cholesky factor.
+    ///
+    /// # Arguments
+    ///
+    /// * `innovation` - The innovation $y = z \boxminus h(x)$, with $m$ rows.
+    ///
+    /// # Returns
+    ///
+    /// The measurement log-likelihood $\log p(z_k \mid z_{1:k-1})$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $y$ does not have $m$ rows, and
+    /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::f64::consts::PI;
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// // S = 1: the standard normal log-density at y = 0.
+    /// let gain = Dense::new(Matrix1::new(0.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// let expected = -0.5 * (2.0 * PI).ln();
+    /// assert!((gain.log_likelihood(&Vector1::new(0.0))? - expected).abs() < 1e-15);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn log_likelihood(&self, innovation: &OVector<T, M>) -> Result<T, FilterError> {
+        let nis = self.nis(innovation)?;
+        let log_2pi = T::two_pi().ln();
+        // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
+        let m_log_2pi = (0..self.s.nrows()).fold(T::zero(), |sum, _| sum + log_2pi.clone());
+        let half: T = nalgebra::convert(0.5);
+        finite(-half * (nis + self.cholesky.ln_determinant() + m_log_2pi))
+    }
+}
+
+/// $P$ stored as a full $n \times n$ matrix, updated in Joseph form.
+///
+/// ```math
+/// P \leftarrow (I - K H)\, P\, (I - K H)^\top + K R K^\top, \qquad
+/// P \leftarrow \tfrac{1}{2} (P + P^\top)
+/// ```
+///
+/// The textbook update $P \leftarrow (I - K H) P$ is cheaper but loses symmetry and positive
+/// definiteness in finite precision, the usual way a long-running filter fails, and worst in
+/// `f32`. The Joseph form is a sum of two symmetric positive semi-definite terms for any $K$, so
+/// it stays valid even with a suboptimal gain. Every step also re-symmetrizes $P$, which removes
+/// the rounding asymmetry of the matrix products.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::nalgebra::Matrix2;
+///
+/// let covariance = Dense::new(Matrix2::new(4.0, 1.0, 1.0, 2.0))?;
+/// assert_eq!(covariance.dense()[(0, 1)], 1.0);
+/// // A NaN is rejected up front.
+/// assert_eq!(Dense::new(Matrix2::new(f64::NAN, 0.0, 0.0, 1.0)), Err(FilterError::NonFinite));
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dense<T: RealField, N: Dim>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    /// $P$, symmetric.
+    p: OMatrix<T, N, N>,
+}
+
+impl<T: RealField, N: Dim> Dense<T, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    /// Wraps a covariance matrix $P$, symmetrizing it.
+    ///
+    /// ```math
+    /// P \leftarrow \tfrac{1}{2} (P + P^\top)
+    /// ```
+    ///
+    /// Positive semi-definiteness is not checked here: an indefinite $P$ shows up as
+    /// [`FilterError::NotPositiveDefinite`] at the first [`gain`](Covariance::gain).
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The covariance $P$, $n \times n$.
+    ///
+    /// # Returns
+    ///
+    /// The representation of $P$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $P$ is not square, and [`FilterError::NonFinite`] if
+    /// it holds a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix2;
+    ///
+    /// let covariance = Dense::new(Matrix2::new(1.0, 0.25, 0.75, 1.0))?;
+    /// assert_eq!(covariance.dense(), Matrix2::new(1.0, 0.5, 0.5, 1.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(p: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        check_shape(&p, p.nrows(), p.nrows())?;
+        Ok(Self {
+            p: symmetrize(&all_finite(p)?),
+        })
+    }
+}
+
+impl<T: RealField, N: Dim> Covariance<T, N> for Dense<T, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    /// $P \leftarrow \tfrac{1}{2} (F P F^\top + Q + (F P F^\top + Q)^\top)$.
+    fn propagate(&mut self, f: &OMatrix<T, N, N>, q: &OMatrix<T, N, N>) -> Result<(), FilterError> {
+        let n = self.p.nrows();
+        check_shape(f, n, n)?;
+        check_shape(q, n, n)?;
+        let pp = all_finite(f * &self.p * f.transpose() + q)?;
+        self.p = symmetrize(&pp);
+        Ok(())
+    }
+
+    /// $S = H P H^\top + R$, $K = (S^{-1} H P)^\top$ by Cholesky solve.
+    fn gain<M: Dim>(&self, h: &OMatrix<T, M, N>, r: &OMatrix<T, M, M>) -> Result<Gain<T, N, M>, FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        let n = self.p.nrows();
+        let m = h.nrows();
+        check_shape(h, m, n)?;
+        check_shape(r, m, m)?;
+        let hp = all_finite(h * &self.p)?;
+        let s = symmetrize(&all_finite(&hp * h.transpose() + r)?);
+        let cholesky = Cholesky::new(s.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+        // K = P Hᵀ S⁻¹ = (S⁻¹ H P)ᵀ, since P and S are symmetric.
+        let k = all_finite(cholesky.solve(&hp).transpose())?;
+        Ok(Gain { k, s, cholesky })
+    }
+
+    /// $P \leftarrow (I - K H) P (I - K H)^\top + K R K^\top$, then symmetrized.
+    fn update<M: Dim>(
+        &mut self,
+        gain: &Gain<T, N, M>,
+        h: &OMatrix<T, M, N>,
+        r: &OMatrix<T, M, M>,
+    ) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        let n = self.p.nrows();
+        let m = h.nrows();
+        check_shape(h, m, n)?;
+        check_shape(r, m, m)?;
+        check_shape(&gain.k, n, m)?;
+        let (rows, cols) = self.p.shape_generic();
+        let i_kh = OMatrix::<T, N, N>::identity_generic(rows, cols) - &gain.k * h;
+        let pp = all_finite(&i_kh * &self.p * i_kh.transpose() + &gain.k * r * gain.k.transpose())?;
+        self.p = symmetrize(&pp);
+        Ok(())
+    }
+
+    fn dense(&self) -> OMatrix<T, N, N> {
+        self.p.clone()
+    }
+}
+
+/// Checks that a matrix is `rows` $\times$ `cols`.
+///
+/// Only a `Dyn` dimension can mismatch; for `Const` dimensions this always passes.
+fn check_shape<T: nalgebra::Scalar, R: Dim, C: Dim, S: Storage<T, R, C>>(
+    matrix: &Matrix<T, R, C, S>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), FilterError> {
+    let (r, c) = matrix.shape();
+    if r != rows {
+        Err(FilterError::DimensionMismatch {
+            expected: rows,
+            found: r,
+        })
+    } else if c != cols {
+        Err(FilterError::DimensionMismatch {
+            expected: cols,
+            found: c,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Passes a matrix through if every entry is finite.
+fn all_finite<T: RealField, R: Dim, C: Dim>(matrix: OMatrix<T, R, C>) -> Result<OMatrix<T, R, C>, FilterError>
+where
+    DefaultAllocator: Allocator<R, C>,
+{
+    if matrix.iter().all(T::is_finite) {
+        Ok(matrix)
+    } else {
+        Err(FilterError::NonFinite)
+    }
+}
+
+/// Passes a scalar through if it is finite.
+fn finite<T: RealField>(value: T) -> Result<T, FilterError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(FilterError::NonFinite)
+    }
+}
+
+/// $\tfrac{1}{2} (P + P^\top)$.
+fn symmetrize<T: RealField, N: Dim>(p: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let half: T = nalgebra::convert(0.5);
+    (p + p.transpose()) * half
+}
+
+#[cfg(test)]
+mod tests {
+    use nalgebra::{Matrix1, Matrix2, Matrix2x3, Matrix3, Matrix3x2, SMatrix, SVector, SymmetricEigen, Vector2};
+    use proptest::prelude::*;
+
+    use super::{Covariance, Dense, FilterError, Gain};
+
+    /// A random symmetric positive definite $N \times N$ matrix $A A^\top + \lambda I$.
+    fn spd<const N: usize>(min_eigenvalue: f64) -> impl Strategy<Value = SMatrix<f64, N, N>> {
+        prop::array::uniform::<_, N>(prop::array::uniform::<_, N>(-2.0..2.0_f64)).prop_map(move |rows| {
+            let a = SMatrix::<f64, N, N>::from_fn(|i, j| rows[i][j]);
+            a * a.transpose() + SMatrix::identity() * min_eigenvalue
+        })
+    }
+
+    fn matrix<const R: usize, const C: usize>() -> impl Strategy<Value = SMatrix<f64, R, C>> {
+        prop::array::uniform::<_, R>(prop::array::uniform::<_, C>(-2.0..2.0_f64))
+            .prop_map(|rows| SMatrix::<f64, R, C>::from_fn(|i, j| rows[i][j]))
+    }
+
+    fn min_eigenvalue<const N: usize>(p: &SMatrix<f64, N, N>) -> f64 {
+        SymmetricEigen::new(nalgebra::DMatrix::from_column_slice(N, N, p.as_slice()))
+            .eigenvalues
+            .min()
+    }
+
+    proptest! {
+        /// $P$ is exactly symmetric after every step of a long random sequence, and stays positive
+        /// semi-definite.
+        #[test]
+        fn symmetric_after_many_updates(
+            p0 in spd::<3>(0.1),
+            steps in prop::collection::vec((matrix::<3, 3>(), spd::<3>(0.01), matrix::<2, 3>(), spd::<2>(0.01)), 1..100),
+        ) {
+            let mut covariance = Dense::new(p0)?;
+            for (f, q, h, r) in steps {
+                // Keep F a contraction-ish map so P stays bounded over 100 steps.
+                covariance.propagate(&(f * 0.5), &q)?;
+                let gain = covariance.gain(&h, &r)?;
+                covariance.update(&gain, &h, &r)?;
+                let p = covariance.dense();
+                prop_assert_eq!(p, p.transpose());
+                prop_assert!(min_eigenvalue(&p) > -1e-9 * p.norm());
+            }
+        }
+
+        /// The gain matches the textbook $K = P H^\top S^{-1}$ with an explicit inverse.
+        #[test]
+        fn gain_matches_explicit_inverse(p in spd::<3>(0.1), h in matrix::<2, 3>(), r in spd::<2>(0.1)) {
+            let gain = Dense::new(p)?.gain(&h, &r)?;
+            let s = h * p * h.transpose() + r;
+            let k = p * h.transpose() * s.try_inverse().unwrap();
+            prop_assert!((gain.k() - k).norm() < 1e-9 * (1.0 + k.norm()));
+        }
+
+        /// With the optimal gain, Joseph equals the short form $(I - K H) P$.
+        #[test]
+        fn joseph_matches_short_form_at_optimal_gain(p in spd::<3>(0.1), h in matrix::<2, 3>(), r in spd::<2>(0.1)) {
+            let mut covariance = Dense::new(p)?;
+            let gain = covariance.gain(&h, &r)?;
+            let short = (Matrix3::identity() - gain.k() * h) * p;
+            covariance.update(&gain, &h, &r)?;
+            prop_assert!((covariance.dense() - short).norm() < 1e-9 * (1.0 + p.norm()));
+        }
+
+        /// The log-likelihood matches the Gaussian density written out.
+        #[test]
+        fn log_likelihood_matches_density(p in spd::<3>(0.1), h in matrix::<2, 3>(), r in spd::<2>(0.1), y in matrix::<2, 1>()) {
+            let gain = Dense::new(p)?.gain(&h, &r)?;
+            let s = gain.s();
+            let expected = -0.5 * ((y.transpose() * s.try_inverse().unwrap() * y).x
+                + s.determinant().ln()
+                + 2.0 * (2.0 * core::f64::consts::PI).ln());
+            prop_assert!((gain.log_likelihood(&y)? - expected).abs() < 1e-9);
+        }
+    }
+
+    /// A deliberately bad gain ($3K$): Joseph stays positive semi-definite where the short form
+    /// $(I - K H) P$ does not.
+    #[test]
+    fn joseph_survives_suboptimal_gain() {
+        let p = Matrix2::new(4.0, 1.0, 1.0, 2.0);
+        let (h, r) = (nalgebra::Matrix1x2::new(1.0, 0.0), Matrix1::new(0.1));
+        let mut covariance = Dense::new(p).unwrap();
+        let optimal = covariance.gain(&h, &r).unwrap();
+        let bad = Gain {
+            k: optimal.k * 3.0,
+            ..optimal
+        };
+        let short = (Matrix2::identity() - bad.k * h) * p;
+        assert!(min_eigenvalue(&short) < 0.0 || short != short.transpose());
+        covariance.update(&bad, &h, &r).unwrap();
+        let joseph = covariance.dense();
+        assert_eq!(joseph, joseph.transpose());
+        assert!(min_eigenvalue(&joseph) >= 0.0);
+    }
+
+    /// $S$ not positive definite: an error, and $P$ is unchanged.
+    #[test]
+    fn indefinite_s_is_an_error() {
+        let p = Matrix2::new(1.0, 0.0, 0.0, 1.0);
+        let covariance = Dense::new(p).unwrap();
+        let h = nalgebra::Matrix1x2::new(1.0, 0.0);
+        assert_eq!(
+            covariance.gain(&h, &Matrix1::new(-5.0)).unwrap_err(),
+            FilterError::NotPositiveDefinite
+        );
+        assert_eq!(covariance.dense(), p);
+    }
+
+    /// NaN in any input: [`FilterError::NonFinite`], and $P$ is unchanged.
+    #[test]
+    fn non_finite_inputs_are_errors() {
+        let p = Matrix2::new(2.0, 0.5, 0.5, 1.0);
+        let mut covariance = Dense::new(p).unwrap();
+        let nan = Matrix2::new(1.0, f64::NAN, 0.0, 1.0);
+        let h = nalgebra::Matrix1x2::new(1.0, 0.0);
+        let r = Matrix1::new(1.0);
+        assert_eq!(
+            covariance.propagate(&nan, &Matrix2::identity()),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(
+            covariance.propagate(&Matrix2::identity(), &nan),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(covariance.dense(), p);
+        assert_eq!(
+            covariance
+                .gain(&nalgebra::Matrix1x2::new(f64::NAN, 0.0), &r)
+                .unwrap_err(),
+            FilterError::NonFinite
+        );
+        assert_eq!(
+            covariance.gain(&h, &Matrix1::new(f64::INFINITY)).unwrap_err(),
+            FilterError::NonFinite
+        );
+        let gain = covariance.gain(&h, &r).unwrap();
+        assert_eq!(
+            covariance.update(&gain, &h, &Matrix1::new(f64::NAN)),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(covariance.dense(), p);
+        assert_eq!(gain.nis(&SVector::<f64, 1>::new(f64::NAN)), Err(FilterError::NonFinite));
+    }
+
+    /// A non-trivial measurement of a 3-state with $m = 2$ compiles with `Const` dims and gives
+    /// the right shapes.
+    #[test]
+    fn const_shapes() {
+        let mut covariance = Dense::new(Matrix3::identity()).unwrap();
+        let h = Matrix2x3::new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let gain = covariance.gain(&h, &Matrix2::identity()).unwrap();
+        let _: &Matrix3x2<f64> = gain.k();
+        covariance.update(&gain, &h, &Matrix2::identity()).unwrap();
+        assert!((covariance.dense() - Matrix3::from_diagonal(&nalgebra::Vector3::new(0.5, 0.5, 1.0))).norm() < 1e-15);
+        assert!((gain.nis(&Vector2::new(2.0, 0.0)).unwrap() - 2.0).abs() < 1e-15);
+    }
+
+    #[cfg(feature = "alloc")]
+    mod dynamic {
+        use nalgebra::{DMatrix, DVector};
+
+        use super::super::{Covariance, Dense, FilterError};
+
+        #[test]
+        fn dyn_update_matches_const() {
+            let mut covariance = Dense::new(DMatrix::identity(3, 3)).unwrap();
+            let h = DMatrix::from_row_slice(2, 3, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let r = DMatrix::identity(2, 2);
+            let gain = covariance.gain(&h, &r).unwrap();
+            covariance.update(&gain, &h, &r).unwrap();
+            let expected = DMatrix::from_diagonal(&DVector::from_vec(vec![0.5, 0.5, 1.0]));
+            assert!((covariance.dense() - expected).norm() < 1e-15);
+        }
+
+        /// Wrong `Dyn` shapes are errors, not panics, and leave $P$ unchanged.
+        #[test]
+        fn dyn_shape_mismatch_is_an_error() {
+            let p = DMatrix::<f64>::identity(3, 3);
+            let mut covariance = Dense::new(p.clone()).unwrap();
+            assert_eq!(
+                Dense::new(DMatrix::<f64>::zeros(2, 3)).unwrap_err(),
+                FilterError::DimensionMismatch { expected: 2, found: 3 }
+            );
+            assert_eq!(
+                covariance.propagate(&DMatrix::identity(2, 2), &DMatrix::identity(3, 3)),
+                Err(FilterError::DimensionMismatch { expected: 3, found: 2 })
+            );
+            let h = DMatrix::<f64>::zeros(1, 2);
+            assert_eq!(
+                covariance.gain(&h, &DMatrix::identity(1, 1)).unwrap_err(),
+                FilterError::DimensionMismatch { expected: 3, found: 2 }
+            );
+            let h = DMatrix::<f64>::from_row_slice(1, 3, &[1.0, 0.0, 0.0]);
+            assert_eq!(
+                covariance.gain(&h, &DMatrix::identity(2, 2)).unwrap_err(),
+                FilterError::DimensionMismatch { expected: 1, found: 2 }
+            );
+            let gain = covariance.gain(&h, &DMatrix::identity(1, 1)).unwrap();
+            assert_eq!(
+                gain.nis(&DVector::zeros(2)),
+                Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
+            );
+            assert_eq!(covariance.dense(), p);
+        }
+    }
+}
