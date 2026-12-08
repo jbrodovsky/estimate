@@ -1275,8 +1275,8 @@ mod tests {
     fn nees_error_is_based_at_the_estimate() {
         use estimate::manifold::so2::So2;
         use estimate::nalgebra::Matrix1;
-        let estimate = So2::from_angle(3.0);
-        let truth = So2::from_angle(-3.0);
+        let estimate = So2::from_radians(3.0);
+        let truth = So2::from_radians(-3.0);
         let value = nees(&estimate, &Matrix1::new(1.0), &truth).unwrap();
         let expected = (2.0 * core::f64::consts::PI - 6.0).powi(2);
         assert!((value - expected).abs() < 1e-12);
