@@ -4,3 +4,10 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 msrv = "1.100"
+
+# `arithmetic_side_effects` is for integer overflow and for operators that can panic. Float
+# scalars (generic `T: RealField`) and unit rotations (`nalgebra::Unit`) cannot do either, and
+# `nalgebra::Matrix` operators only panic on mismatched `Dyn` shapes, which filters check up
+# front and report as `FilterError::DimensionMismatch`. Without these entries every equation would need checked_*
+# calls, which is against the core thesis. Name a generic scalar parameter `T` so this applies.
+arithmetic-side-effects-allowed = ["nalgebra::Matrix", "nalgebra::Unit", "T"]
