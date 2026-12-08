@@ -15,6 +15,8 @@
 //!
 //! - [`Manifold`] — the trait, with associated `Scalar` and tangent `Dim` (decision: associated
 //!   types, see `docs/design.md`)
+//! - [`weighted_mean`] — the weighted mean of points on $\mathcal{M}$, iterated in the tangent
+//!   space (UKF sigma points, particles)
 //! - [`axioms`] — checks of both axioms for any implementor, for property tests
 //! - [`euclidean`] — $\mathbb{R}^n$, the trivial case, where $\boxplus$ and $\boxminus$ reduce to
 //!   vector addition and subtraction
@@ -53,8 +55,12 @@
 //! # Ok::<(), axioms::AxiomViolation<f64>>(())
 //! ```
 
+use core::borrow::Borrow;
+
 use nalgebra::allocator::Allocator;
 use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
+
+use crate::FilterError;
 
 /// A tangent vector $\delta \in \mathbb{R}^n$ of the manifold `X`.
 ///
@@ -335,6 +341,117 @@ where
         let _ = correction;
         None
     }
+}
+
+/// Settings for [`weighted_mean`]: when the iteration stops, and how long it may run.
+///
+/// The defaults are a tolerance of $\sqrt{\varepsilon}$ on the norm of the tangent step (about
+/// $1.5 \times 10^{-8}$ in `f64`) and at most 20 iterations.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::manifold::MeanOptions;
+///
+/// let options = MeanOptions { tolerance: 1e-12, ..MeanOptions::<f64>::default() };
+/// assert_eq!(options.max_iterations, 20);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeanOptions<T> {
+    /// Stop once the tangent step $\lVert \delta \rVert$ is at most this.
+    pub tolerance: T,
+    /// Give up with [`FilterError::NotConverged`] after this many steps.
+    pub max_iterations: usize,
+}
+
+impl<T: RealField> Default for MeanOptions<T> {
+    fn default() -> Self {
+        Self {
+            tolerance: T::default_epsilon().sqrt(),
+            max_iterations: 20,
+        }
+    }
+}
+
+/// The weighted mean of points on a manifold, by iterating in the tangent space.
+///
+/// ```math
+/// \delta = \textstyle\sum_i w_i \left( x_i \boxminus \bar x \right), \qquad
+/// \bar x \leftarrow \bar x \boxplus \delta, \qquad
+/// \text{until } \lVert \delta \rVert \le \text{tolerance}
+/// ```
+///
+/// The weights should sum to one; they may be negative (unscented weights are). On
+/// $\mathbb{R}^n$ the first step lands on $\sum_i w_i x_i$ and the second confirms it. On a
+/// rotation group it converges when the points lie well inside the injectivity radius of the
+/// starting point, which is why the start should be a point near the mean (the highest-weight
+/// particle, or the central sigma point). The iteration count is bounded, so it never loops
+/// forever.
+///
+/// # Arguments
+///
+/// * `start` - The starting point $\bar x_0$.
+/// * `points` - The pairs $(x_i, w_i)$. It is cloned and walked once per iteration, so pass an
+///   iterator over a slice, not one that recomputes expensive items.
+/// * `options` - The tolerance and the maximum number of iterations.
+///
+/// # Returns
+///
+/// The mean $\bar x$.
+///
+/// # Errors
+///
+/// [`FilterError::NotConverged`] if the step is still larger than the tolerance after
+/// `options.max_iterations` steps, [`FilterError::NonFinite`] if a step is NaN or $\pm\infty$, and
+/// [`FilterError::DimensionMismatch`] if a `Dyn` point has a different dimension from `start`.
+///
+/// # Examples
+///
+/// The mean of two headings either side of $\pm\pi$ is $\pi$, not $0$:
+///
+/// ```
+/// use core::f64::consts::PI;
+/// use estimate::FilterError;
+/// use estimate::manifold::so2::So2;
+/// use estimate::manifold::{MeanOptions, weighted_mean};
+///
+/// let headings = [So2::from_radians(PI - 0.1), So2::from_radians(-PI + 0.1)];
+/// let points = headings.iter().map(|heading| (heading, 0.5));
+/// let mean = weighted_mean(&headings[0], &points, &MeanOptions::default())?;
+/// assert!((mean.radians().abs() - PI).abs() < 1e-9);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub fn weighted_mean<T, X, P, I>(start: &X, points: &I, options: &MeanOptions<T>) -> Result<X, FilterError>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    P: Borrow<X>,
+    I: IntoIterator<Item = (P, T)> + Clone,
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    let dim = start.tangent_dim();
+    let mut mean = start.clone();
+    for _ in 0..options.max_iterations {
+        let mut step = mean.boxminus(&mean);
+        for (point, weight) in points.clone() {
+            let point = point.borrow();
+            if point.tangent_dim() != dim {
+                return Err(FilterError::DimensionMismatch {
+                    expected: dim,
+                    found: point.tangent_dim(),
+                });
+            }
+            step += point.boxminus(&mean) * weight;
+        }
+        if !step.iter().all(T::is_finite) {
+            return Err(FilterError::NonFinite);
+        }
+        mean = mean.boxplus(&step);
+        if step.norm() <= options.tolerance {
+            return Ok(mean);
+        }
+    }
+    Err(FilterError::NotConverged)
 }
 
 /// Checks of the $\boxplus$/$\boxminus$ axioms for any [`Manifold`], for property-based tests.
@@ -2208,5 +2325,93 @@ pub mod so3 {
                 axioms::check(&left_state, &left_state.boxplus(&delta), &delta, 1e-12).unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mean_tests {
+    use core::f64::consts::PI;
+
+    use nalgebra::{Vector2, Vector3};
+
+    use super::so3::{Right, So3};
+    use super::{Manifold, MeanOptions, weighted_mean};
+    use crate::FilterError;
+
+    #[test]
+    fn euclidean_mean_is_the_weighted_sum() {
+        let points = [Vector2::new(1.0, 2.0), Vector2::new(3.0, -1.0), Vector2::new(0.0, 0.0)];
+        let weights = [0.5, 0.25, 0.25];
+        let mean = weighted_mean(&points[2], &points.iter().zip(weights), &MeanOptions::default()).unwrap();
+        assert!((mean - Vector2::new(1.25, 0.75)).norm() < 1e-12);
+        // Negative weights (unscented) are fine.
+        let mean = weighted_mean(
+            &points[0],
+            &points.iter().zip([2.0, -0.5, -0.5]),
+            &MeanOptions::default(),
+        )
+        .unwrap();
+        assert!((mean - Vector2::new(0.5, 4.5)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn so3_mean_across_pi_is_finite_and_normalized() {
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        // Rotations about z by π ± 0.2: their mean is the rotation by π.
+        let points = [
+            So3::<f64, Right>::from_rotation_vector(&(axis * (PI - 0.2))),
+            So3::<f64, Right>::from_rotation_vector(&(axis * (-PI + 0.2))),
+        ];
+        let mean = weighted_mean(
+            &points[0],
+            &points.iter().map(|point| (point, 0.5)),
+            &MeanOptions::default(),
+        )
+        .unwrap();
+        let quaternion = mean.unit_quaternion();
+        assert!(quaternion.coords.iter().all(|value| value.is_finite()));
+        assert!((quaternion.coords.norm() - 1.0).abs() < 1e-12);
+        let expected = So3::<f64, Right>::from_rotation_vector(&(axis * PI));
+        assert!(mean.boxminus(&expected).norm() < 1e-9);
+    }
+
+    #[test]
+    fn non_convergence_is_an_error() {
+        let points = [
+            So3::<f64, Right>::from_rotation_vector(&Vector3::new(2.5, 0.0, 0.0)),
+            So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.0, 2.5, 0.0)),
+            So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.0, 0.0, 2.5)),
+        ];
+        let options = MeanOptions {
+            tolerance: 1e-12,
+            max_iterations: 1,
+        };
+        let start = So3::<f64, Right>::from_rotation_vector(&Vector3::zeros());
+        let result = weighted_mean(&start, &points.iter().map(|point| (point, 1.0 / 3.0)), &options);
+        assert_eq!(result.unwrap_err(), FilterError::NotConverged);
+        assert_eq!(
+            weighted_mean(
+                &Vector2::new(f64::NAN, 0.0),
+                &[(Vector2::zeros(), 1.0)],
+                &MeanOptions::default()
+            ),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn dyn_dimension_mismatch_is_reported() {
+        use nalgebra::DVector;
+        let start = DVector::<f64>::zeros(2);
+        let points = [(DVector::zeros(3), 1.0)];
+        assert_eq!(
+            weighted_mean(
+                &start,
+                &points.iter().map(|(point, weight)| (point, *weight)),
+                &MeanOptions::default()
+            ),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
+        );
     }
 }

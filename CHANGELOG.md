@@ -47,6 +47,12 @@ minor version bump (0.x) may contain breaking changes.
   `model::TransitionDensity` ($\log p(x' \mid x, u)$) and `model::Likelihood`
   ($\log p(z \mid x)$), with blanket impls from `GaussianProcess` and `GaussianMeasurement`.
   Sampling takes the caller's `rand_core::Rng` (re-exported as `estimate::rand_core`).
+- `particle::ParticleFilter`: a bootstrap / SIR particle filter on any manifold, with
+  fixed-capacity (`ParticleArray`) or `Vec` (`ParticleVec`) storage, log weights, and
+  systematic, stratified, multinomial and residual resampling (`particle::resample`).
+- `manifold::weighted_mean`, the iterated weighted mean on a manifold, and
+  `FilterError::NotConverged` for when it does not converge.
+- `filter::Estimate`, a point estimate from any filter's belief.
 
 ### Changed
 
