@@ -35,18 +35,51 @@ missing_docs = "deny"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
+# Lint groups. priority = -1 so the individual lints below override their group's level.
+# Opt-in groups: strict, opinionated checks (pedantic) and newer, less settled ones (nursery).
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
+# Default groups, raised from warn: code that is wrong, likely wrong, or unidiomatic.
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+# Default groups, kept at warn: simplifications and speedups are advice, not defects.
+# `-D warnings` in CI still fails on them.
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
 
 # Zero-panic policy for library code. Tests are exempted in clippy.toml.
+# `.unwrap()` on Option/Result panics on None/Err; return a FilterError instead.
 unwrap_used = "deny"
+# `.expect()` is `.unwrap()` with a message; same reason.
 expect_used = "deny"
+# No explicit `panic!`.
 panic = "deny"
-todo = "deny"
+# `todo!` panics if reached. Warn so work in progress builds locally; `-D warnings` in CI
+# keeps it out of main.
+todo = "warn"
+# `unimplemented!` panics if reached.
 unimplemented = "deny"
+# `v[i]` and `v[a..b]` panic when out of bounds; use `.get()` and return an error.
 indexing_slicing = "deny"
+# Integer arithmetic that can overflow, and operators on types that can panic (e.g. matrix
+# products with mismatched dynamic dimensions); use checked_* or prove the shape first.
+arithmetic_side_effects = "deny"
+# Every pub fn returning Result documents its failures under `# Errors`.
 missing_errors_doc = "deny"
+# A pub fn that can panic must say so under `# Panics`. Under this policy none should, so a
+# hit here is a panic path to remove, not a doc to write.
 missing_panics_doc = "deny"
+# `unreachable!` panics if the "impossible" branch is ever reached.
+unreachable = "deny"
+# `&s[a..b]` on a str panics on out-of-range or non-char-boundary indices.
+string_slice = "deny"
+# A fn that returns Result must report failure through it, not with `assert!` or `panic!`.
+panic_in_result_fn = "deny"
+# `std::process::exit` tears down the caller's process; a library never decides that.
+exit = "deny"
+# `as` silently truncates, wraps or saturates; use `From`/`TryFrom` so lossy casts are visible.
+as_conversions = "deny"
 
 # Doc-comment style. Structure (summary, # Arguments, # Returns, # Errors, # Examples) is
 # checked by `cargo xtask doc-lint`; these cover what clippy can see. See AGENTS.md.
