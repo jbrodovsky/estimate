@@ -1130,8 +1130,303 @@ pub mod euclidean {
         }
     }
 }
-/// $SO(2)$: planar rotations. Commutative, so left and right perturbations coincide.
-pub mod so2 {}
+/// $SO(2)$: planar rotations, stored as a unit complex number.
+///
+/// ```math
+/// x \boxplus \delta = x \cdot \operatorname{Exp}(\delta), \qquad
+/// y \boxminus x = \operatorname{Log}(x^{-1} \cdot y) \in (-\pi, \pi]
+/// ```
+///
+/// $SO(2)$ is commutative, so left and right perturbations coincide and [`So2`](so2::So2) needs no
+/// perturbation-side type parameter, unlike $SO(3)$.
+///
+/// $\boxminus$ always takes the short way round: a heading that turns from $3.0$ rad to $-3.0$ rad
+/// has moved $2\pi - 6 \approx 0.28$ rad, not $-6$ rad. That wrap is what keeps a filter from
+/// seeing a $359°$ innovation where the truth is $-1°$.
+///
+/// # Examples
+///
+/// ```
+/// use core::f64::consts::PI;
+/// use estimate::manifold::so2::So2;
+/// use estimate::manifold::{Manifold, axioms};
+/// use estimate::nalgebra::Vector1;
+///
+/// let heading = So2::from_angle(3.0);
+/// let turned = heading.boxplus(&Vector1::new(0.5));
+/// // 3.5 rad is past π, so the angle wraps to 3.5 − 2π.
+/// assert!((turned.angle() - (3.5 - 2.0 * PI)).abs() < 1e-12);
+/// assert!((turned.boxminus(&heading).x - 0.5).abs() < 1e-12);
+/// axioms::check(&heading, &turned, &Vector1::new(0.5), 1e-12)?;
+/// # Ok::<(), axioms::AxiomViolation<f64>>(())
+/// ```
+pub mod so2 {
+    use nalgebra::{RealField, U1, UnitComplex, Vector1};
+
+    use super::{Manifold, Tangent};
+
+    /// A planar rotation $x \in SO(2)$: a heading, or the orientation part of a 2-D pose.
+    ///
+    /// Stored as a unit complex number $x = \cos\theta + i \sin\theta$
+    /// ([`nalgebra::UnitComplex`]), not as a bare angle $\theta$. Composition is then a complex
+    /// product, $\operatorname{Log}$ is a single `atan2`, and there is no wrap state to keep
+    /// normalized: $\theta$ and $\theta + 2\pi$ are the same element. The representation is
+    /// private, so it can change without breaking callers; [`angle`](So2::angle) and
+    /// [`from_angle`](So2::from_angle) convert at the boundary.
+    ///
+    /// $\boxplus$ renormalizes the result, so the stored complex number stays on the unit circle
+    /// however many steps a filter takes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::f64::consts::PI;
+    /// use estimate::manifold::Manifold;
+    /// use estimate::manifold::so2::So2;
+    ///
+    /// let (start, end) = (So2::from_angle(3.0), So2::from_angle(-3.0));
+    /// // The short way round, across ±π, rather than back through 0.
+    /// assert!((end.boxminus(&start).x - (2.0 * PI - 6.0)).abs() < 1e-12);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct So2<T: RealField> {
+        /// The rotation $\cos\theta + i \sin\theta$.
+        rotation: UnitComplex<T>,
+    }
+
+    impl<T: RealField> So2<T> {
+        /// The identity rotation, $\theta = 0$.
+        ///
+        /// # Returns
+        ///
+        /// The element $1 + 0i$.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use estimate::manifold::so2::So2;
+        ///
+        /// assert_eq!(So2::<f64>::identity().angle(), 0.0);
+        /// ```
+        pub fn identity() -> Self {
+            Self {
+                rotation: UnitComplex::identity(),
+            }
+        }
+
+        /// The rotation by an angle $\theta$.
+        ///
+        /// ```math
+        /// x = \operatorname{Exp}(\theta) = \cos\theta + i \sin\theta
+        /// ```
+        ///
+        /// # Arguments
+        ///
+        /// * `angle` - The angle $\theta$ in radians. Any real value; $\theta$ and $\theta + 2\pi$
+        ///   give the same rotation.
+        ///
+        /// # Returns
+        ///
+        /// The rotation $\operatorname{Exp}(\theta)$.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use core::f64::consts::PI;
+        /// use estimate::manifold::so2::So2;
+        ///
+        /// let heading = So2::from_angle(0.5 + 2.0 * PI);
+        /// assert!((heading.angle() - 0.5).abs() < 1e-12);
+        /// ```
+        pub fn from_angle(angle: T) -> Self {
+            Self {
+                rotation: UnitComplex::new(angle),
+            }
+        }
+
+        /// Wraps an existing unit complex number.
+        ///
+        /// # Arguments
+        ///
+        /// * `rotation` - The rotation $\cos\theta + i \sin\theta$.
+        ///
+        /// # Returns
+        ///
+        /// The same rotation as an element of $SO(2)$.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use estimate::manifold::so2::So2;
+        /// use estimate::nalgebra::UnitComplex;
+        ///
+        /// let heading = So2::from_unit_complex(UnitComplex::new(0.5_f64));
+        /// assert!((heading.angle() - 0.5).abs() < 1e-12);
+        /// ```
+        pub const fn from_unit_complex(rotation: UnitComplex<T>) -> Self {
+            Self { rotation }
+        }
+
+        /// The angle $\theta \in (-\pi, \pi]$ of this rotation.
+        ///
+        /// ```math
+        /// \theta = \operatorname{Log}(x) = \operatorname{atan2}(\sin\theta, \cos\theta)
+        /// ```
+        ///
+        /// # Returns
+        ///
+        /// $\theta$ in radians, in $(-\pi, \pi]$. A half turn is always $+\pi$, never $-\pi$.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use core::f64::consts::PI;
+        /// use estimate::manifold::so2::So2;
+        ///
+        /// assert!((So2::from_angle(3.5).angle() - (3.5 - 2.0 * PI)).abs() < 1e-12);
+        /// assert_eq!(So2::from_angle(-PI).angle(), PI);
+        /// ```
+        pub fn angle(&self) -> T {
+            log(&self.rotation)
+        }
+
+        /// The rotation as a unit complex number.
+        ///
+        /// # Returns
+        ///
+        /// A reference to the stored $\cos\theta + i \sin\theta$.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use estimate::manifold::so2::So2;
+        ///
+        /// let quarter = So2::from_angle(core::f64::consts::FRAC_PI_2);
+        /// assert!((quarter.unit_complex().sin_angle() - 1.0).abs() < 1e-12);
+        /// ```
+        pub const fn unit_complex(&self) -> &UnitComplex<T> {
+            &self.rotation
+        }
+    }
+
+    /// $\operatorname{Log}: SO(2) \to (-\pi, \pi]$, the angle of a unit complex number.
+    ///
+    /// `atan2` returns $-\pi$ for $(-1, -0)$, a half turn reached from below. That is the same
+    /// rotation as $+\pi$, so it is mapped to $+\pi$ to keep the range half-open.
+    fn log<T: RealField>(rotation: &UnitComplex<T>) -> T {
+        let angle = rotation.angle();
+        if angle <= -T::pi() { T::pi() } else { angle }
+    }
+
+    impl<T: RealField> Manifold for So2<T> {
+        type Scalar = T;
+        type Dim = U1;
+        fn tangent_dim(&self) -> usize {
+            1
+        }
+        /// $x \boxplus \delta = x \cdot \operatorname{Exp}(\delta)$, renormalized.
+        fn boxplus(&self, delta: &Tangent<Self>) -> Self {
+            let mut rotation = self.rotation.clone() * UnitComplex::new(delta.x.clone());
+            rotation.renormalize();
+            Self { rotation }
+        }
+        /// $y \boxminus x = \operatorname{Log}(x^{-1} \cdot y) \in (-\pi, \pi]$.
+        fn boxminus(&self, x: &Self) -> Tangent<Self> {
+            Vector1::new(log(&(x.rotation.inverse() * self.rotation.clone())))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use core::f64::consts::PI;
+
+        use nalgebra::{Complex, UnitComplex, Vector1};
+        use proptest::prelude::*;
+
+        use super::super::{Manifold, axioms};
+        use super::So2;
+
+        /// Largest $\lvert\delta\rvert$ sampled: inside the injectivity radius $\pi$, with room
+        /// for rounding.
+        const MAX_STEP: f64 = PI - 1e-6;
+
+        proptest! {
+            #[test]
+            fn axioms_f64(x in -PI..=PI, y in -PI..=PI, d in -MAX_STEP..MAX_STEP) {
+                axioms::check(&So2::from_angle(x), &So2::from_angle(y), &Vector1::new(d), 1e-12)?;
+            }
+
+            #[test]
+            fn axioms_f32(x in -PI..=PI, y in -PI..=PI, d in -MAX_STEP..MAX_STEP) {
+                let (x, y, d): (f32, f32, f32) = (nalgebra::convert(x), nalgebra::convert(y), nalgebra::convert(d));
+                axioms::check(&So2::from_angle(x), &So2::from_angle(y), &Vector1::new(d), 1e-5)?;
+            }
+
+            #[test]
+            fn boxminus_is_in_half_open_range(x in -10.0..10.0_f64, y in -10.0..10.0_f64) {
+                let d = So2::from_angle(y).boxminus(&So2::from_angle(x)).x;
+                prop_assert!(-PI < d && d <= PI, "{d} outside (-π, π]");
+            }
+
+            /// Repeated small steps keep the stored complex number on the unit circle.
+            #[test]
+            fn boxplus_stays_normalized(steps in prop::collection::vec(-MAX_STEP..MAX_STEP, 1..2000)) {
+                let mut x = So2::from_angle(0.3);
+                for d in steps {
+                    x = x.boxplus(&Vector1::new(d));
+                }
+                prop_assert!((x.unit_complex().norm() - 1.0).abs() < 4.0 * f64::EPSILON);
+            }
+        }
+
+        /// The acceptance case: $3.0 \boxplus 0.5 = 3.5 - 2\pi$, and $\boxminus$ gives $0.5$ back.
+        #[test]
+        fn turning_past_pi_wraps() {
+            let heading = So2::from_angle(3.0);
+            let turned = heading.boxplus(&Vector1::new(0.5));
+            assert!((turned.angle() - (3.5 - 2.0 * PI)).abs() < 1e-12);
+            assert!((turned.boxminus(&heading).x - 0.5).abs() < 1e-12);
+        }
+
+        /// Exactly at $\pm\pi$: both signs of zero in the imaginary part give $+\pi$.
+        #[test]
+        fn half_turn_is_plus_pi() {
+            let identity = So2::<f64>::identity();
+            for im in [0.0, -0.0] {
+                let half = So2::from_unit_complex(UnitComplex::new_unchecked(Complex::new(-1.0, im)));
+                assert_eq!(half.angle(), PI);
+                assert_eq!(half.boxminus(&identity).x, PI);
+            }
+        }
+
+        /// Just either side of $\pm\pi$: the result stays in $(-\pi, \pi]$ and on the short side.
+        #[test]
+        fn near_pi_stays_in_range() {
+            let x = So2::<f64>::identity();
+            for (angle, expected) in [
+                (PI - 1e-9, PI - 1e-9),
+                (PI + 1e-9, -PI + 1e-9),
+                (-PI + 1e-9, -PI + 1e-9),
+                (-PI - 1e-9, PI - 1e-9),
+            ] {
+                let d = So2::from_angle(angle).boxminus(&x).x;
+                assert!(-PI < d && d <= PI, "{angle}: {d} outside (-π, π]");
+                assert!((d - expected).abs() < 1e-12, "{angle}: {d} != {expected}");
+            }
+        }
+
+        /// Axioms at targeted points near the wrap, with steps near the injectivity radius.
+        #[test]
+        fn axioms_near_pi() {
+            for x in [PI, -PI, PI - 1e-9, -PI + 1e-9] {
+                for d in [MAX_STEP, -MAX_STEP, 1e-12, -1e-12] {
+                    let (x, d) = (So2::from_angle(x), Vector1::new(d));
+                    axioms::check(&x, &x.boxplus(&d), &d, 1e-12).unwrap();
+                }
+            }
+        }
+    }
+}
 /// $SO(3)$: 3-D rotations, stored as a unit quaternion.
 ///
 /// ```math
