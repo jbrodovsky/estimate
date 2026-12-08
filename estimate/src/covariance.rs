@@ -300,6 +300,51 @@ impl<T: RealField, N: Dim, M: Dim> Gain<T, N, M>
 where
     DefaultAllocator: Allocator<N, M> + Allocator<M, M> + Allocator<M>,
 {
+    /// Builds a gain from its parts, for covariance representations other than [`Dense`].
+    ///
+    /// `innovation_covariance` is symmetrized and factored here, so NIS and the log-likelihood
+    /// work the same whichever representation computed the gain.
+    ///
+    /// # Arguments
+    ///
+    /// * `kalman_gain` - $K$, $n \times m$.
+    /// * `innovation_covariance` - $S$, $m \times m$, symmetric positive definite.
+    ///
+    /// # Returns
+    ///
+    /// The gain, with $S = L L^\top$ factored.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $K$ does not have $m$ columns or $S$ is not square,
+    /// [`FilterError::NonFinite`] if either has a NaN or infinite entry, and
+    /// [`FilterError::NotPositiveDefinite`] if $S$ has no Cholesky factor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Gain;
+    /// use estimate::nalgebra::{Matrix1, Matrix2x1, Vector1};
+    ///
+    /// let gain = Gain::new(Matrix2x1::new(0.5, 0.25), Matrix1::new(2.0))?;
+    /// assert!((gain.nis(&Vector1::new(2.0))? - 2.0_f64).abs() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(kalman_gain: OMatrix<T, N, M>, innovation_covariance: OMatrix<T, M, M>) -> Result<Self, FilterError> {
+        let measurement_dim = innovation_covariance.nrows();
+        check_shape(&innovation_covariance, measurement_dim, measurement_dim)?;
+        check_shape(&kalman_gain, kalman_gain.nrows(), measurement_dim)?;
+        let kalman_gain = all_finite(kalman_gain)?;
+        let innovation_covariance = symmetrize(&all_finite(innovation_covariance)?);
+        let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+        Ok(Self {
+            matrix: kalman_gain,
+            innovation_covariance,
+            cholesky,
+        })
+    }
+
     /// The Kalman gain $K = P H^\top S^{-1}$.
     ///
     /// # Returns
@@ -633,8 +678,9 @@ fn symmetrize<T: RealField, N: Dim>(covariance: &OMatrix<T, N, N>) -> OMatrix<T,
 where
     DefaultAllocator: Allocator<N, N>,
 {
+    // Halve before adding, so the average of finite entries cannot overflow.
     let half: T = nalgebra::convert(0.5);
-    (covariance + covariance.transpose()) * half
+    covariance * half.clone() + covariance.transpose() * half
 }
 
 #[cfg(test)]
@@ -863,5 +909,36 @@ mod tests {
             );
             assert_eq!(representation.dense(), covariance);
         }
+    }
+
+    /// Symmetrizing halves before adding, so a finite covariance near the largest float stays finite.
+    #[test]
+    fn huge_finite_covariance_stays_finite() {
+        let representation = Dense::new(Matrix1::new(1e308_f64)).unwrap();
+        assert_eq!(representation.dense(), Matrix1::new(1e308));
+    }
+
+    #[test]
+    fn gain_new_checks_its_parts() {
+        let gain = Gain::new(Matrix2::new(0.5, 0.0, 0.0, 0.5), Matrix2::new(2.0, 1.0, 1.0, 2.0)).unwrap();
+        assert_eq!(gain.innovation_covariance(), &Matrix2::new(2.0, 1.0, 1.0, 2.0));
+        assert_eq!(
+            Gain::new(Matrix2::identity(), Matrix2::new(1.0, 2.0, 2.0, 1.0)).map(|_| ()),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(
+            Gain::new(Matrix2::identity(), Matrix2::new(f64::NAN, 0.0, 0.0, 1.0)).map(|_| ()),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn gain_new_rejects_mismatched_dynamic_shapes() {
+        use nalgebra::DMatrix;
+        assert_eq!(
+            Gain::new(DMatrix::<f64>::identity(2, 3), DMatrix::identity(2, 2)).map(|_| ()),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
+        );
     }
 }

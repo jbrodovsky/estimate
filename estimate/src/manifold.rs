@@ -54,7 +54,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OVector, RealField};
+use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 
 /// A tangent vector $\delta \in \mathbb{R}^n$ of the manifold `X`.
 ///
@@ -294,6 +294,47 @@ where
     /// ```
     #[must_use]
     fn boxminus(&self, x: &Self) -> Tangent<Self>;
+
+    /// The covariance-reset Jacobian $G$ at a correction $c$, if it is known in closed form.
+    ///
+    /// After an update moves the mean from $x$ to $x \boxplus c$, the covariance must be
+    /// re-expressed in the tangent space at the new mean:
+    ///
+    /// ```math
+    /// G = \left. \frac{\partial}{\partial \delta}
+    ///     \Big[ \big(x \boxplus (c + \delta)\big) \boxminus (x \boxplus c) \Big] \right|_{\delta = 0}
+    /// ```
+    ///
+    /// Filters fall back to central differences through $\boxplus$ / $\boxminus$ when this returns
+    /// `None`, the default. Override it when an exact $G$ is cheap, or when the state's
+    /// coordinates are so large that a finite-difference step rounds away (on $\mathbb{R}^n$,
+    /// $G = I$ exactly, and the provided impl says so).
+    ///
+    /// # Arguments
+    ///
+    /// * `correction` - The correction $c$, in the tangent space at `self`.
+    ///
+    /// # Returns
+    ///
+    /// `Some(G)`, $n \times n$, or `None` to use finite differences.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::manifold::Manifold;
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let state = Vector2::new(1e12_f64, -3.0);
+    /// assert_eq!(state.reset_jacobian(&Vector2::new(0.5, 0.5)), Some(Matrix2::identity()));
+    /// ```
+    #[must_use]
+    fn reset_jacobian(&self, correction: &Tangent<Self>) -> Option<OMatrix<Self::Scalar, Self::Dim, Self::Dim>>
+    where
+        DefaultAllocator: Allocator<Self::Dim, Self::Dim>,
+    {
+        let _ = correction;
+        None
+    }
 }
 
 /// Checks of the $\boxplus$/$\boxminus$ axioms for any [`Manifold`], for property-based tests.
@@ -929,7 +970,7 @@ pub mod axioms {
 /// # Ok::<(), axioms::AxiomViolation<f64>>(())
 /// ```
 pub mod euclidean {
-    use super::{Allocator, DefaultAllocator, Dim, Manifold, OVector, RealField, Tangent};
+    use super::{Allocator, DefaultAllocator, Dim, Manifold, OMatrix, OVector, RealField, Tangent};
 
     impl<T, D> Manifold for OVector<T, D>
     where
@@ -949,6 +990,14 @@ pub mod euclidean {
         /// $y \boxminus x = y - x$.
         fn boxminus(&self, x: &Self) -> Tangent<Self> {
             self - x
+        }
+        /// $G = I$: translation does not change the tangent space.
+        fn reset_jacobian(&self, correction: &Tangent<Self>) -> Option<OMatrix<T, D, D>>
+        where
+            DefaultAllocator: Allocator<D, D>,
+        {
+            let (rows, _) = correction.shape_generic();
+            Some(OMatrix::identity_generic(rows, rows))
         }
     }
     #[cfg(test)]

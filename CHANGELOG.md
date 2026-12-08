@@ -31,6 +31,8 @@ minor version bump (0.x) may contain breaking changes.
   central-finite-difference Jacobian taken through $\boxplus$ / $\boxminus$.
 - Filter traits `Predict<P>`, `Update<H>` and `UpdateReport` (`log_marginal_likelihood`), with
   the unchanged-on-error contract, and `gaussian::GaussianReport` (innovation, $S$, NIS).
+- `Manifold::reset_jacobian`, a provided method for an exact covariance-reset Jacobian ($I$ on
+  $\mathbb{R}^n$), and `covariance::Gain::new` for covariance representations other than `Dense`.
 - `gaussian::KalmanFilter`: the KF, EKF and ESKF as one type, with aliases `Kf`, `Ekf` and
   `EkfDyn`, an opt-in covariance reset, and `model::LinearProcess` / `LinearMeasurement` for the
   linear case.

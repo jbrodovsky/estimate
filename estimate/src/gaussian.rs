@@ -588,7 +588,15 @@ where
         let prior = &self.belief.mean;
         let observation_jacobian = model.observation_jacobian(prior)?;
         let measurement_noise = model.measurement_noise(prior);
-        let innovation = measurement.boxminus(&model.observe(prior));
+        let predicted_measurement = model.observe(prior);
+        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
+        if measurement.tangent_dim() != predicted_measurement.tangent_dim() {
+            return Err(FilterError::DimensionMismatch {
+                expected: predicted_measurement.tangent_dim(),
+                found: measurement.tangent_dim(),
+            });
+        }
+        let innovation = measurement.boxminus(&predicted_measurement);
         let gain = self.belief.covariance.gain(&observation_jacobian, &measurement_noise)?;
         let report = GaussianReport::new(&gain, innovation)?;
         let correction: Tangent<X> = gain.kalman_gain() * report.innovation();
@@ -599,7 +607,10 @@ where
         let mut covariance = self.belief.covariance.clone();
         covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
         if self.covariance_reset {
-            let reset_jacobian = central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?;
+            let reset_jacobian = match prior.reset_jacobian(&correction) {
+                Some(exact) => exact,
+                None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
+            };
             let (rows, cols) = reset_jacobian.shape_generic();
             covariance.propagate(&reset_jacobian, &OMatrix::zeros_generic(rows, cols))?;
         }
@@ -1036,5 +1047,33 @@ mod tests {
             Err(FilterError::NonFinite)
         );
         assert_eq!(dynamic, before);
+    }
+
+    /// With the reset on, a scalar state far from the origin keeps its posterior variance: ℝⁿ's
+    /// exact reset Jacobian (I) is used, not a finite difference that rounds to zero at 1e12.
+    #[test]
+    fn covariance_reset_survives_large_offsets() {
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0)).unwrap();
+        let mut filter = Kf::new(Vector1::new(1e12_f64), Dense::new(Matrix1::new(1.0)).unwrap())
+            .unwrap()
+            .with_covariance_reset(true);
+        filter.update(&sensor, &Vector1::new(1e12 + 1.0)).unwrap();
+        assert!((filter.belief().covariance().dense().x - 0.5).abs() < 1e-12);
+    }
+
+    /// A `Dyn` measurement of the wrong length is a shape error with the belief kept, not a panic.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn wrong_length_dynamic_measurement_is_rejected() {
+        use nalgebra::{DMatrix, DVector};
+        let sensor =
+            LinearMeasurement::new(DMatrix::from_row_slice(1, 2, &[1.0, 0.0]), DMatrix::identity(1, 1)).unwrap();
+        let mut filter = Kf::new(DVector::<f64>::zeros(2), Dense::new(DMatrix::identity(2, 2)).unwrap()).unwrap();
+        let before = filter.clone();
+        assert_eq!(
+            filter.update(&sensor, &DVector::from_vec(vec![1.0, 2.0])).map(|_| ()),
+            Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
+        );
+        assert_eq!(filter, before);
     }
 }

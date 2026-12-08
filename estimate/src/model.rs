@@ -949,10 +949,7 @@ fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Re
 ///
 /// The dimensions come from $x \boxminus x$ and $g(x) \boxminus g(x)$, so a `Dyn` manifold needs
 /// no size conversion (and so no panic path).
-pub(crate) fn central_difference<T, X, Y, G>(
-    state: &X,
-    noise_gain: G,
-) -> Result<OMatrix<T, Y::Dim, X::Dim>, FilterError>
+pub(crate) fn central_difference<T, X, Y, G>(state: &X, function: G) -> Result<OMatrix<T, Y::Dim, X::Dim>, FilterError>
 where
     T: RealField,
     X: Manifold<Scalar = T>,
@@ -962,7 +959,8 @@ where
 {
     let epsilon = T::default_epsilon().cbrt();
     let two_epsilon = epsilon.clone() + epsilon.clone();
-    let nominal = noise_gain(state);
+    let nominal = function(state);
+    let output_dim = nominal.tangent_dim();
     let zero_state: Tangent<X> = state.boxminus(state);
     let zero_output: Tangent<Y> = nominal.boxminus(&nominal);
     let (state_dim, _) = zero_state.shape_generic();
@@ -970,13 +968,29 @@ where
     if !zero_output.iter().all(T::is_finite) {
         return Err(FilterError::NonFinite);
     }
+    // A `Dyn` output that changes length would make ⊟ panic, so check before subtracting.
+    let checked = |output: Y| {
+        if output.tangent_dim() == output_dim {
+            Ok(output)
+        } else {
+            Err(FilterError::DimensionMismatch {
+                expected: output_dim,
+                found: output.tangent_dim(),
+            })
+        }
+    };
     let mut jacobian = OMatrix::<T, Y::Dim, X::Dim>::zeros_generic(measurement_dim, state_dim);
-    for (j, mut column) in jacobian.column_iter_mut().enumerate() {
+    for (column_index, mut column) in jacobian.column_iter_mut().enumerate() {
         // ε e_j
-        let step =
-            Tangent::<X>::from_fn_generic(state_dim, U1, |i, _| if i == j { epsilon.clone() } else { T::zero() });
-        let forward = noise_gain(&state.boxplus(&step)).boxminus(&nominal);
-        let backward = noise_gain(&state.boxplus(&(-step))).boxminus(&nominal);
+        let step = Tangent::<X>::from_fn_generic(state_dim, U1, |row, _| {
+            if row == column_index {
+                epsilon.clone()
+            } else {
+                T::zero()
+            }
+        });
+        let forward = checked(function(&state.boxplus(&step)))?.boxminus(&nominal);
+        let backward = checked(function(&state.boxplus(&(-step))))?.boxminus(&nominal);
         let derivative = (forward - backward) / two_epsilon.clone();
         if !derivative.iter().all(T::is_finite) {
             return Err(FilterError::NonFinite);
@@ -1194,5 +1208,22 @@ mod tests {
             .transition_jacobian(&DVector::from_vec(vec![1.0, 2.0, 3.0]), &())
             .unwrap();
         assert!((transition_matrix - DMatrix::identity(3, 3) * 2.0).norm() < 1e-9);
+    }
+
+    /// A `Dyn` function whose output length changes off the nominal point is a shape error, not
+    /// a panic inside ⊟.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn central_difference_reports_changing_output_length() {
+        use nalgebra::DVector;
+        let state = DVector::from_vec(vec![0.0_f64, 0.0]);
+        let result = super::central_difference(&state, |point: &DVector<f64>| {
+            if point.iter().all(|component| *component == 0.0) {
+                DVector::zeros(1)
+            } else {
+                DVector::zeros(2)
+            }
+        });
+        assert_eq!(result, Err(FilterError::DimensionMismatch { expected: 1, found: 2 }));
     }
 }

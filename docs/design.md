@@ -76,8 +76,9 @@ decisions that shape the code.
     `Ekf<X>` are aliases of it with `C = Dense`, and `EkfDyn = Ekf<DVector<f64>>` (alloc). There is
     no linear-only code path: `model::LinearProcess` / `LinearMeasurement` implement the
     linearization traits with their exact matrices. The covariance reset $P \leftarrow G P G^\top$
-    is opt-in (`with_covariance_reset`), off by default, with $G$ by central differences;
-    $G = I$ on $\mathbb{R}^n$. Predict and update compute into temporaries and commit last, so
+    is opt-in (`with_covariance_reset`), off by default. $G$ comes from the provided
+    `Manifold::reset_jacobian` when a state knows it ($\mathbb{R}^n$ returns $I$ exactly), else
+    central differences, which round away for states with very large coordinates. Predict and update compute into temporaries and commit last, so
     a failed step leaves the belief bit-identical. Approved by James, 2026-12-08.
 14. **Naming:** functions and variables have descriptive names (`transition`, `observe`,
     `process_noise`, `measurement_noise`, `kalman_gain`, `innovation_covariance`), never bare
