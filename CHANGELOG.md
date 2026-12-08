@@ -74,6 +74,12 @@ minor version bump (0.x) may contain breaking changes.
 - `ensemble::EnsembleKalmanFilter`: the ensemble Kalman filter on any manifold, with the
   stochastic (perturbed-observation) and serial adjustment (EAKF) analyses, multiplicative
   inflation, and fixed-size or `Vec` member storage. It never forms an $n \times n$ covariance.
+- `rao_blackwell::RaoBlackwellizedParticleFilter`: the Rao-Blackwellized (marginalized)
+  particle filter, composed from particles over the nonlinear part and one Gaussian filter per
+  particle over the conditionally linear part. Models implement
+  `rao_blackwell::ConditionallyLinearProcess` and `rao_blackwell::ConditionallyLinearMeasurement`.
+  It covers continuous nonlinear parts on any manifold and discrete modes (jump Markov linear
+  systems).
 
 ### Changed
 

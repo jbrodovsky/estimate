@@ -67,10 +67,10 @@ Capabilities are layered on top. A filter's impl names only the ones it needs.
 | Capability              | Provides                 | Required by            |
 | ----------------------- | ------------------------ | ---------------------- |
 | `GaussianProcess`     | f(x, u), Q(x, u)         | KF, EKF, UKF, IF       |
-| `SampleProcess`       | x′ \~ p(· \| x, u)     | PF, RBPF, EnKF         |
+| `SampleProcess`       | x′ \~ p(· \| x, u)     | PF, EnKF               |
 | `TransitionDensity`   | log p(x′ \| x, u)       | Histogram              |
 | `GaussianMeasurement` | h(x), R(x)               | KF, EKF, UKF, IF, EnKF |
-| `Likelihood`          | log p(z \| x)            | PF, Histogram, RBPF    |
+| `Likelihood`          | log p(z \| x)            | PF, Histogram          |
 | `Linearize`           | ∂/∂δ Jacobians (F, H) | EKF, IF                |
 
 Blanket impls make Gaussian models usable everywhere: every `GaussianProcess` is a `SampleProcess` (sample w in the tangent space, apply ⊞), and every `GaussianMeasurement` is a `Likelihood` (via z ⊟ h(x)). There is no blanket `TransitionDensity`: on a manifold the tangent Gaussian is only an approximation of that density. Sampling takes the caller's `rand_core::Rng`; the core never constructs one. `Linearize` has a default finite-difference impl taken with respect to the tangent perturbation; users override it with analytic Jacobians.
@@ -146,11 +146,11 @@ v0.1 proves the trait design on the simplest Gaussian filters; v0.3 proves it co
 | Particle (bootstrap, SIR)    | v0.2    | weighted particles       | `SampleProcess` + `Likelihood`                   | ⊞ for noise, ⊟ for statistics |
 | Histogram / grid             | v0.2    | probability vector       | `TransitionDensity` + `Likelihood`               | No                              |
 | Ensemble Kalman (EnKF)       | v0.3    | ensemble                 | `SampleProcess` + `GaussianMeasurement`          | Yes                             |
-| Rao-Blackwellized PF (RBPF)  | v0.3    | particles × Gaussians   | Partitioned model                                    | Yes                             |
+| Rao-Blackwellized PF (RBPF)  | v0.3    | particles × Gaussians   | `ConditionallyLinearProcess` + `ConditionallyLinearMeasurement` | Yes (nonlinear part)  |
 
 **ESKF** is not a separate filter: it is the EKF on a manifold, where δ is the error state.
 
-**RBPF is the design's acid test.** It should be pure composition — `Rbpf<ParticleFilter<Xn>, Ekf<Xl>>`, each particle carrying a Gaussian filter over the conditionally linear substate. Prototype it during v0.2 even though it ships in v0.3; if the traits can't express it cleanly, they're wrong.
+**RBPF is the design's acid test.** It is pure composition: `RaoBlackwellizedParticleFilter<T, N, F, S, R>` holds particles over the nonlinear part `N`, each carrying its own Gaussian filter `F` (a `Kf`) over the conditionally linear part. The per-particle work is that filter's own `predict` and `update` with `LinearProcess` / `LinearMeasurement` models built per particle, and resampling is the particle filter's.
 
 Candidates after v0.3: IMM, cubature KF, auxiliary and regularized PFs, iterated EKF, invariant EKF.
 
