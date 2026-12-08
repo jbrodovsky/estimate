@@ -67,7 +67,10 @@ minor version bump (0.x) may contain breaking changes.
 - `fusion::Rollback`: exact fusion of late and out-of-sequence measurements around any `Clone`
   filter, with a fixed-capacity history (no `alloc`), a user time type, and a `fusion::Models`
   trait that tells it how to replay predicts and updates.
-- `FilterError::OutsideHorizon` and `FilterError::UnalignedTime`.
+- `fusion::DelayedHorizon`: a delayed-horizon estimator (as in PX4 EKF2) that runs any filter a
+  fixed number of steps behind the present, with an output predictor (`fusion::PropagateEstimate`)
+  and a complementary correction, in fixed memory and constant time per step.
+- `FilterError::OutsideHorizon`, `FilterError::UnalignedTime` and `FilterError::BufferFull`.
 
 ### Changed
 
