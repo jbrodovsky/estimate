@@ -154,6 +154,16 @@ decisions that shape the code.
     error is the caller's); buffered ones that the filter rejects are dropped and counted in
     `StepReport`. New error `BufferFull`. `Rollback` and `DelayedHorizon` share a private
     `Ring<E, N>`.
+22. **EnKF:** `ensemble::EnsembleKalmanFilter<X, S, R>` in its own `ensemble` module. Members
+    are `S: AsRef<[X]> + AsMut<[X]> + Clone` (the particle filter's storage axis without
+    weights: `EnsembleArray`, `EnsembleVec`); the filter owns its RNG. `Predict` needs only
+    `SampleProcess`, `Update` only `GaussianMeasurement`, and the report is `GaussianReport`
+    from $\mathcal{N}(\bar z, S)$. `#[non_exhaustive] enum Analysis { PerturbedObservations,
+    Adjustment }` shares predict and storage; the EAKF is serial after whitening by
+    $R = L L^\top$, so a correlated $R$ is fine. $P_{xz}$ and $S$ are built by rank-one updates
+    and $h$ is re-evaluated instead of cached, so nothing allocates and no $n \times n$ matrix
+    is formed (`covariance()` exists for diagnostics only). Multiplicative inflation
+    $\gamma \ge 1$ is applied after each predict. Localization is left for later.
 
 ## Constraints
 

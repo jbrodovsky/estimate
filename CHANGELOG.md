@@ -71,6 +71,9 @@ minor version bump (0.x) may contain breaking changes.
   fixed number of steps behind the present, with an output predictor (`fusion::PropagateEstimate`)
   and a complementary correction, in fixed memory and constant time per step.
 - `FilterError::OutsideHorizon`, `FilterError::UnalignedTime` and `FilterError::BufferFull`.
+- `ensemble::EnsembleKalmanFilter`: the ensemble Kalman filter on any manifold, with the
+  stochastic (perturbed-observation) and serial adjustment (EAKF) analyses, multiplicative
+  inflation, and fixed-size or `Vec` member storage. It never forms an $n \times n$ covariance.
 
 ### Changed
 

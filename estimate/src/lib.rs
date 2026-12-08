@@ -11,7 +11,7 @@
 //! - [`model`] — what the problem is: capability traits
 //! - [`covariance`] — covariance representations for Gaussian filters
 //! - [`filter`] — how inference is done: belief, predict, update
-//! - [`gaussian`], [`particle`], [`discrete`] — filter families
+//! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
 //!
 //! [`error`] sits outside the layers: every layer may return a [`FilterError`].
@@ -68,6 +68,7 @@ extern crate alloc;
 
 pub mod covariance;
 pub mod discrete;
+pub mod ensemble;
 pub mod error;
 pub mod filter;
 pub mod fusion;
