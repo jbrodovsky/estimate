@@ -142,7 +142,7 @@ v0.1 proves the trait design on the simplest Gaussian filters; v0.3 proves it co
 | Kalman (KF)                  | v0.1    | mean, cov                | Linear `GaussianProcess` + `GaussianMeasurement` | Vector only                     |
 | Extended Kalman (EKF / ESKF) | v0.1    | mean, cov                | Gaussian + `Linearize`                             | Yes                             |
 | Unscented Kalman (UKF)       | v0.2    | mean, cov                | Gaussian                                             | Yes                             |
-| Information (IF / EIF)       | v0.2    | info vector, info matrix | Gaussian (+ `Linearize` for EIF)                   | Yes                             |
+| Information (IF / EIF)       | v0.2    | info vector, info matrix | Gaussian + `Linearize`                             | Vector only                     |
 | Particle (bootstrap, SIR)    | v0.2    | weighted particles       | `SampleProcess` + `Likelihood`                   | ⊞ for noise, ⊟ for statistics |
 | Histogram / grid             | v0.2    | probability vector       | `TransitionDensity` + `Likelihood`               | No                              |
 | Ensemble Kalman (EnKF)       | v0.3    | ensemble                 | `SampleProcess` + `GaussianMeasurement`          | Yes                             |

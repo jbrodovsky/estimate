@@ -6,6 +6,8 @@
 //!   `EkfDyn` are aliases of it, not separate types
 //! - [`UnscentedKalmanFilter`] ([`Ukf`]) — sigma points through $f$ and $h$, no Jacobians, on any
 //!   manifold; scaled by [`UnscentedParameters`]
+//! - [`InformationFilter`] — the information filter (and extended information filter), with
+//!   [`Information`] beliefs that can start from nothing and summable [`InformationContribution`]s
 //! - [`Gaussian`] — the belief: a mean $x \in \mathcal{M}$ and a covariance in its tangent space
 //! - [`GaussianReport`] — what a Gaussian update reports: innovation, its covariance, NIS and
 //!   $\log p(z_k \mid z_{1:k-1})$
@@ -27,7 +29,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
+use nalgebra::{Cholesky, DefaultAllocator, Dim, OMatrix, OVector, RealField};
 
 use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain};
@@ -1288,6 +1290,857 @@ where
     }
 }
 
+/// A Gaussian belief in information form: $Y = P^{-1}$ and $y = P^{-1} x$.
+///
+/// $Y = 0$, $y = 0$ is a valid belief meaning "nothing known", which the covariance form can
+/// only fake with a huge $P$. The mean and covariance exist only once $Y$ is positive definite.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::gaussian::Information;
+/// use estimate::nalgebra::{Matrix2, Vector2};
+///
+/// let belief = Information::from_mean_and_covariance(&Vector2::new(1.0, 2.0), &(Matrix2::identity() * 4.0))?;
+/// assert!((belief.mean()? - Vector2::new(1.0, 2.0)).norm() < 1e-12);
+///
+/// let nothing = Information::new(Vector2::zeros(), Matrix2::<f64>::zeros())?;
+/// assert_eq!(nothing.mean(), Err(FilterError::NotPositiveDefinite));
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Information<T: RealField, N: Dim>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    vector: OVector<T, N>,
+    matrix: OMatrix<T, N, N>,
+}
+
+impl<T: RealField, N: Dim> Information<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// An information-form belief from its vector and matrix.
+    ///
+    /// # Arguments
+    ///
+    /// * `vector` - The information vector $y = Y x$.
+    /// * `matrix` - The information matrix $Y = P^{-1}$, symmetric positive semi-definite;
+    ///   symmetrized here.
+    ///
+    /// # Returns
+    ///
+    /// The belief $(y, Y)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if `Dyn` shapes disagree, and [`FilterError::NonFinite`]
+    /// for a NaN or infinite entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::gaussian::Information;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let belief = Information::new(Vector1::new(2.0), Matrix1::new(4.0))?;
+    /// assert_eq!(belief.mean()?, Vector1::new(0.5));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(vector: OVector<T, N>, matrix: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        let state_dim = vector.nrows();
+        check_square(&matrix, state_dim)?;
+        if !vector.iter().chain(matrix.iter()).all(T::is_finite) {
+            return Err(FilterError::NonFinite);
+        }
+        Ok(Self {
+            vector,
+            matrix: symmetrize(matrix),
+        })
+    }
+
+    /// The information form of $\mathcal{N}(x, P)$.
+    ///
+    /// ```math
+    /// Y = P^{-1}, \qquad y = P^{-1} x
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `mean` - The mean $x$.
+    /// * `covariance` - The covariance $P$, symmetric positive definite.
+    ///
+    /// # Returns
+    ///
+    /// The belief $(y, Y)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if $P$ has no Cholesky factor,
+    /// [`FilterError::DimensionMismatch`] if `Dyn` shapes disagree, and [`FilterError::NonFinite`]
+    /// for a NaN or infinite entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::gaussian::Information;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let belief = Information::from_mean_and_covariance(&Vector1::new(3.0), &Matrix1::new(2.0))?;
+    /// assert!((belief.matrix() - Matrix1::new(0.5)).norm() < 1e-12);
+    /// assert!((belief.vector() - Vector1::new(1.5)).norm() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn from_mean_and_covariance(mean: &OVector<T, N>, covariance: &OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        check_square(covariance, mean.nrows())?;
+        let cholesky = Cholesky::new(symmetrize(covariance.clone())).ok_or(FilterError::NotPositiveDefinite)?;
+        Self::new(cholesky.solve(mean), cholesky.inverse())
+    }
+
+    /// The information vector $y = P^{-1} x$.
+    ///
+    /// # Returns
+    ///
+    /// $y$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::Information;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let belief = Information::new(Vector1::new(2.0), Matrix1::new(4.0))?;
+    /// assert!((belief.vector() - Vector1::new(2.0)).norm() < 1e-12);
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub const fn vector(&self) -> &OVector<T, N> {
+        &self.vector
+    }
+
+    /// The information matrix $Y = P^{-1}$.
+    ///
+    /// # Returns
+    ///
+    /// $Y$, symmetric positive semi-definite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::Information;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let belief = Information::new(Vector1::new(2.0), Matrix1::new(4.0))?;
+    /// assert!((belief.matrix() - Matrix1::new(4.0)).norm() < 1e-12);
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub const fn matrix(&self) -> &OMatrix<T, N, N> {
+        &self.matrix
+    }
+
+    /// The mean $x = Y^{-1} y$, once $Y$ is positive definite.
+    ///
+    /// # Returns
+    ///
+    /// $x$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] while $Y$ is singular: some direction of the state is
+    /// still unobserved.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::gaussian::Information;
+    /// # use estimate::nalgebra::{Matrix2, Vector2};
+    /// // Only the first component is known.
+    /// let partial = Information::new(Vector2::new(1.0, 0.0), Matrix2::new(1.0, 0.0, 0.0, 0.0))?;
+    /// assert_eq!(partial.mean(), Err(FilterError::NotPositiveDefinite));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn mean(&self) -> Result<OVector<T, N>, FilterError> {
+        Ok(self.cholesky()?.solve(&self.vector))
+    }
+
+    /// The covariance $P = Y^{-1}$, once $Y$ is positive definite.
+    ///
+    /// # Returns
+    ///
+    /// $P$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] while $Y$ is singular.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::Information;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let belief = Information::new(Vector1::new(2.0), Matrix1::new(4.0))?;
+    /// assert_eq!(belief.covariance()?, Matrix1::new(0.25));
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub fn covariance(&self) -> Result<OMatrix<T, N, N>, FilterError> {
+        Ok(self.cholesky()?.inverse())
+    }
+
+    /// The Cholesky factor of $Y$, refused unless every pivot clears $16 n \varepsilon \max_i Y_{ii}$.
+    ///
+    /// A singular $Y$ propagated through a prediction picks up rounding of order
+    /// $\varepsilon \lVert Y \rVert$ and can factor anyway, which would invent a mean for an
+    /// unobserved direction; the pivot threshold rejects it.
+    fn cholesky(&self) -> Result<Cholesky<T, N>, FilterError> {
+        let state_dim = self.vector.nrows();
+        let diagonal =
+            |matrix: &OMatrix<T, N, N>, index: usize| matrix.get((index, index)).cloned().unwrap_or_else(T::zero);
+        let largest = (0..state_dim).fold(T::zero(), |largest, index| {
+            largest.max(diagonal(&self.matrix, index).abs())
+        });
+        let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
+        let tolerance = (0..state_dim).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
+        let cholesky = Cholesky::new(self.matrix.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+        let factor = cholesky.l_dirty();
+        if (0..state_dim).all(|index| {
+            let pivot = diagonal(factor, index);
+            pivot.clone() * pivot > tolerance
+        }) {
+            Ok(cholesky)
+        } else {
+            Err(FilterError::NotPositiveDefinite)
+        }
+    }
+
+    /// The point a nonlinear model is linearized at: the mean, or the origin while $Y$ is singular
+    /// (exact for linear models).
+    fn linearization_point(&self) -> OVector<T, N> {
+        self.mean().unwrap_or_else(|_| self.vector.map(|_| T::zero()))
+    }
+}
+
+/// One measurement's contribution to an information-form belief.
+///
+/// ```math
+/// \Delta Y = H^\top R^{-1} H, \qquad
+/// \Delta y = H^\top R^{-1} \left( z \boxminus h(\bar x) + H \bar x \right)
+/// ```
+///
+/// $\bar x$ is the linearization point; for a linear model $h(\bar x) = H \bar x$ and
+/// $\Delta y = H^\top R^{-1} z$ whatever it is. Contributions are independent of the belief, so
+/// they can be computed elsewhere (another sensor node, another thread) and summed in any order:
+/// fusing their sum equals fusing them one by one.
+///
+/// # Examples
+///
+/// Two sensors, fused as one sum:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::gaussian::InformationContribution;
+/// use estimate::model::LinearMeasurement;
+/// use estimate::nalgebra::{Matrix1, Vector1};
+///
+/// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(2.0))?;
+/// let first = InformationContribution::from_measurement(&sensor, &Vector1::new(1.0), &Vector1::zeros())?;
+/// let second = InformationContribution::from_measurement(&sensor, &Vector1::new(3.0), &Vector1::zeros())?;
+/// let both = first.combined(&second)?;
+/// assert!((both.matrix() - Matrix1::new(1.0)).norm() < 1e-12); // 1/2 + 1/2
+/// assert!((both.vector() - Vector1::new(2.0)).norm() < 1e-12); // (1 + 3)/2
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InformationContribution<T: RealField, N: Dim>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    matrix: OMatrix<T, N, N>,
+    vector: OVector<T, N>,
+}
+
+impl<T: RealField, N: Dim> InformationContribution<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// The contribution of one measurement, linearized at a given point.
+    ///
+    /// ```math
+    /// \Delta Y = H^\top R^{-1} H, \qquad
+    /// \Delta y = H^\top R^{-1} \left( z \boxminus h(\bar x) + H \bar x \right)
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `model` - The measurement model, with $h$, $R$ and $H$.
+    /// * `measurement` - The measurement $z$.
+    /// * `linearization_point` - $\bar x$, where $h$ and $H$ are evaluated.
+    ///
+    /// # Returns
+    ///
+    /// $(\Delta y, \Delta Y)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if $R$ has no Cholesky factor,
+    /// [`FilterError::DimensionMismatch`] if `Dyn` shapes disagree, and [`FilterError::NonFinite`]
+    /// for a NaN or infinite value, including one from the model.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::gaussian::InformationContribution;
+    /// use estimate::model::LinearMeasurement;
+    /// use estimate::nalgebra::{Matrix1x2, Matrix1, Matrix2, Vector1, Vector2};
+    ///
+    /// // z = x₀ with R = 0.5: ΔY = Hᵀ H / 0.5.
+    /// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5))?;
+    /// let contribution = InformationContribution::from_measurement(&sensor, &Vector1::new(3.0), &Vector2::zeros())?;
+    /// assert!((contribution.matrix() - Matrix2::new(2.0, 0.0, 0.0, 0.0)).norm() < 1e-12);
+    /// assert!((contribution.vector() - Vector2::new(6.0, 0.0)).norm() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn from_measurement<H>(
+        model: &H,
+        measurement: &H::Z,
+        linearization_point: &OVector<T, N>,
+    ) -> Result<Self, FilterError>
+    where
+        H: GaussianMeasurement<OVector<T, N>> + LinearizeMeasurement<OVector<T, N>>,
+        DefaultAllocator: Allocator<<H::Z as Manifold>::Dim>
+            + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+            + Allocator<<H::Z as Manifold>::Dim, N>
+            + Allocator<N, <H::Z as Manifold>::Dim>,
+    {
+        let linearized = Linearized::new(model, measurement, linearization_point)?;
+        // Rᵀ⁻¹ H via Cholesky: R⁻¹ H = solve(R, H), R⁻¹ r = solve(R, r).
+        let weighted_jacobian = linearized.noise.solve(&linearized.observation_jacobian);
+        let pseudo_measurement = &linearized.innovation + &linearized.observation_jacobian * linearization_point;
+        let matrix = symmetrize(linearized.observation_jacobian.transpose() * &weighted_jacobian);
+        let vector = weighted_jacobian.transpose() * pseudo_measurement;
+        if matrix.iter().chain(vector.iter()).all(T::is_finite) {
+            Ok(Self { matrix, vector })
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+
+    /// The sum of two contributions, as one.
+    ///
+    /// ```math
+    /// (\Delta Y_1 + \Delta Y_2, \; \Delta y_1 + \Delta y_2)
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The contribution to add.
+    ///
+    /// # Returns
+    ///
+    /// The combined contribution.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if `Dyn` dimensions disagree, and
+    /// [`FilterError::NonFinite`] if the sum overflows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::gaussian::InformationContribution;
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0))?;
+    /// let one = InformationContribution::from_measurement(&sensor, &Vector1::new(1.0), &Vector1::zeros())?;
+    /// assert!((one.combined(&one)?.matrix() - Matrix1::new(2.0)).norm() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn combined(&self, other: &Self) -> Result<Self, FilterError> {
+        check_square(&other.matrix, self.vector.nrows())?;
+        let matrix = &self.matrix + &other.matrix;
+        let vector = &self.vector + &other.vector;
+        if matrix.iter().chain(vector.iter()).all(T::is_finite) {
+            Ok(Self { matrix, vector })
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+
+    /// The information matrix increment $\Delta Y = H^\top R^{-1} H$.
+    ///
+    /// # Returns
+    ///
+    /// $\Delta Y$, symmetric positive semi-definite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::InformationContribution;
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let sensor = LinearMeasurement::new(Matrix1::new(2.0), Matrix1::new(4.0))?;
+    /// let contribution = InformationContribution::from_measurement(&sensor, &Vector1::new(1.0), &Vector1::zeros())?;
+    /// assert!((contribution.matrix() - Matrix1::new(1.0)).norm() < 1e-12); // 2 · 2 / 4
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub const fn matrix(&self) -> &OMatrix<T, N, N> {
+        &self.matrix
+    }
+
+    /// The information vector increment $\Delta y = H^\top R^{-1} z$ (for a linear model).
+    ///
+    /// # Returns
+    ///
+    /// $\Delta y$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::InformationContribution;
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let sensor = LinearMeasurement::new(Matrix1::new(2.0), Matrix1::new(4.0))?;
+    /// let contribution = InformationContribution::from_measurement(&sensor, &Vector1::new(1.0), &Vector1::zeros())?;
+    /// assert!((contribution.vector() - Vector1::new(0.5)).norm() < 1e-12); // 2 · 1 / 4
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub const fn vector(&self) -> &OVector<T, N> {
+        &self.vector
+    }
+}
+
+/// $h$, $H$, $R$ and the residual $z \boxminus h(\bar x)$ at one linearization point.
+struct Linearized<T: RealField, N: Dim, M: Dim>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M> + Allocator<M, N>,
+{
+    innovation: OVector<T, M>,
+    observation_jacobian: OMatrix<T, M, N>,
+    noise: Cholesky<T, M>,
+}
+
+impl<T: RealField, N: Dim, M: Dim> Linearized<T, N, M>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<M> + Allocator<M, M> + Allocator<M, N>,
+{
+    fn new<H>(model: &H, measurement: &H::Z, point: &OVector<T, N>) -> Result<Self, FilterError>
+    where
+        H: GaussianMeasurement<OVector<T, N>> + LinearizeMeasurement<OVector<T, N>>,
+        H::Z: Manifold<Dim = M>,
+    {
+        let predicted = model.observe(point);
+        let measurement_dim = predicted.tangent_dim();
+        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
+        if measurement.tangent_dim() != measurement_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: measurement_dim,
+                found: measurement.tangent_dim(),
+            });
+        }
+        let innovation = measurement.boxminus(&predicted);
+        let observation_jacobian = model.observation_jacobian(point)?;
+        let measurement_noise = model.measurement_noise(point);
+        check_square(&measurement_noise, measurement_dim)?;
+        let (rows, columns) = observation_jacobian.shape();
+        if rows != measurement_dim || columns != point.nrows() {
+            return Err(FilterError::DimensionMismatch {
+                expected: measurement_dim,
+                found: rows,
+            });
+        }
+        if !innovation
+            .iter()
+            .chain(observation_jacobian.iter())
+            .chain(measurement_noise.iter())
+            .all(T::is_finite)
+        {
+            return Err(FilterError::NonFinite);
+        }
+        let noise = Cholesky::new(symmetrize(measurement_noise)).ok_or(FilterError::NotPositiveDefinite)?;
+        Ok(Self {
+            innovation,
+            observation_jacobian,
+            noise,
+        })
+    }
+}
+
+/// What an information filter update reports.
+///
+/// ```math
+/// \log p(z_k \mid z_{1:k-1}) = -\tfrac{1}{2}\left( \nu^\top S^{-1} \nu + \log \lvert 2\pi S \rvert \right),
+/// \qquad S = H Y^{-1} H^\top + R
+/// ```
+///
+/// $S$ needs the prior covariance $Y^{-1}$, which does not exist while $Y$ is singular: under an
+/// improper (partly flat) prior the evidence is not a number. Then
+/// [`log_likelihood`](Self::log_likelihood) is `None` and
+/// [`log_marginal_likelihood`](UpdateReport::log_marginal_likelihood) returns $0$: the update
+/// contributes nothing to a summed log-likelihood. Check [`log_likelihood`](Self::log_likelihood)
+/// before comparing models.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::filter::{Update, UpdateReport};
+/// use estimate::gaussian::{Information, InformationFilter};
+/// use estimate::model::LinearMeasurement;
+/// use estimate::nalgebra::{Matrix1, Vector1};
+///
+/// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0))?;
+/// let mut filter = InformationFilter::new(Information::new(Vector1::zeros(), Matrix1::zeros())?);
+/// let first = filter.update(&sensor, &Vector1::new(2.0))?;
+/// assert_eq!(first.log_likelihood(), None); // no prior yet
+/// assert_eq!(first.log_marginal_likelihood(), 0.0);
+/// let second = filter.update(&sensor, &Vector1::new(2.0))?;
+/// assert!(second.log_likelihood().is_some());
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InformationReport<T> {
+    log_likelihood: Option<T>,
+}
+
+impl<T: RealField> InformationReport<T> {
+    /// $\log p(z_k \mid z_{1:k-1})$, if the prior was proper.
+    ///
+    /// # Returns
+    ///
+    /// `Some` once the prior information matrix was positive definite, `None` before.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::filter::Update;
+    /// # use estimate::gaussian::{Information, InformationFilter};
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0))?;
+    /// // Prior N(0, 1), so z ~ N(0, 2).
+    /// let prior = Information::from_mean_and_covariance(&Vector1::new(0.0), &Matrix1::new(1.0))?;
+    /// let mut filter = InformationFilter::new(prior);
+    /// let log_likelihood = filter.update(&sensor, &Vector1::new(0.0))?.log_likelihood();
+    /// assert!((log_likelihood.unwrap() + 0.5 * (4.0 * core::f64::consts::PI).ln()).abs() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn log_likelihood(&self) -> Option<T> {
+        self.log_likelihood.clone()
+    }
+}
+
+impl<T: RealField> UpdateReport for InformationReport<T> {
+    type Scalar = T;
+
+    fn log_marginal_likelihood(&self) -> T {
+        self.log_likelihood.clone().unwrap_or_else(T::zero)
+    }
+}
+
+/// The information filter: a Kalman filter in information form, on $\mathbb{R}^n$.
+///
+/// ```math
+/// \begin{aligned}
+/// \text{update:}\quad & Y = Y^- + H^\top R^{-1} H, \qquad
+///   y = y^- + H^\top R^{-1} \left( z \boxminus h(\bar x) + H \bar x \right) \\
+/// \text{predict:}\quad & M = F^{-\top} Y F^{-1}, \qquad
+///   Y^- = (I + M Q)^{-1} M, \qquad
+///   y^- = (I + M Q)^{-1} \left( F^{-\top} y + M c \right), \quad c = f(\bar x, u) - F \bar x
+/// \end{aligned}
+/// ```
+///
+/// It can start from "nothing known" ($Y = 0$), and an update is a sum, so contributions from
+/// many sensors or nodes ([`InformationContribution`]) can be computed separately and fused in
+/// any order with [`fuse`](Self::fuse). With linear models it is the information filter; with
+/// [`LinearizeProcess`] / [`LinearizeMeasurement`] models it is the extended information filter.
+///
+/// - **Linearization point.** $\bar x = Y^{-1} y$, the mean, once $Y$ is positive definite. Before
+///   that it is the origin, which is exact for linear models (where $c = B u$ and
+///   $H \bar x - h(\bar x) = 0$ anywhere) but not for nonlinear ones: a nonlinear model needs
+///   enough information for a mean before its first step.
+/// - **Prediction.** The information-form recursion above needs $F$ invertible and works with any
+///   $Y$, including $Y = 0$ (prediction adds no information, so $Y^- = 0$). If $F$ is singular
+///   and $Y$ is positive definite, it predicts in covariance form instead,
+///   $Y^- = (F Y^{-1} F^\top + Q)^{-1}$. With both singular it returns
+///   [`FilterError::NotPositiveDefinite`].
+/// - **Log-likelihood.** Reported only once the prior is proper; see [`InformationReport`].
+///
+/// The state is an `OVector` ($y = Y x$ needs a vector space). On `Err` the belief is unchanged.
+///
+/// # Examples
+///
+/// Three range-rate sensors with no prior at all:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::filter::{Filter, Update};
+/// use estimate::gaussian::{Information, InformationFilter};
+/// use estimate::model::LinearMeasurement;
+/// use estimate::nalgebra::{Matrix1x2, Matrix1, Matrix2, Vector1, Vector2};
+///
+/// let mut filter = InformationFilter::new(Information::new(Vector2::zeros(), Matrix2::zeros())?);
+/// let along_x = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(1.0))?;
+/// let along_y = LinearMeasurement::new(Matrix1x2::new(0.0, 1.0), Matrix1::new(1.0))?;
+/// filter.update(&along_x, &Vector1::new(3.0))?;
+/// assert!(filter.belief().mean().is_err()); // y still unknown
+/// filter.update(&along_y, &Vector1::new(-1.0))?;
+/// assert!((filter.belief().mean()? - Vector2::new(3.0, -1.0)).norm() < 1e-12);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InformationFilter<T: RealField, N: Dim>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    belief: Information<T, N>,
+}
+
+impl<T: RealField, N: Dim> InformationFilter<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// An information filter from an initial belief.
+    ///
+    /// # Arguments
+    ///
+    /// * `belief` - The initial $(y_0, Y_0)$; $(0, 0)$ for no prior.
+    ///
+    /// # Returns
+    ///
+    /// The filter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate::filter::Filter;
+    /// use estimate::gaussian::{Information, InformationFilter};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let filter = InformationFilter::new(Information::new(Vector1::new(0.0), Matrix1::new(0.0))?);
+    /// assert!((filter.belief().matrix() - Matrix1::new(0.0)).norm() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn new(belief: Information<T, N>) -> Self {
+        Self { belief }
+    }
+
+    /// One measurement's contribution, linearized at the current mean.
+    ///
+    /// While the mean does not exist ($Y$ singular) it is linearized at the origin, which is exact
+    /// for linear models.
+    ///
+    /// # Arguments
+    ///
+    /// * `model` - The measurement model.
+    /// * `measurement` - The measurement $z$.
+    ///
+    /// # Returns
+    ///
+    /// $(\Delta y, \Delta Y)$, ready for [`fuse`](Self::fuse) here or on another node.
+    ///
+    /// # Errors
+    ///
+    /// As [`InformationContribution::from_measurement`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::gaussian::{Information, InformationFilter};
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let filter = InformationFilter::new(Information::new(Vector1::zeros(), Matrix1::zeros())?);
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.25))?;
+    /// let contribution = filter.contribution(&sensor, &Vector1::new(1.0))?;
+    /// assert!((contribution.matrix() - Matrix1::new(4.0)).norm() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn contribution<H>(&self, model: &H, measurement: &H::Z) -> Result<InformationContribution<T, N>, FilterError>
+    where
+        H: GaussianMeasurement<OVector<T, N>> + LinearizeMeasurement<OVector<T, N>>,
+        DefaultAllocator: Allocator<<H::Z as Manifold>::Dim>
+            + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+            + Allocator<<H::Z as Manifold>::Dim, N>
+            + Allocator<N, <H::Z as Manifold>::Dim>,
+    {
+        InformationContribution::from_measurement(model, measurement, &self.belief.linearization_point())
+    }
+
+    /// Adds a contribution to the belief.
+    ///
+    /// ```math
+    /// Y \leftarrow Y + \Delta Y, \qquad y \leftarrow y + \Delta y
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `contribution` - One measurement's contribution, or a sum of several.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the belief includes it.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if `Dyn` dimensions disagree, and
+    /// [`FilterError::NonFinite`] if the sum overflows. The belief is then unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate::filter::Filter;
+    /// # use estimate::gaussian::{Information, InformationFilter};
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let mut filter = InformationFilter::new(Information::new(Vector1::zeros(), Matrix1::zeros())?);
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0))?;
+    /// let total = filter.contribution(&sensor, &Vector1::new(1.0))?.combined(&filter.contribution(&sensor, &Vector1::new(3.0))?)?;
+    /// filter.fuse(&total)?;
+    /// assert!((filter.belief().mean()? - Vector1::new(2.0)).norm() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn fuse(&mut self, contribution: &InformationContribution<T, N>) -> Result<(), FilterError> {
+        check_square(&contribution.matrix, self.belief.vector.nrows())?;
+        let belief = Information::new(
+            &self.belief.vector + &contribution.vector,
+            &self.belief.matrix + &contribution.matrix,
+        )?;
+        self.belief = belief;
+        Ok(())
+    }
+}
+
+impl<T: RealField, N: Dim> Filter for InformationFilter<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    type State = OVector<T, N>;
+    type Belief = Information<T, N>;
+
+    fn belief(&self) -> &Information<T, N> {
+        &self.belief
+    }
+}
+
+impl<T: RealField, N: Dim> Estimate for InformationFilter<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// x̂ = Y⁻¹ y.
+    fn estimate(&self) -> Result<OVector<T, N>, FilterError> {
+        self.belief.mean()
+    }
+}
+
+impl<T, N, P> Predict<P> for InformationFilter<T, N>
+where
+    T: RealField,
+    N: Dim,
+    P: GaussianProcess<OVector<T, N>> + LinearizeProcess<OVector<T, N>>,
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// M = F⁻ᵀ Y F⁻¹, Y⁻ = (I + M Q)⁻¹ M, y⁻ = (I + M Q)⁻¹ (F⁻ᵀ y + M c).
+    fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
+        let state_dim = self.belief.vector.nrows();
+        let point = self.belief.linearization_point();
+        let transition_jacobian = model.transition_jacobian(&point, input)?;
+        check_square(&transition_jacobian, state_dim)?;
+        let process_noise = model.process_noise(&point, input);
+        check_square(&process_noise, state_dim)?;
+        let predicted_point = model.transition(&point, input);
+        if predicted_point.nrows() != state_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: state_dim,
+                found: predicted_point.nrows(),
+            });
+        }
+        // c = f(x̄, u) − F x̄
+        let offset = predicted_point - &transition_jacobian * &point;
+        if !offset
+            .iter()
+            .chain(transition_jacobian.iter())
+            .chain(process_noise.iter())
+            .all(T::is_finite)
+        {
+            return Err(FilterError::NonFinite);
+        }
+        let belief = if let Some(inverse) = transition_jacobian.clone().try_inverse() {
+            let inverse_transpose = inverse.transpose();
+            // M = F⁻ᵀ Y F⁻¹
+            let projected = symmetrize(&inverse_transpose * &self.belief.matrix * &inverse);
+            // Q = L Lᵀ and Woodbury: (I + M Q)⁻¹ = I − M L (I + Lᵀ M L)⁻¹ Lᵀ, with I + Lᵀ M L
+            // positive definite, so a Cholesky solve works for any Y and Q.
+            let noise_root = crate::model::semidefinite_cholesky(&process_noise, state_dim)?;
+            let projected_root = &projected * &noise_root;
+            let (rows, columns) = projected.shape_generic();
+            let inner = OMatrix::<T, N, N>::identity_generic(rows, columns) + noise_root.transpose() * &projected_root;
+            let inner = Cholesky::new(symmetrize(inner)).ok_or(FilterError::NotPositiveDefinite)?;
+            let matrix = &projected - &projected_root * inner.solve(&projected_root.transpose());
+            let propagated = inverse_transpose * &self.belief.vector + &projected * offset;
+            let vector = &propagated - &projected_root * inner.solve(&(noise_root.transpose() * &propagated));
+            Information::new(vector, matrix)?
+        } else {
+            // Singular F: predict in covariance form, which needs Y positive definite.
+            let covariance = self.belief.covariance()?;
+            let predicted_covariance =
+                &transition_jacobian * covariance * transition_jacobian.transpose() + process_noise;
+            let predicted_mean = &transition_jacobian * self.belief.mean()? + offset;
+            Information::from_mean_and_covariance(&predicted_mean, &predicted_covariance)?
+        };
+        self.belief = belief;
+        Ok(())
+    }
+}
+
+impl<T, N, H> Update<H> for InformationFilter<T, N>
+where
+    T: RealField,
+    N: Dim,
+    H: GaussianMeasurement<OVector<T, N>> + LinearizeMeasurement<OVector<T, N>>,
+    DefaultAllocator: Allocator<N>
+        + Allocator<N, N>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, N>
+        + Allocator<N, <H::Z as Manifold>::Dim>,
+{
+    type Report = InformationReport<T>;
+
+    /// Y = Y⁻ + Hᵀ R⁻¹ H, y = y⁻ + Hᵀ R⁻¹ (z ⊟ h(x̄) + H x̄).
+    fn update(&mut self, model: &H, measurement: &H::Z) -> Result<InformationReport<T>, FilterError> {
+        let point = self.belief.linearization_point();
+        let contribution = InformationContribution::from_measurement(model, measurement, &point)?;
+        // log p(z | z_{1:k−1}) from S = H Y⁻¹ Hᵀ + R, only with a proper prior.
+        let log_likelihood = match self.belief.covariance() {
+            Ok(covariance) => {
+                let linearized = Linearized::new(model, measurement, &point)?;
+                let measurement_noise = linearized.noise.l() * linearized.noise.l().transpose();
+                let gain = Dense::new(covariance)?.gain(&linearized.observation_jacobian, &measurement_noise)?;
+                Some(gain.log_likelihood(&linearized.innovation)?)
+            }
+            Err(_) => None,
+        };
+        self.fuse(&contribution)?;
+        Ok(InformationReport { log_likelihood })
+    }
+}
+
+/// $(A + A^\top) / 2$, halving first so finite entries cannot overflow.
+fn symmetrize<T: RealField, N: Dim>(matrix: OMatrix<T, N, N>) -> OMatrix<T, N, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let half: T = nalgebra::convert(0.5);
+    let transposed = matrix.transpose();
+    matrix * half.clone() + transposed * half
+}
+
 /// Whether a state holds only finite values, checked through $x \boxminus x$ so it works on any
 /// manifold: a NaN or $\pm\infty$ anywhere in $x$ makes it NaN.
 fn is_finite<T: RealField, X: Manifold<Scalar = T>>(state: &X) -> bool
@@ -1966,6 +2819,225 @@ mod tests {
             filter.update(&Constant, &Vector1::new(1.0)),
             Err(FilterError::NotPositiveDefinite)
         );
+        assert_eq!(filter, before);
+    }
+
+    // ---- Information filter ----
+
+    use super::{Information, InformationContribution, InformationFilter};
+    use crate::filter::Estimate;
+
+    /// Constant velocity with an acceleration input: c = B u is nonzero.
+    fn pushed_constant_velocity() -> LinearProcess<f64, nalgebra::U2, nalgebra::U1> {
+        let process_noise = Matrix2::new(DT.powi(3) / 3.0, DT.powi(2) / 2.0, DT.powi(2) / 2.0, DT) * 0.1;
+        LinearProcess::new(
+            Matrix2::new(1.0, DT, 0.0, 1.0),
+            Matrix2x1::new(DT.powi(2) / 2.0, DT),
+            process_noise,
+        )
+        .unwrap()
+    }
+
+    fn assert_matches_kalman(information: &InformationFilter<f64, nalgebra::U2>, kalman: &Kf<Vector2<f64>>) {
+        let mean = information.belief().mean().unwrap();
+        let covariance = information.belief().covariance().unwrap();
+        assert!(
+            (mean - kalman.belief().mean()).norm() < 1e-10,
+            "{mean} vs {}",
+            kalman.belief().mean()
+        );
+        assert!((covariance - kalman.belief().covariance().dense()).norm() < 1e-10);
+    }
+
+    #[test]
+    fn information_filter_matches_kf_with_a_proper_prior() {
+        let (motion, sensor) = (pushed_constant_velocity(), position_sensor());
+        let (mean, covariance) = (Vector2::new(0.0, 1.0), Matrix2::new(4.0, 0.5, 0.5, 2.0));
+        let mut kalman = Kf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        let mut information =
+            InformationFilter::new(Information::from_mean_and_covariance(&mean, &covariance).unwrap());
+        assert_matches_kalman(&information, &kalman);
+        for (acceleration, measurement) in [(0.5, 1.2), (-0.2, 2.4), (0.0, 3.1), (1.0, 4.9)] {
+            kalman.predict(&motion, &Vector1::new(acceleration)).unwrap();
+            information.predict(&motion, &Vector1::new(acceleration)).unwrap();
+            assert_matches_kalman(&information, &kalman);
+            let expected = kalman.update(&sensor, &Vector1::new(measurement)).unwrap();
+            let report = information.update(&sensor, &Vector1::new(measurement)).unwrap();
+            assert_matches_kalman(&information, &kalman);
+            let log_likelihood = report.log_likelihood().unwrap();
+            assert!((log_likelihood - expected.log_marginal_likelihood()).abs() < 1e-10);
+            assert_eq!(report.log_marginal_likelihood(), log_likelihood);
+        }
+        assert_eq!(information.estimate().unwrap(), information.belief().mean().unwrap());
+    }
+
+    /// From Y = 0, the filter carries no mean until both directions are observed, then agrees with
+    /// a KF started from that first proper belief.
+    #[test]
+    fn information_filter_starts_from_nothing() {
+        let (motion, sensor) = (pushed_constant_velocity(), position_sensor());
+        let mut information = InformationFilter::new(Information::new(Vector2::zeros(), Matrix2::zeros()).unwrap());
+        // Prediction of "nothing known" is still nothing known.
+        information.predict(&motion, &Vector1::new(1.0)).unwrap();
+        assert_eq!(*information.belief().matrix(), Matrix2::zeros());
+        assert_eq!(*information.belief().vector(), Vector2::zeros());
+        let first = information.update(&sensor, &Vector1::new(1.0)).unwrap();
+        assert_eq!(first.log_likelihood(), None);
+        assert_eq!(first.log_marginal_likelihood(), 0.0);
+        // Position known, velocity not.
+        assert_eq!(information.estimate(), Err(FilterError::NotPositiveDefinite));
+        assert_eq!(information.belief().covariance(), Err(FilterError::NotPositiveDefinite));
+        information.predict(&motion, &Vector1::new(0.0)).unwrap();
+        let second = information.update(&sensor, &Vector1::new(3.0)).unwrap();
+        assert_eq!(second.log_likelihood(), None);
+        // Two positions one step apart: velocity about 2.
+        let mean = information.estimate().unwrap();
+        assert!((mean.x - 3.0).abs() < 0.5 && (mean.y - 2.0).abs() < 1.0, "{mean}");
+        let mut kalman = Kf::new(mean, Dense::new(information.belief().covariance().unwrap()).unwrap()).unwrap();
+        for (acceleration, measurement) in [(0.0, 5.2), (0.3, 6.8)] {
+            kalman.predict(&motion, &Vector1::new(acceleration)).unwrap();
+            information.predict(&motion, &Vector1::new(acceleration)).unwrap();
+            let expected = kalman.update(&sensor, &Vector1::new(measurement)).unwrap();
+            let report = information.update(&sensor, &Vector1::new(measurement)).unwrap();
+            assert!((report.log_likelihood().unwrap() - expected.log_marginal_likelihood()).abs() < 1e-9);
+            assert_matches_kalman(&information, &kalman);
+        }
+    }
+
+    /// Contributions summed in any order equal sequential updates.
+    #[test]
+    fn information_contributions_fuse_in_any_order() {
+        let sensors = [
+            LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5)).unwrap(),
+            LinearMeasurement::new(Matrix1x2::new(0.0, 1.0), Matrix1::new(2.0)).unwrap(),
+            LinearMeasurement::new(Matrix1x2::new(1.0, -1.0), Matrix1::new(1.0)).unwrap(),
+        ];
+        let measurements = [Vector1::new(1.0), Vector1::new(-2.0), Vector1::new(2.5)];
+        let prior = Information::from_mean_and_covariance(&Vector2::new(0.5, 0.0), &Matrix2::identity()).unwrap();
+        let mut sequential = InformationFilter::new(prior.clone());
+        for (sensor, measurement) in sensors.iter().zip(&measurements) {
+            sequential.update(sensor, measurement).unwrap();
+        }
+        let fused = InformationFilter::new(prior);
+        let contributions: std::vec::Vec<_> = sensors
+            .iter()
+            .zip(&measurements)
+            .map(|(sensor, measurement)| fused.contribution(sensor, measurement).unwrap())
+            .collect();
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let mut filter = fused.clone();
+            let [first, second, third] = order.map(|index| contributions.get(index).unwrap());
+            filter
+                .fuse(&first.combined(second).unwrap().combined(third).unwrap())
+                .unwrap();
+            assert!((filter.belief().vector() - sequential.belief().vector()).norm() < 1e-12);
+            assert!((filter.belief().matrix() - sequential.belief().matrix()).norm() < 1e-12);
+        }
+    }
+
+    /// x ↦ (x₀ + x₁, 0): F is singular, so prediction falls back to covariance form.
+    #[test]
+    fn information_filter_predicts_through_a_singular_transition() {
+        let collapse = LinearProcess::new(
+            Matrix2::new(1.0, 1.0, 0.0, 0.0),
+            Matrix2x1::new(0.0, 1.0),
+            Matrix2::identity() * 0.1,
+        )
+        .unwrap();
+        let (mean, covariance) = (Vector2::new(1.0, 2.0), Matrix2::new(1.0, 0.2, 0.2, 0.5));
+        let mut kalman = Kf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        let mut information =
+            InformationFilter::new(Information::from_mean_and_covariance(&mean, &covariance).unwrap());
+        kalman.predict(&collapse, &Vector1::new(0.5)).unwrap();
+        information.predict(&collapse, &Vector1::new(0.5)).unwrap();
+        assert_matches_kalman(&information, &kalman);
+        // With no prior as well, there is nothing to predict from.
+        let mut nothing = InformationFilter::new(Information::new(Vector2::zeros(), Matrix2::zeros()).unwrap());
+        let before = nothing.clone();
+        assert_eq!(
+            nothing.predict(&collapse, &Vector1::new(0.5)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(nothing, before);
+    }
+
+    /// Linearized at the same prior mean, the extended information filter is the EKF.
+    #[test]
+    fn extended_information_filter_matches_ekf() {
+        let motion = planar_constant_velocity();
+        let mean = nalgebra::Vector4::new(1.0, -3.0, 0.0, 1.0);
+        let covariance = nalgebra::Matrix4::from_diagonal(&nalgebra::Vector4::new(1.0, 1.0, 0.25, 0.25));
+        let mut extended = Ekf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        let mut information =
+            InformationFilter::new(Information::from_mean_and_covariance(&mean, &covariance).unwrap());
+        for measurement in [Vector2::new(2.1, -1.1), Vector2::new(1.5, -0.8), Vector2::new(1.1, 0.1)] {
+            extended.predict(&motion, &Vector1::zeros()).unwrap();
+            information.predict(&motion, &Vector1::zeros()).unwrap();
+            let expected = extended.update(&RangeBearing, &measurement).unwrap();
+            let report = information.update(&RangeBearing, &measurement).unwrap();
+            assert!((information.estimate().unwrap() - extended.belief().mean()).norm() < 1e-9);
+            assert!(
+                (information.belief().covariance().unwrap() - extended.belief().covariance().dense()).norm() < 1e-9
+            );
+            assert!((report.log_likelihood().unwrap() - expected.log_marginal_likelihood()).abs() < 1e-9);
+        }
+    }
+
+    impl LinearizeProcess<Vector1<f64>> for Broken {}
+    impl LinearizeMeasurement<Vector1<f64>> for Constant {}
+
+    #[test]
+    fn information_filter_failures_leave_the_belief_unchanged() {
+        let mut filter = InformationFilter::new(
+            Information::from_mean_and_covariance(&Vector1::new(2.0), &Matrix1::new(1.0)).unwrap(),
+        );
+        let before = filter.clone();
+        // √(1 − x) is NaN at the mean.
+        assert_eq!(filter.predict(&Broken, &()), Err(FilterError::NonFinite));
+        assert_eq!(filter, before);
+        // R = 0 has no Cholesky factor.
+        assert_eq!(
+            filter.update(&Constant, &Vector1::new(1.0)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(filter, before);
+        // Construction rejects bad input.
+        assert_eq!(
+            Information::new(Vector1::new(f64::NAN), Matrix1::new(1.0)),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(
+            Information::from_mean_and_covariance(&Vector1::new(0.0), &Matrix1::new(-1.0)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        let huge = InformationContribution::from_measurement(
+            &LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0)).unwrap(),
+            &Vector1::new(f64::MAX),
+            &Vector1::zeros(),
+        )
+        .unwrap();
+        assert_eq!(huge.combined(&huge), Err(FilterError::NonFinite));
+        filter.fuse(&huge).unwrap();
+        let before = filter.clone();
+        assert_eq!(filter.fuse(&huge), Err(FilterError::NonFinite));
+        assert_eq!(filter, before);
+    }
+
+    #[test]
+    fn information_filter_checks_dyn_dimensions() {
+        let belief = Information::new(nalgebra::DVector::<f64>::zeros(2), nalgebra::DMatrix::zeros(2, 2)).unwrap();
+        assert!(matches!(
+            Information::new(nalgebra::DVector::<f64>::zeros(2), nalgebra::DMatrix::zeros(3, 3)),
+            Err(FilterError::DimensionMismatch { .. })
+        ));
+        let mut filter = InformationFilter::new(belief);
+        let sensor =
+            LinearMeasurement::new(nalgebra::DMatrix::identity(3, 3), nalgebra::DMatrix::identity(3, 3)).unwrap();
+        let before = filter.clone();
+        assert!(matches!(
+            filter.update(&sensor, &nalgebra::DVector::zeros(3)),
+            Err(FilterError::DimensionMismatch { .. })
+        ));
         assert_eq!(filter, before);
     }
 }
