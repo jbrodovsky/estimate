@@ -98,6 +98,11 @@ pub enum FilterError {
     /// Raised by [`Rollback`](crate::fusion::Rollback) for a measurement stamped between stored
     /// step times or after the latest one, and for a predict to a time before the latest.
     UnalignedTime,
+    /// A fixed-capacity buffer has no free slot.
+    ///
+    /// Raised by [`DelayedHorizon::measure`](crate::fusion::DelayedHorizon::measure) when all
+    /// its measurement slots hold measurements the delayed filter has not reached yet.
+    BufferFull,
 }
 
 impl core::fmt::Display for FilterError {
@@ -113,6 +118,7 @@ impl core::fmt::Display for FilterError {
             Self::NotConverged => write!(f, "iteration did not converge"),
             Self::OutsideHorizon => write!(f, "time is older than the stored history"),
             Self::UnalignedTime => write!(f, "time does not match a step the filter took"),
+            Self::BufferFull => write!(f, "buffer is full"),
         }
     }
 }
@@ -124,7 +130,7 @@ mod tests {
     use super::FilterError;
     use core::error::Error;
 
-    const ALL: [FilterError; 8] = [
+    const ALL: [FilterError; 9] = [
         FilterError::NotPositiveDefinite,
         FilterError::NonFinite,
         FilterError::Degenerate,
@@ -133,6 +139,7 @@ mod tests {
         FilterError::NotConverged,
         FilterError::OutsideHorizon,
         FilterError::UnalignedTime,
+        FilterError::BufferFull,
     ];
 
     #[test]
@@ -157,6 +164,7 @@ mod tests {
             FilterError::UnalignedTime.to_string(),
             "time does not match a step the filter took"
         );
+        assert_eq!(FilterError::BufferFull.to_string(), "buffer is full");
     }
 
     #[test]
