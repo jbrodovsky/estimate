@@ -1,7 +1,7 @@
 //! Repository tooling for `estimate`, run as `cargo xtask <task>`.
 //!
-//! `cargo xtask doc-lint` checks that the doc comment of every public item in `estimate` and
-//! `estimate-derive` follows the template in AGENTS.md ("Doc comments"): a one-line summary,
+//! `cargo xtask doc-lint` checks that the doc comment of every public item in `estimate`,
+//! `estimate-derive` and `estimate-examples` follows the template in AGENTS.md ("Doc comments"): a one-line summary,
 //! optional details, then `# Arguments`, `# Returns`, `# Errors` and `# Examples` as the item
 //! needs them. rustdoc and clippy cannot check that structure on stable Rust, so this does.
 //!
@@ -22,9 +22,10 @@ use syn::{
 };
 
 /// Library crates whose public API `doc-lint` checks: (crate name, root file under the workspace).
-const CRATES: [(&str, &str); 2] = [
+const CRATES: [(&str, &str); 3] = [
     ("estimate", "estimate/src/lib.rs"),
     ("estimate_derive", "estimate-derive/src/lib.rs"),
+    ("estimate_examples", "estimate-examples/src/lib.rs"),
 ];
 
 /// The standard doc sections, in the order they must appear.

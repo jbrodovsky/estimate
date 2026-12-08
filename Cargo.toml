@@ -1,5 +1,5 @@
 [workspace]
-members = ["estimate", "estimate-derive", "xtask"]
+members = ["estimate", "estimate-derive", "estimate-examples", "xtask"]
 resolver = "3"
 
 [workspace.package]
