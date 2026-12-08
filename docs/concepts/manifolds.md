@@ -27,7 +27,7 @@ than `Ekf<T, D, X>`. `Dim` is either:
 |---|---|---|
 | $\mathbb{R}^n$ | `nalgebra::OVector<T, D>` | v0.1 |
 | SO(2) | `So2<T>`, a unit complex number; left and right perturbations coincide; $\boxminus \in (-\pi, \pi]$ | v0.1 |
-| SO(3) | unit quaternion; perturbation side is a type parameter | v0.1 |
+| SO(3) | `So3<T, P>`, a unit quaternion; perturbation side `P` is `Right` or `Left` | v0.1 |
 | SE(2), SE(3), SE₂(3) | | later |
 | Products | `#[derive(Manifold)]` | later |
 
