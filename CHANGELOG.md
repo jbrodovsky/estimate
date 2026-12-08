@@ -64,6 +64,10 @@ minor version bump (0.x) may contain breaking changes.
   $\mathbb{R}^n$, starting from no prior ($Y = 0$) if need be, with `Information` beliefs and
   summable `InformationContribution`s for decentralized fusion (`contribution`, `combined`,
   `fuse`). Its `InformationReport` gives the log-likelihood only once the prior is proper.
+- `fusion::Rollback`: exact fusion of late and out-of-sequence measurements around any `Clone`
+  filter, with a fixed-capacity history (no `alloc`), a user time type, and a `fusion::Models`
+  trait that tells it how to replay predicts and updates.
+- `FilterError::OutsideHorizon` and `FilterError::UnalignedTime`.
 
 ### Changed
 

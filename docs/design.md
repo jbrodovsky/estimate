@@ -13,7 +13,7 @@ decisions that shape the code.
 3. **Time / delayed fusion:** the filter math stays discrete-time; time enters via the model's
    `Input`. Delayed and out-of-sequence measurements are handled in `fusion` as wrappers over
    any filter. Rollback (snapshot history + re-predict) first; delayed-horizon (EKF2-style) as an
-   embedded-friendly alternative. Target v0.2.
+   embedded-friendly alternative. Target v0.2. See 20.
 4. **Square-root / UD forms:** a covariance-representation type parameter on Gaussian filters.
 5. **Lie groups:** built in-house. `sophus_lie` 0.15 is marked `#![no_std]` but enables default
    (std) features on `sophus_autodiff`, nalgebra, rand and snafu, and pins nalgebra 0.33.
@@ -131,6 +131,18 @@ decisions that shape the code.
     `fuse(contribution(model, z))`; `InformationContribution`s add with `combined`, for
     decentralized fusion in any order. `InformationReport::log_likelihood()` is `Option<T>`:
     `None` under an improper prior, where `log_marginal_likelihood()` returns $0$.
+20. **Rollback:** `fusion::Rollback<F, M, Time, const N: usize>` wraps any `F: Clone` with a
+    ring of `N` entries `(time, step, filter before the step)`, so it builds without `alloc`.
+    **Time** is a user type `Time: PartialOrd + Copy`. A late measurement must be stamped with a
+    time the filter was at (a stored step or the horizon); splitting a predict interval is left
+    to the model. **Models** are not stored: the user implements `fusion::Models<F>` once, with
+    `Input` and `Measurement` types (an enum over sensors) and `predict`/`update` that match on
+    them, so replay is static dispatch. Updates' reports are dropped. A late measurement
+    restores the snapshot, updates, replays later steps and inserts itself; if the ring is full
+    and it would be the oldest entry, it is folded into the snapshots and not kept. On a failed
+    replay the overwritten snapshots are recomputed from the original, so `Models` must be
+    deterministic (a filter's RNG is part of its snapshot). New errors: `OutsideHorizon`,
+    `UnalignedTime`.
 
 ## Constraints
 
