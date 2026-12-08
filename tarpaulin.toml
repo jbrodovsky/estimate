@@ -1,0 +1,21 @@
+# Test coverage of the core crate, for `just coverage` and the CI `coverage` job (#47).
+#
+# What the number counts: unit and property tests of `estimate`. Doctests are not counted:
+# tarpaulin only measures them on nightly, and the toolchain is pinned to stable. Code exercised
+# only by a doctest shows as uncovered, so don't chase it with duplicate unit tests unless the
+# branch matters (an error path, the unchanged-on-Err contract).
+#
+# Not measured: `xtask` (dev tooling), `estimate-examples` (unpublished harness, checked by
+# running the examples) and `estimate-derive` (no code yet; add it here when it has some).
+
+[coverage]
+# LLVM source-based coverage: more accurate than ptrace, and works on stable.
+engine = "Llvm"
+packages = ["estimate"]
+# Tarpaulin maps coverage onto every workspace source it sees; count only the core.
+exclude-files = ["estimate-examples/*", "estimate-derive/*", "xtask/*"]
+# Html for reading locally and as a CI artifact, Lcov for editors and services, Stdout for the log.
+out = ["Html", "Lcov", "Stdout"]
+output-dir = "target/coverage"
+# The gate. See CONTRIBUTING.md ("Test coverage").
+fail-under = 90.0

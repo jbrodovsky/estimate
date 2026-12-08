@@ -12,7 +12,7 @@ default:
     @just --list
 
 # Every CI job, in order.
-ci: fmt clippy test examples rustdoc doc-lint user-guide bare-metal
+ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal
 
 # rustfmt: check formatting.
 fmt:
@@ -48,6 +48,11 @@ test:
 # examples: every example with a short horizon; each fails if its NEES/NIS leave their bounds.
 examples:
     for file in estimate-examples/examples/*.rs; do cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100 || exit 1; done
+
+# coverage: unit and property tests of the core, gated at 90% (tarpaulin.toml). Report in
+# target/coverage/tarpaulin-report.html. Needs `cargo install cargo-tarpaulin`.
+coverage:
+    CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo tarpaulin --config tarpaulin.toml
 
 # rustdoc
 rustdoc:

@@ -679,12 +679,12 @@ mod tests {
     impl Normal {
         fn uniform(&mut self) -> f64 {
             self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut measurement = self.seed;
-            measurement = (measurement ^ (measurement >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            measurement = (measurement ^ (measurement >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            measurement ^= measurement >> 31;
+            let mut mixed = self.seed;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^= mixed >> 31;
             // 32 random bits in (0, 1].
-            (f64::from(u32::try_from(measurement >> 32).unwrap()) + 1.0) / 4_294_967_296.0
+            (f64::from(u32::try_from(mixed >> 32).unwrap()) + 1.0) / 4_294_967_296.0
         }
 
         fn sample(&mut self) -> f64 {
@@ -699,11 +699,21 @@ mod tests {
         }
     }
 
-    const DT: f64 = 1.0;
+    const TIME_STEP: f64 = 1.0;
 
     fn constant_velocity() -> LinearProcess<f64, nalgebra::U2, nalgebra::U1> {
-        let process_noise = Matrix2::new(DT.powi(3) / 3.0, DT.powi(2) / 2.0, DT.powi(2) / 2.0, DT) * 0.1;
-        LinearProcess::new(Matrix2::new(1.0, DT, 0.0, 1.0), Matrix2x1::zeros(), process_noise).unwrap()
+        let process_noise = Matrix2::new(
+            TIME_STEP.powi(3) / 3.0,
+            TIME_STEP.powi(2) / 2.0,
+            TIME_STEP.powi(2) / 2.0,
+            TIME_STEP,
+        ) * 0.1;
+        LinearProcess::new(
+            Matrix2::new(1.0, TIME_STEP, 0.0, 1.0),
+            Matrix2x1::zeros(),
+            process_noise,
+        )
+        .unwrap()
     }
 
     fn position_sensor() -> LinearMeasurement<f64, nalgebra::U1, nalgebra::U2> {
@@ -1074,6 +1084,101 @@ mod tests {
         assert_eq!(
             filter.update(&sensor, &DVector::from_vec(vec![1.0, 2.0])).map(|_| ()),
             Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
+        );
+        assert_eq!(filter, before);
+    }
+
+    /// A process with an exact identity Jacobian whose transition can be made to misbehave, so
+    /// the checks after the Jacobian are reached.
+    struct Misbehaving {
+        transition: fn(&Vector2<f64>) -> Vector2<f64>,
+    }
+
+    impl ProcessModel<Vector2<f64>> for Misbehaving {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Vector2<f64>> for Misbehaving {
+        fn transition(&self, state: &Vector2<f64>, _input: &()) -> Vector2<f64> {
+            (self.transition)(state)
+        }
+        fn process_noise(&self, _state: &Vector2<f64>, _input: &()) -> Matrix2<f64> {
+            Matrix2::identity()
+        }
+    }
+
+    impl LinearizeProcess<Vector2<f64>> for Misbehaving {
+        fn transition_jacobian(&self, _state: &Vector2<f64>, _input: &()) -> Result<Matrix2<f64>, FilterError> {
+            Ok(Matrix2::identity())
+        }
+    }
+
+    #[test]
+    fn new_rejects_bad_initial_beliefs() {
+        assert_eq!(
+            Kf::new(Vector2::new(f64::NAN, 0.0), Dense::new(Matrix2::identity()).unwrap()),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn new_rejects_mismatched_dynamic_shapes() {
+        use nalgebra::{DMatrix, DVector};
+        let covariance = Dense::new(DMatrix::<f64>::identity(3, 3)).unwrap();
+        assert_eq!(
+            Kf::new(DVector::<f64>::zeros(2), covariance),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
+        );
+    }
+
+    #[test]
+    fn non_finite_prediction_is_rejected_and_belief_kept() {
+        let mut filter = Kf::new(Vector2::new(1.0, 2.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
+        let before = filter.clone();
+        let model = Misbehaving {
+            transition: |_| Vector2::new(f64::INFINITY, 0.0),
+        };
+        assert_eq!(filter.predict(&model, &()), Err(FilterError::NonFinite));
+        assert_eq!(filter, before);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn dynamic_shape_errors_in_predict_leave_belief_unchanged() {
+        use nalgebra::{DMatrix, DVector};
+
+        /// Returns a 3-vector from a 2-vector, or a 2×3 Jacobian, depending on `wrong_jacobian`.
+        struct Reshaping {
+            wrong_jacobian: bool,
+        }
+        impl ProcessModel<DVector<f64>> for Reshaping {
+            type Input = ();
+        }
+        impl GaussianProcess<DVector<f64>> for Reshaping {
+            fn transition(&self, _state: &DVector<f64>, _input: &()) -> DVector<f64> {
+                DVector::zeros(3)
+            }
+            fn process_noise(&self, _state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
+                DMatrix::identity(2, 2)
+            }
+        }
+        impl LinearizeProcess<DVector<f64>> for Reshaping {
+            fn transition_jacobian(&self, _state: &DVector<f64>, _input: &()) -> Result<DMatrix<f64>, FilterError> {
+                let columns = if self.wrong_jacobian { 3 } else { 2 };
+                Ok(DMatrix::identity(2, columns))
+            }
+        }
+
+        let mut filter = Kf::new(DVector::<f64>::zeros(2), Dense::new(DMatrix::identity(2, 2)).unwrap()).unwrap();
+        let before = filter.clone();
+        assert_eq!(
+            filter.predict(&Reshaping { wrong_jacobian: true }, &()),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
+        );
+        assert_eq!(
+            filter.predict(&Reshaping { wrong_jacobian: false }, &()),
+            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
         );
         assert_eq!(filter, before);
     }
