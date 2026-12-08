@@ -62,6 +62,10 @@ minor version bump (0.x) may contain breaking changes.
   crates.io release (skipped until a crate is published), and checks weekly for a
   semver-incompatible nalgebra release. Policy: a breaking nalgebra update is a breaking
   `estimate` release (minor while 0.x). See "Versioning" in CONTRIBUTING.md.
+- Sampling and density capabilities: `model::SampleProcess` ($x' \sim p(\cdot \mid x, u)$),
+  `model::TransitionDensity` ($\log p(x' \mid x, u)$) and `model::Likelihood`
+  ($\log p(z \mid x)$), with blanket impls from `GaussianProcess` and `GaussianMeasurement`.
+  Sampling takes the caller's `rand_core::Rng` (re-exported as `estimate::rand_core`).
 
 ### Changed
 
