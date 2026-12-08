@@ -56,6 +56,10 @@ minor version bump (0.x) may contain breaking changes.
 - `discrete::HistogramFilter`: the exact discrete Bayes filter over cell indices, in log space,
   with dense (`TransitionMatrix`) or stencil (`Neighbourhood`) transitions, MAP, marginals and
   $\log p(z_k \mid z_{1:k-1})$.
+- `gaussian::UnscentedKalmanFilter` (`Ukf`): the UKF on any manifold, with no Jacobians and no
+  allocation for `Const` states, scaled by `UnscentedParameters`.
+- `Covariance::from_dense`, `Covariance::square_root`, `Covariance::update_from_gain` and
+  `Gain::from_cross_covariance`, for filters that have no observation Jacobian.
 
 ### Changed
 

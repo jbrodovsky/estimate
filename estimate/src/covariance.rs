@@ -11,6 +11,10 @@
 //! \end{aligned}
 //! ```
 //!
+//! Sigma-point filters, which have no $H$, also use [`square_root`](Covariance::square_root),
+//! [`from_dense`](Covariance::from_dense) and
+//! [`update_from_gain`](Covariance::update_from_gain) ($P \leftarrow P - K S K^\top$).
+//!
 //! Decision 4 in `docs/design.md`: square-root and UD forms are a covariance-representation type
 //! parameter on Gaussian filters, not separate filters. Each implements these three steps on its own
 //! factors, so `Kf<X, Dense<..>>` and a later `Kf<X, SquareRoot<..>>` share all filter code.
@@ -258,6 +262,110 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     fn dense(&self) -> OMatrix<T, N, N>;
+
+    /// A representation of a dense covariance $P$.
+    ///
+    /// Filters that form $P$ from samples, such as the unscented Kalman filter's
+    /// $P^- = \sum_i w_i^c (\mathcal{Y}_i \boxminus x^-)(\cdot)^\top + Q$, convert it with this.
+    ///
+    /// # Arguments
+    ///
+    /// * `covariance` - $P$, $n \times n$, symmetric.
+    ///
+    /// # Returns
+    ///
+    /// The representation of $P$, symmetrized.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] for a NaN or infinite entry and
+    /// [`FilterError::DimensionMismatch`] if a `Dyn` $P$ is not square. A factored representation
+    /// may also return [`FilterError::NotPositiveDefinite`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix2;
+    ///
+    /// let covariance = Dense::from_dense(Matrix2::new(2.0, 0.5, 0.5, 1.0))?;
+    /// assert_eq!(covariance.dense(), Matrix2::new(2.0, 0.5, 0.5, 1.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn from_dense(covariance: OMatrix<T, N, N>) -> Result<Self, FilterError>
+    where
+        Self: Sized;
+
+    /// A matrix square root $L$ with $L L^\top = P$: the lower Cholesky factor.
+    ///
+    /// The unscented transform spreads its sigma points along the columns of $L$. A square-root
+    /// representation returns its stored factor without forming $P$.
+    ///
+    /// # Returns
+    ///
+    /// $L$, $n \times n$, lower triangular.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if $P$ has no Cholesky factor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix2;
+    ///
+    /// let covariance = Matrix2::new(4.0, 2.0, 2.0, 5.0);
+    /// let factor = Dense::new(covariance)?.square_root()?;
+    /// assert!((factor * factor.transpose() - covariance).norm() < 1e-12);
+    /// assert_eq!(factor[(0, 1)], 0.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn square_root(&self) -> Result<OMatrix<T, N, N>, FilterError>;
+
+    /// The covariance update from a gain alone, for filters without an observation Jacobian.
+    ///
+    /// ```math
+    /// P \leftarrow P - K S K^\top
+    /// ```
+    ///
+    /// The unscented Kalman filter has $K = P_{xz} S^{-1}$ but no $H$, so it cannot use the
+    /// Joseph form of [`update`](Covariance::update). This short form is exact at the optimal
+    /// gain but can lose definiteness through rounding; the result is symmetrized.
+    ///
+    /// # Arguments
+    ///
+    /// * `gain` - $K$ and $S$ for this measurement.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the representation holds the updated $P$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $K$ does not have $n$ rows, and
+    /// [`FilterError::NonFinite`] if the result has a NaN or infinite entry. On `Err` the
+    /// covariance is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense, Gain};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// // P = 1, S = 2, K = P_xz S⁻¹ = 1/2: P ← 1 − (1/2)(2)(1/2) = 1/2.
+    /// let mut covariance = Dense::new(Matrix1::new(1.0))?;
+    /// let gain = Gain::from_cross_covariance(&Matrix1::new(1.0), Matrix1::new(2.0))?;
+    /// covariance.update_from_gain(&gain)?;
+    /// assert!((covariance.dense().x - 0.5_f64).abs() < 1e-15);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn update_from_gain<M: Dim>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
 }
 
 /// The Kalman gain $K$ and innovation covariance $S$ for one measurement.
@@ -338,6 +446,62 @@ where
         let kalman_gain = all_finite(kalman_gain)?;
         let innovation_covariance = symmetrize(&all_finite(innovation_covariance)?);
         let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+        Ok(Self {
+            matrix: kalman_gain,
+            innovation_covariance,
+            cholesky,
+        })
+    }
+
+    /// Builds a gain from the state–measurement cross-covariance, for filters without $H$.
+    ///
+    /// ```math
+    /// K = P_{xz} S^{-1}
+    /// ```
+    ///
+    /// The unscented Kalman filter estimates $P_{xz}$ and $S$ from sigma points. $K$ is computed by
+    /// a Cholesky solve, never by forming $S^{-1}$.
+    ///
+    /// # Arguments
+    ///
+    /// * `cross_covariance` - $P_{xz}$, $n \times m$.
+    /// * `innovation_covariance` - $S$, $m \times m$, symmetric positive definite.
+    ///
+    /// # Returns
+    ///
+    /// The gain, with $S = L L^\top$ factored.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $P_{xz}$ does not have $m$ columns or $S$ is not
+    /// square, [`FilterError::NonFinite`] for a NaN or infinite entry, and
+    /// [`FilterError::NotPositiveDefinite`] if $S$ has no Cholesky factor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Gain;
+    /// use estimate::nalgebra::{Matrix1, Matrix2x1};
+    ///
+    /// let gain = Gain::from_cross_covariance(&Matrix2x1::new(1.0, 0.5), Matrix1::new(2.0))?;
+    /// assert!((gain.kalman_gain() - Matrix2x1::new(0.5, 0.25)).norm() < 1e-15);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn from_cross_covariance(
+        cross_covariance: &OMatrix<T, N, M>,
+        innovation_covariance: OMatrix<T, M, M>,
+    ) -> Result<Self, FilterError>
+    where
+        DefaultAllocator: Allocator<M, N>,
+    {
+        let measurement_dim = innovation_covariance.nrows();
+        check_shape(&innovation_covariance, measurement_dim, measurement_dim)?;
+        check_shape(cross_covariance, cross_covariance.nrows(), measurement_dim)?;
+        let innovation_covariance = symmetrize(&all_finite(innovation_covariance)?);
+        let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+        // K = P_xz S⁻¹ = (S⁻¹ P_xzᵀ)ᵀ, since S is symmetric.
+        let kalman_gain = all_finite(cholesky.solve(&cross_covariance.transpose()).transpose())?;
         Ok(Self {
             matrix: kalman_gain,
             innovation_covariance,
@@ -625,6 +789,29 @@ where
 
     fn dense(&self) -> OMatrix<T, N, N> {
         self.covariance.clone()
+    }
+
+    fn from_dense(covariance: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        Self::new(covariance)
+    }
+
+    fn square_root(&self) -> Result<OMatrix<T, N, N>, FilterError> {
+        Cholesky::new(self.covariance.clone())
+            .map(Cholesky::unpack)
+            .ok_or(FilterError::NotPositiveDefinite)
+    }
+
+    /// P ← P − K S Kᵀ.
+    fn update_from_gain<M: Dim>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        let state_dim = self.covariance.nrows();
+        check_shape(&gain.matrix, state_dim, gain.innovation_covariance.nrows())?;
+        let updated =
+            all_finite(&self.covariance - &gain.matrix * &gain.innovation_covariance * gain.matrix.transpose())?;
+        self.covariance = symmetrize(&updated);
+        Ok(())
     }
 }
 

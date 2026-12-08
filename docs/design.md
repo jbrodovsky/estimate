@@ -38,8 +38,10 @@ decisions that shape the code.
     ($S$, $K$ by Cholesky solve, never $S^{-1}$) and update (Joseph form in `Dense`); filters
     never read or write $P$ except through it, and `dense()` is for reports only. `Gain` keeps
     the Cholesky factor of $S$ so NIS and $\log p(z_k \mid z_{1:k-1})$ need no second
-    factorization. Square-root and UD forms fit without forming $P$. The UKF's
-    $P \leftarrow P - K S K^\top$ will be a second update method on the trait, added in v0.2.
+    factorization. Square-root and UD forms fit without forming $P$. For sigma-point filters
+    (v0.2) the trait also has `from_dense`, `square_root` ($L L^\top = P$) and
+    `update_from_gain` ($P \leftarrow P - K S K^\top$), and `Gain::from_cross_covariance`
+    builds $K = P_{xz} S^{-1}$ by Cholesky solve.
     `Dyn` shapes are checked and returned as `DimensionMismatch`, since the
     `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
 
@@ -110,6 +112,13 @@ decisions that shape the code.
     from and defaults to all of them (dense); a stencil makes predict $O(n \cdot \text{stencil})$.
     `TransitionMatrix<T, N>` covers small dense HMMs (input `()`). Marginals take a cell-to-bin
     map and a caller buffer, so nothing allocates.
+18. **UKF:** `gaussian::UnscentedKalmanFilter<X, C>` (alias `Ukf<X>` with `Dense`), needing only
+    `GaussianProcess`/`GaussianMeasurement`. Sigma points are $x \boxplus \pm L_i$; their images
+    are stored as $g(\mathcal{X}_0)$ plus two $m \times n$ offset matrices, so `Const` states need
+    no allocator and no type-level $2n + 1$. Means use `manifold::weighted_mean`
+    (`NotConverged` when the bound is hit). `UnscentedParameters { spread α, distribution_correction
+    β, secondary_scaling κ }`, default $\alpha = 1$, $\beta = 2$, $\kappa = 0$ (a tiny $\alpha$
+    makes $w_0$ large and negative). No covariance transport after the update (second order).
 
 ## Constraints
 

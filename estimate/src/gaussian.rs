@@ -4,6 +4,8 @@
 //!
 //! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`], [`Ekf`] and
 //!   `EkfDyn` are aliases of it, not separate types
+//! - [`UnscentedKalmanFilter`] ([`Ukf`]) — sigma points through $f$ and $h$, no Jacobians, on any
+//!   manifold; scaled by [`UnscentedParameters`]
 //! - [`Gaussian`] — the belief: a mean $x \in \mathcal{M}$ and a covariance in its tangent space
 //! - [`GaussianReport`] — what a Gaussian update reports: innovation, its covariance, NIS and
 //!   $\log p(z_k \mid z_{1:k-1})$
@@ -30,7 +32,7 @@ use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain};
 use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
-use crate::manifold::{Manifold, Tangent};
+use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
 use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, central_difference};
 
 /// The report of a Gaussian measurement update.
@@ -629,6 +631,663 @@ where
     }
 }
 
+/// The scaling of the unscented transform: how far sigma points spread, and their weights.
+///
+/// ```math
+/// \lambda = \alpha^2 (n + \kappa) - n, \qquad
+/// w_0^m = \frac{\lambda}{n + \lambda}, \qquad
+/// w_0^c = w_0^m + 1 - \alpha^2 + \beta, \qquad
+/// w_i^m = w_i^c = \frac{1}{2 (n + \lambda)}
+/// ```
+///
+/// The sigma points sit at $x \boxplus \pm\left(\sqrt{(n + \lambda) P}\right)_i$, a distance
+/// $\alpha \sqrt{n + \kappa}$ standard deviations from the mean.
+///
+/// The default is $\alpha = 1$, $\beta = 2$, $\kappa = 0$, so $\lambda = 0$ and $w_0^m = 0$. The
+/// frequently quoted $\alpha = 10^{-3}$ makes $w_0^m$ large and negative ($\approx -10^6$ for
+/// small $n$), which amplifies rounding error and can make $P$ indefinite; it also keeps the
+/// sigma points so close to the mean that the transform sees little of the nonlinearity.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::gaussian::UnscentedParameters;
+///
+/// let parameters = UnscentedParameters::<f64>::default();
+/// assert_eq!((parameters.spread(), parameters.distribution_correction(), parameters.secondary_scaling()), (1.0, 2.0, 0.0));
+/// assert_eq!(UnscentedParameters::new(0.0, 2.0, 0.0), Err(FilterError::NotPositiveDefinite));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnscentedParameters<T> {
+    spread: T,
+    distribution_correction: T,
+    secondary_scaling: T,
+}
+
+impl<T: RealField> Default for UnscentedParameters<T> {
+    fn default() -> Self {
+        Self {
+            spread: T::one(),
+            distribution_correction: nalgebra::convert(2.0),
+            secondary_scaling: T::zero(),
+        }
+    }
+}
+
+impl<T: RealField> UnscentedParameters<T> {
+    /// Unscented scaling parameters.
+    ///
+    /// # Arguments
+    ///
+    /// * `spread` - $\alpha > 0$: how far the sigma points spread, in units of
+    ///   $\sqrt{n + \kappa}$ standard deviations.
+    /// * `distribution_correction` - $\beta$: prior knowledge of the distribution's kurtosis,
+    ///   added to the central covariance weight; $2$ is optimal for a Gaussian.
+    /// * `secondary_scaling` - $\kappa$: usually $0$, or $3 - n$ to match the fourth moment of a
+    ///   Gaussian.
+    ///
+    /// # Returns
+    ///
+    /// The parameters.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if $\alpha \le 0$, and [`FilterError::NonFinite`] for
+    /// a NaN or infinite parameter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::gaussian::UnscentedParameters;
+    ///
+    /// let parameters = UnscentedParameters::new(0.5, 2.0, 1.0)?;
+    /// assert_eq!(parameters.spread(), 0.5);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(spread: T, distribution_correction: T, secondary_scaling: T) -> Result<Self, FilterError> {
+        if !(spread.is_finite() && distribution_correction.is_finite() && secondary_scaling.is_finite()) {
+            return Err(FilterError::NonFinite);
+        }
+        if spread <= T::zero() {
+            return Err(FilterError::NotPositiveDefinite);
+        }
+        Ok(Self {
+            spread,
+            distribution_correction,
+            secondary_scaling,
+        })
+    }
+
+    /// The spread $\alpha$.
+    ///
+    /// # Returns
+    ///
+    /// $\alpha > 0$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::UnscentedParameters;
+    /// assert_eq!(UnscentedParameters::<f64>::default().spread(), 1.0);
+    /// ```
+    pub fn spread(&self) -> T {
+        self.spread.clone()
+    }
+
+    /// The distribution correction $\beta$.
+    ///
+    /// # Returns
+    ///
+    /// $\beta$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::UnscentedParameters;
+    /// assert_eq!(UnscentedParameters::<f64>::default().distribution_correction(), 2.0);
+    /// ```
+    pub fn distribution_correction(&self) -> T {
+        self.distribution_correction.clone()
+    }
+
+    /// The secondary scaling $\kappa$.
+    ///
+    /// # Returns
+    ///
+    /// $\kappa$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::gaussian::UnscentedParameters;
+    /// assert_eq!(UnscentedParameters::<f64>::default().secondary_scaling(), 0.0);
+    /// ```
+    pub fn secondary_scaling(&self) -> T {
+        self.secondary_scaling.clone()
+    }
+
+    /// The weights for an $n$-dimensional state.
+    fn weights(&self, state_dim: usize) -> Result<UnscentedWeights<T>, FilterError> {
+        let dimension = T::from_usize(state_dim).ok_or(FilterError::NonFinite)?;
+        let alpha_squared = self.spread.clone() * self.spread.clone();
+        // n + λ = α² (n + κ)
+        let scale = alpha_squared.clone() * (dimension.clone() + self.secondary_scaling.clone());
+        if scale <= T::zero() {
+            return Err(FilterError::NotPositiveDefinite);
+        }
+        let lambda = scale.clone() - dimension;
+        let center_mean = lambda / scale.clone();
+        let two: T = nalgebra::convert(2.0);
+        Ok(UnscentedWeights {
+            center_covariance: center_mean.clone() + T::one() - alpha_squared + self.distribution_correction.clone(),
+            center_mean,
+            other: T::one() / (two * scale.clone()),
+            scale,
+        })
+    }
+}
+
+/// $\sqrt{(n + \lambda) P}$ and the weights it was scaled with.
+type SigmaSpread<T, N> = (OMatrix<T, N, N>, UnscentedWeights<T>);
+
+/// $w_0^m$, $w_0^c$, $w_i$ and $n + \lambda$ for one state dimension.
+struct UnscentedWeights<T> {
+    center_mean: T,
+    center_covariance: T,
+    other: T,
+    scale: T,
+}
+
+/// Where $2n + 1$ sigma points landed under a function $g$: $g(\mathcal{X}_0)$, and the others as
+/// offsets from it, $g(\mathcal{X}_{\pm i}) \boxminus g(\mathcal{X}_0)$, one column per $i$.
+///
+/// Storing offsets in two $m \times n$ matrices keeps the transform allocation-free for `Const`
+/// dimensions: no $(2n + 1)$-sized type is needed.
+struct SigmaImage<Y: Manifold, N: Dim>
+where
+    DefaultAllocator: Allocator<Y::Dim> + Allocator<Y::Dim, N>,
+{
+    center: Y,
+    plus: OMatrix<Y::Scalar, Y::Dim, N>,
+    minus: OMatrix<Y::Scalar, Y::Dim, N>,
+}
+
+impl<T, Y, N> SigmaImage<Y, N>
+where
+    T: RealField,
+    Y: Manifold<Scalar = T>,
+    N: Dim,
+    DefaultAllocator: Allocator<Y::Dim> + Allocator<Y::Dim, N>,
+{
+    /// Maps the sigma points $x \boxplus \pm L_i$ through `function`.
+    fn new<X, F>(mean: &X, root: &OMatrix<T, X::Dim, N>, function: F) -> Result<Self, FilterError>
+    where
+        X: Manifold<Scalar = T, Dim = N>,
+        F: Fn(&X) -> Y,
+        DefaultAllocator: Allocator<N> + Allocator<N, N>,
+    {
+        let center = function(mean);
+        let output_dim = center.tangent_dim();
+        let checked = |output: Y| {
+            if output.tangent_dim() != output_dim {
+                Err(FilterError::DimensionMismatch {
+                    expected: output_dim,
+                    found: output.tangent_dim(),
+                })
+            } else if is_finite(&output) {
+                Ok(output)
+            } else {
+                Err(FilterError::NonFinite)
+            }
+        };
+        let center = checked(center)?;
+        let zero = center.boxminus(&center);
+        let (rows, _) = zero.shape_generic();
+        let (_, columns) = root.shape_generic();
+        let mut plus = OMatrix::<T, Y::Dim, N>::zeros_generic(rows, columns);
+        let mut minus = OMatrix::<T, Y::Dim, N>::zeros_generic(rows, columns);
+        for ((step, mut plus_column), mut minus_column) in root
+            .column_iter()
+            .zip(plus.column_iter_mut())
+            .zip(minus.column_iter_mut())
+        {
+            let step: Tangent<X> = step.into_owned();
+            let forward = checked(function(&mean.boxplus(&step)))?;
+            let backward = checked(function(&mean.boxplus(&(-step))))?;
+            plus_column.copy_from(&forward.boxminus(&center));
+            minus_column.copy_from(&backward.boxminus(&center));
+        }
+        Ok(Self { center, plus, minus })
+    }
+
+    /// The images $g(\mathcal{X}_{\pm i})$ other than the center, rebuilt as
+    /// $g(\mathcal{X}_0) \boxplus \text{offset}$.
+    fn others(&self) -> impl Iterator<Item = Y> + Clone + '_ {
+        self.plus
+            .column_iter()
+            .chain(self.minus.column_iter())
+            .map(|offset| self.center.boxplus(&offset.into_owned()))
+    }
+
+    /// The weighted mean on the manifold of the images, started from the center.
+    fn mean(&self, weights: &UnscentedWeights<T>, options: &MeanOptions<T>) -> Result<Y, FilterError> {
+        let points = core::iter::once((self.center.clone(), weights.center_mean.clone()))
+            .chain(self.others().map(|point| (point, weights.other.clone())));
+        weighted_mean(&self.center, &points, options)
+    }
+
+    /// $\sum_i w_i^c (\mathcal{Y}_i \boxminus \bar y)(\mathcal{Y}_i \boxminus \bar y)^\top$.
+    fn covariance(&self, mean: &Y, weights: &UnscentedWeights<T>) -> OMatrix<T, Y::Dim, Y::Dim>
+    where
+        DefaultAllocator: Allocator<Y::Dim, Y::Dim>,
+    {
+        let center = self.center.boxminus(mean);
+        let (rows, _) = center.shape_generic();
+        let mut covariance = OMatrix::<T, Y::Dim, Y::Dim>::zeros_generic(rows, rows);
+        // Rank-one updates w d dᵀ, with no row-vector temporary.
+        covariance.ger(weights.center_covariance.clone(), &center, &center, T::one());
+        for point in self.others() {
+            let deviation = point.boxminus(mean);
+            covariance.ger(weights.other.clone(), &deviation, &deviation, T::one());
+        }
+        covariance
+    }
+}
+
+/// The unscented Kalman filter on any manifold.
+///
+/// ```math
+/// \begin{aligned}
+/// \text{sigma points:}\quad & \mathcal{X}_0 = x, \qquad
+///   \mathcal{X}_{\pm i} = x \boxplus \left(\pm \sqrt{(n+\lambda) P}\right)_i, \quad i = 1, \dots, n \\
+/// \text{predict:}\quad & \mathcal{Y}_i = f(\mathcal{X}_i, u), \qquad
+///   x^- = \operatorname{mean}_{\mathcal{M}} \lbrace \mathcal{Y}_i \rbrace, \qquad
+///   P^- = \textstyle\sum_i w_i^c (\mathcal{Y}_i \boxminus x^-)(\mathcal{Y}_i \boxminus x^-)^\top + Q \\
+/// \text{update:}\quad & \mathcal{Z}_i = h(\mathcal{X}_i^-), \qquad
+///   \hat z = \operatorname{mean}_{\mathcal{M}} \lbrace \mathcal{Z}_i \rbrace, \qquad
+///   S = \textstyle\sum_i w_i^c (\mathcal{Z}_i \boxminus \hat z)(\mathcal{Z}_i \boxminus \hat z)^\top + R \\
+///   & P_{xz} = \textstyle\sum_i w_i^c (\mathcal{X}_i^- \boxminus x^-)(\mathcal{Z}_i \boxminus \hat z)^\top,
+///   \qquad K = P_{xz} S^{-1} \\
+///   & x = x^- \boxplus K (z \boxminus \hat z), \qquad P = P^- - K S K^\top
+/// \end{aligned}
+/// ```
+///
+/// It needs only [`GaussianProcess`] and [`GaussianMeasurement`]: no Jacobians. Sigma points are
+/// generated with $\boxplus$ and averaged with [`weighted_mean`] (an iterated $\boxminus$/$\boxplus$
+/// with a bounded iteration count), so it runs on rotations and other manifolds as well as on
+/// $\mathbb{R}^n$. On a linear model it reproduces the Kalman filter exactly.
+///
+/// `X` is the state and `C` the [`Covariance`] representation. The sigma-point images are kept as
+/// offsets in $n \times n$ (and $m \times n$) matrices, so `Const` dimensions need no allocator.
+/// The scaling is set by [`UnscentedParameters`]. As with [`KalmanFilter`], predict and update
+/// compute into temporaries and commit last, so on `Err` the belief is unchanged.
+///
+/// The posterior covariance is not transported from the tangent space at $x^-$ to the one at
+/// $x$; for small corrections the difference is second order.
+///
+/// # Examples
+///
+/// A range-only sensor on a 2-D position, with no Jacobian written:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::filter::{Filter, Update};
+/// use estimate::gaussian::Ukf;
+/// use estimate::model::{GaussianMeasurement, MeasurementModel};
+/// use nalgebra::{Matrix1, Matrix2, Vector1, Vector2};
+///
+/// /// z = ‖p‖.
+/// struct Range;
+/// impl MeasurementModel<Vector2<f64>> for Range {
+///     type Z = Vector1<f64>;
+/// }
+/// impl GaussianMeasurement<Vector2<f64>> for Range {
+///     fn observe(&self, position: &Vector2<f64>) -> Vector1<f64> {
+///         Vector1::new(position.norm())
+///     }
+///     fn measurement_noise(&self, _position: &Vector2<f64>) -> Matrix1<f64> {
+///         Matrix1::new(0.01)
+///     }
+/// }
+///
+/// let mut filter = Ukf::new(Vector2::new(3.0, 4.0), Dense::new(Matrix2::identity())?)?;
+/// filter.update(&Range, &Vector1::new(5.5))?;
+/// // The range moved the estimate outward, along the line of sight.
+/// assert!((filter.belief().mean().norm() - 5.5).abs() < 0.2);
+/// assert!(filter.belief().covariance().dense()[(0, 0)] < 1.0);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnscentedKalmanFilter<X: Manifold, C>
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    belief: Gaussian<X, C>,
+    parameters: UnscentedParameters<X::Scalar>,
+    mean_options: MeanOptions<X::Scalar>,
+}
+
+/// The unscented Kalman filter with a dense covariance.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::Dense;
+/// use estimate::gaussian::Ukf;
+/// use estimate::nalgebra::{Matrix2, Vector2};
+///
+/// let filter = Ukf::new(Vector2::new(0.0, 1.0), Dense::new(Matrix2::identity())?)?;
+/// assert_eq!(filter.parameters().spread(), 1.0);
+/// # Ok::<(), FilterError>(())
+/// ```
+pub type Ukf<X> = UnscentedKalmanFilter<X, Dense<<X as Manifold>::Scalar, <X as Manifold>::Dim>>;
+
+impl<T, X, C> UnscentedKalmanFilter<X, C>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// An unscented Kalman filter from an initial mean and covariance.
+    ///
+    /// The scaling defaults to [`UnscentedParameters::default`] and the sigma-point mean to
+    /// [`MeanOptions::default`].
+    ///
+    /// # Arguments
+    ///
+    /// * `mean` - The initial mean $x_0 \in \mathcal{M}$.
+    /// * `covariance` - The initial covariance $P_0$ in the tangent space at $x_0$.
+    ///
+    /// # Returns
+    ///
+    /// The filter with belief $\mathcal{N}(x_0, P_0)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $P_0$ is not $n \times n$ for $n$ the mean's tangent
+    /// dimension, and [`FilterError::NonFinite`] if the mean has a NaN or infinite component.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::filter::Filter;
+    /// use estimate::gaussian::Ukf;
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let filter = Ukf::new(Vector2::new(1.0, 2.0), Dense::new(Matrix2::identity())?)?;
+    /// assert_eq!(*filter.belief().mean(), Vector2::new(1.0, 2.0));
+    ///
+    /// let nan = Ukf::new(Vector2::new(f64::NAN, 0.0), Dense::new(Matrix2::identity())?);
+    /// assert_eq!(nan.unwrap_err(), FilterError::NonFinite);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
+        let state_dim = mean.tangent_dim();
+        let found = covariance.dense().nrows();
+        if found != state_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: state_dim,
+                found,
+            });
+        }
+        if !is_finite(&mean) {
+            return Err(FilterError::NonFinite);
+        }
+        Ok(Self {
+            belief: Gaussian { mean, covariance },
+            parameters: UnscentedParameters::default(),
+            mean_options: MeanOptions::default(),
+        })
+    }
+
+    /// Sets the unscented scaling.
+    ///
+    /// # Arguments
+    ///
+    /// * `parameters` - $\alpha$, $\beta$ and $\kappa$.
+    ///
+    /// # Returns
+    ///
+    /// The filter, using `parameters` for every later step.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::{Ukf, UnscentedParameters};
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let parameters = UnscentedParameters::new(0.5, 2.0, 1.0)?;
+    /// let filter = Ukf::new(Vector2::new(0.0, 0.0), Dense::new(Matrix2::identity())?)?.with_parameters(parameters);
+    /// assert_eq!(filter.parameters(), &parameters);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    #[must_use]
+    pub fn with_parameters(mut self, parameters: UnscentedParameters<T>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Sets how the sigma-point mean on the manifold converges.
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - The tolerance and iteration bound of [`weighted_mean`].
+    ///
+    /// # Returns
+    ///
+    /// The filter, using `options` for every later step.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Ukf;
+    /// use estimate::manifold::MeanOptions;
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let options = MeanOptions { tolerance: 1e-12, max_iterations: 50 };
+    /// let filter = Ukf::new(Vector2::new(0.0, 0.0), Dense::new(Matrix2::identity())?)?.with_mean_options(options);
+    /// assert_eq!(filter.mean_options(), &options);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    #[must_use]
+    pub fn with_mean_options(mut self, options: MeanOptions<T>) -> Self {
+        self.mean_options = options;
+        self
+    }
+
+    /// The unscented scaling.
+    ///
+    /// # Returns
+    ///
+    /// $\alpha$, $\beta$ and $\kappa$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::gaussian::Ukf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let filter = Ukf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// assert_eq!(filter.parameters().distribution_correction(), 2.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn parameters(&self) -> &UnscentedParameters<T> {
+        &self.parameters
+    }
+
+    /// The settings of the sigma-point mean.
+    ///
+    /// # Returns
+    ///
+    /// The tolerance and iteration bound.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::gaussian::Ukf;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// let filter = Ukf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// assert_eq!(filter.mean_options().max_iterations, 20);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn mean_options(&self) -> &MeanOptions<T> {
+        &self.mean_options
+    }
+
+    /// $\sqrt{(n + \lambda) P}$ and the weights, for the current belief.
+    fn sigma_spread(&self) -> Result<SigmaSpread<T, X::Dim>, FilterError> {
+        let state_dim = self.belief.mean.tangent_dim();
+        let weights = self.parameters.weights(state_dim)?;
+        let root = self.belief.covariance.square_root()? * weights.scale.clone().sqrt();
+        check_square(&root, state_dim)?;
+        Ok((root, weights))
+    }
+}
+
+impl<X: Manifold, C> Filter for UnscentedKalmanFilter<X, C>
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    type State = X;
+    type Belief = Gaussian<X, C>;
+
+    fn belief(&self) -> &Gaussian<X, C> {
+        &self.belief
+    }
+}
+
+impl<X: Manifold, C> Estimate for UnscentedKalmanFilter<X, C>
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    /// x̂ = the mean.
+    fn estimate(&self) -> Result<X, FilterError> {
+        Ok(self.belief.mean.clone())
+    }
+}
+
+impl<T, X, C, P> Predict<P> for UnscentedKalmanFilter<X, C>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    P: GaussianProcess<X>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// 𝒴ᵢ = f(𝒳ᵢ, u), x⁻ = mean_𝓜 𝒴ᵢ, P⁻ = Σ wᵢᶜ (𝒴ᵢ ⊟ x⁻)(𝒴ᵢ ⊟ x⁻)ᵀ + Q.
+    fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
+        let state = &self.belief.mean;
+        let state_dim = state.tangent_dim();
+        let (root, weights) = self.sigma_spread()?;
+        let image = SigmaImage::new(state, &root, |sigma_point: &X| model.transition(sigma_point, input))?;
+        if image.center.tangent_dim() != state_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: state_dim,
+                found: image.center.tangent_dim(),
+            });
+        }
+        let predicted_mean = image.mean(&weights, &self.mean_options)?;
+        let process_noise = model.process_noise(state, input);
+        check_square(&process_noise, state_dim)?;
+        let predicted_covariance = C::from_dense(image.covariance(&predicted_mean, &weights) + process_noise)?;
+        if !is_finite(&predicted_mean) {
+            return Err(FilterError::NonFinite);
+        }
+        self.belief = Gaussian {
+            mean: predicted_mean,
+            covariance: predicted_covariance,
+        };
+        Ok(())
+    }
+}
+
+impl<T, X, C, H> Update<H> for UnscentedKalmanFilter<X, C>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    H: GaussianMeasurement<X>,
+    DefaultAllocator: Allocator<X::Dim>
+        + Allocator<X::Dim, X::Dim>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, X::Dim>
+        + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
+{
+    type Report = GaussianReport<T, <H::Z as Manifold>::Dim>;
+
+    /// ẑ = mean_𝓜 h(𝒳ᵢ), S = Σ wᵢᶜ (𝒵ᵢ ⊟ ẑ)(·)ᵀ + R, K = P_xz S⁻¹,
+    /// x = x⁻ ⊞ K (z ⊟ ẑ), P = P⁻ − K S Kᵀ.
+    fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError> {
+        let prior = &self.belief.mean;
+        let (root, weights) = self.sigma_spread()?;
+        let image = SigmaImage::new(prior, &root, |sigma_point: &X| model.observe(sigma_point))?;
+        let measurement_dim = image.center.tangent_dim();
+        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
+        if measurement.tangent_dim() != measurement_dim {
+            return Err(FilterError::DimensionMismatch {
+                expected: measurement_dim,
+                found: measurement.tangent_dim(),
+            });
+        }
+        let predicted_measurement = image.mean(&weights, &self.mean_options)?;
+        let measurement_noise = model.measurement_noise(prior);
+        check_square(&measurement_noise, measurement_dim)?;
+        let innovation_covariance = image.covariance(&predicted_measurement, &weights) + measurement_noise;
+
+        // P_xz = Σ wᵢᶜ (𝒳ᵢ ⊟ x⁻)(𝒵ᵢ ⊟ ẑ)ᵀ, with 𝒳_{±i} ⊟ x⁻ = ±Lᵢ and 𝒳₀ ⊟ x⁻ = 0.
+        let (state_rows, _) = root.shape_generic();
+        let (measurement_rows, _) = image.center.boxminus(&image.center).shape_generic();
+        let mut cross_covariance =
+            OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros_generic(state_rows, measurement_rows);
+        for ((step, plus), minus) in root
+            .column_iter()
+            .zip(image.plus.column_iter())
+            .zip(image.minus.column_iter())
+        {
+            let forward = image
+                .center
+                .boxplus(&plus.into_owned())
+                .boxminus(&predicted_measurement);
+            let backward = image
+                .center
+                .boxplus(&minus.into_owned())
+                .boxminus(&predicted_measurement);
+            cross_covariance.ger(weights.other.clone(), &step, &(forward - backward), T::one());
+        }
+
+        let gain = Gain::from_cross_covariance(&cross_covariance, innovation_covariance)?;
+        let innovation = measurement.boxminus(&predicted_measurement);
+        let report = GaussianReport::new(&gain, innovation)?;
+        let correction: Tangent<X> = gain.kalman_gain() * report.innovation();
+        let posterior = prior.boxplus(&correction);
+        if !is_finite(&posterior) {
+            return Err(FilterError::NonFinite);
+        }
+        let mut covariance = self.belief.covariance.clone();
+        covariance.update_from_gain(&gain)?;
+        self.belief = Gaussian {
+            mean: posterior,
+            covariance,
+        };
+        Ok(report)
+    }
+}
+
 /// Whether a state holds only finite values, checked through $x \boxminus x$ so it works on any
 /// manifold: a NaN or $\pm\infty$ anywhere in $x$ makes it NaN.
 fn is_finite<T: RealField, X: Manifold<Scalar = T>>(state: &X) -> bool
@@ -1080,6 +1739,232 @@ mod tests {
         assert_eq!(
             filter.update(&sensor, &DVector::from_vec(vec![1.0, 2.0])).map(|_| ()),
             Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
+        );
+        assert_eq!(filter, before);
+    }
+
+    // ---- Unscented Kalman filter ----
+
+    use super::{Ukf, UnscentedParameters};
+    use crate::manifold::MeanOptions;
+
+    /// On a linear model the unscented transform is exact, so the UKF is the KF.
+    #[test]
+    fn ukf_matches_kf_on_linear_models() {
+        let (motion, sensor) = (constant_velocity(), position_sensor());
+        let (mean, covariance) = (Vector2::new(0.0, 1.0), Matrix2::new(4.0, 0.5, 0.5, 2.0));
+        let mut kalman = Kf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        for parameters in [
+            UnscentedParameters::default(),
+            UnscentedParameters::new(0.5, 2.0, 1.0).unwrap(),
+            UnscentedParameters::new(2.0, 0.0, 0.0).unwrap(),
+        ] {
+            let mut unscented = Ukf::new(mean, Dense::new(covariance).unwrap())
+                .unwrap()
+                .with_parameters(parameters);
+            let mut kalman = kalman.clone();
+            for measurement in [1.2, 1.9, 3.1, 3.8] {
+                kalman.predict(&motion, &Vector1::zeros()).unwrap();
+                unscented.predict(&motion, &Vector1::zeros()).unwrap();
+                let expected = kalman.update(&sensor, &Vector1::new(measurement)).unwrap();
+                let report = unscented.update(&sensor, &Vector1::new(measurement)).unwrap();
+                assert!((unscented.belief().mean() - kalman.belief().mean()).norm() < 1e-10);
+                assert!(
+                    (unscented.belief().covariance().dense() - kalman.belief().covariance().dense()).norm() < 1e-10
+                );
+                assert!((report.log_marginal_likelihood() - expected.log_marginal_likelihood()).abs() < 1e-10);
+                assert!((report.nis() - expected.nis()).abs() < 1e-10);
+            }
+        }
+        kalman.predict(&motion, &Vector1::zeros()).unwrap();
+    }
+
+    /// Range and bearing from a radar at the origin.
+    struct RangeBearing;
+
+    impl MeasurementModel<nalgebra::Vector4<f64>> for RangeBearing {
+        type Z = Vector2<f64>;
+    }
+
+    impl GaussianMeasurement<nalgebra::Vector4<f64>> for RangeBearing {
+        fn observe(&self, state: &nalgebra::Vector4<f64>) -> Vector2<f64> {
+            Vector2::new(state.x.hypot(state.y), state.y.atan2(state.x))
+        }
+        fn measurement_noise(&self, _state: &nalgebra::Vector4<f64>) -> Matrix2<f64> {
+            Matrix2::from_diagonal(&Vector2::new(0.1_f64.powi(2), 0.5_f64.to_radians().powi(2)))
+        }
+    }
+
+    impl LinearizeMeasurement<nalgebra::Vector4<f64>> for RangeBearing {}
+
+    /// 2-D constant velocity, state (x, y, vx, vy).
+    fn planar_constant_velocity() -> LinearProcess<f64, nalgebra::U4, nalgebra::U1> {
+        let dt: f64 = 1.0;
+        let transition = nalgebra::Matrix4::new(
+            1.0, 0.0, dt, 0.0, //
+            0.0, 1.0, 0.0, dt, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        );
+        // Per axis, [[Δt³/3, Δt²/2], [Δt²/2, Δt]] q, interleaved for (x, y, vx, vy).
+        let (cube, square, q) = (dt.powi(3) / 3.0, dt.powi(2) / 2.0, 0.01);
+        let process_noise = nalgebra::Matrix4::new(
+            cube, 0.0, square, 0.0, //
+            0.0, cube, 0.0, square, //
+            square, 0.0, dt, 0.0, //
+            0.0, square, 0.0, dt,
+        ) * q;
+        LinearProcess::new(transition, nalgebra::Matrix4x1::zeros(), process_noise).unwrap()
+    }
+
+    /// A seeded Monte Carlo of a close pass by the radar: (position RMSE, average NEES).
+    fn close_pass<F>(make: impl Fn(nalgebra::Vector4<f64>, nalgebra::Matrix4<f64>) -> F) -> (f64, f64)
+    where
+        F: Filter<
+                State = nalgebra::Vector4<f64>,
+                Belief = super::Gaussian<nalgebra::Vector4<f64>, Dense<f64, nalgebra::U4>>,
+            > + Predict<LinearProcess<f64, nalgebra::U4, nalgebra::U1>>
+            + Update<RangeBearing>,
+    {
+        let motion = planar_constant_velocity();
+        let process_noise = motion.process_noise(&nalgebra::Vector4::zeros(), &Vector1::zeros());
+        let initial_covariance = nalgebra::Matrix4::from_diagonal(&nalgebra::Vector4::new(1.0, 1.0, 0.25, 0.25));
+        let mut normal = Normal { seed: 99 };
+        let (runs, steps) = (100_u32, 12_u32);
+        let (mut squared_error, mut nees) = (0.0, 0.0);
+        for _ in 0..runs {
+            // Moves up the line x = 1, passing 1 m from the radar at step 6; the bearing stays in
+            // (−π/2, π/2), away from the ±π wrap.
+            let mut truth = nalgebra::Vector4::new(1.0, -6.0, 0.0, 1.0);
+            let start = truth + normal.vector(&initial_covariance);
+            let mut filter = make(start, initial_covariance);
+            for _ in 0..steps {
+                truth = motion.transition_matrix() * truth + normal.vector(&process_noise);
+                filter.predict(&motion, &Vector1::zeros()).unwrap();
+                let noise = normal.vector(&RangeBearing.measurement_noise(&truth));
+                filter
+                    .update(&RangeBearing, &(RangeBearing.observe(&truth) + noise))
+                    .unwrap();
+                let error = truth - filter.belief().mean();
+                squared_error += error.x.powi(2) + error.y.powi(2);
+                let covariance = filter.belief().covariance().dense();
+                nees += (error.transpose() * covariance.try_inverse().unwrap() * error).x;
+            }
+        }
+        let samples = f64::from(runs) * f64::from(steps);
+        ((squared_error / samples).sqrt(), nees / samples)
+    }
+
+    #[test]
+    fn ukf_beats_ekf_on_a_close_radar_pass() {
+        let (ekf_rmse, ekf_nees) =
+            close_pass(|mean, covariance| Ekf::new(mean, Dense::new(covariance).unwrap()).unwrap());
+        let (ukf_rmse, ukf_nees) =
+            close_pass(|mean, covariance| Ukf::new(mean, Dense::new(covariance).unwrap()).unwrap());
+        std::println!("EKF RMSE {ekf_rmse}, NEES {ekf_nees}; UKF RMSE {ukf_rmse}, NEES {ukf_nees}");
+        assert!(ukf_rmse < ekf_rmse, "UKF RMSE {ukf_rmse} vs EKF {ekf_rmse}");
+        // NEES should be 4 (the state dimension) for a consistent filter.
+        assert!(
+            (ukf_nees - 4.0).abs() < (ekf_nees - 4.0).abs(),
+            "UKF NEES {ukf_nees} vs EKF {ekf_nees}"
+        );
+    }
+
+    /// The identity process on SO(3).
+    struct Hold;
+
+    impl ProcessModel<Attitude> for Hold {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Attitude> for Hold {
+        fn transition(&self, state: &Attitude, _input: &()) -> Attitude {
+            *state
+        }
+        fn process_noise(&self, _state: &Attitude, _input: &()) -> Matrix3<f64> {
+            Matrix3::identity() * 1e-4
+        }
+    }
+
+    #[test]
+    fn ukf_sigma_points_across_pi_on_so3() {
+        let mean = Attitude::from_rotation_vector(&Vector3::new(0.0, 0.0, PI - 0.05));
+        let covariance = Matrix3::from_diagonal(&Vector3::new(0.01, 0.01, 0.09));
+        let mut filter = Ukf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        filter.predict(&Hold, &()).unwrap();
+        let quaternion = filter.belief().mean().unit_quaternion();
+        assert!(quaternion.coords.iter().all(|value| value.is_finite()));
+        assert!((quaternion.coords.norm() - 1.0).abs() < 1e-12);
+        // The sigma points are symmetric about the mean, so the mean stays put.
+        assert!(filter.belief().mean().boxminus(&mean).norm() < 1e-9);
+        let expected = covariance + Matrix3::identity() * 1e-4;
+        assert!((filter.belief().covariance().dense() - expected).norm() < 1e-9);
+        // A gravity update through sigma points straddling π.
+        let gravity = VectorSensor(Vector3::new(0.0, 0.0, 1.0));
+        filter.update(&gravity, &gravity.observe(&mean)).unwrap();
+        assert!(filter.belief().mean().boxminus(&mean).norm() < 1e-6);
+    }
+
+    #[test]
+    fn ukf_mean_that_does_not_converge_is_an_error() {
+        let mean = Attitude::from_rotation_vector(&Vector3::zeros());
+        let mut filter = Ukf::new(mean, Dense::new(Matrix3::identity() * 0.8).unwrap())
+            .unwrap()
+            .with_mean_options(MeanOptions {
+                tolerance: 1e-14,
+                max_iterations: 1,
+            });
+        let before = filter.clone();
+        // h(𝒳ᵢ) averages to a shorter vector than h(x), so one step cannot confirm the mean.
+        let gravity = VectorSensor(Vector3::new(0.0, 0.0, 1.0));
+        assert_eq!(
+            filter.update(&gravity, &Vector3::new(0.0, 0.0, 1.0)),
+            Err(FilterError::NotConverged)
+        );
+        assert_eq!(filter, before);
+    }
+
+    /// x' = √(1 − x): NaN for x > 1.
+    struct Broken;
+
+    impl ProcessModel<Vector1<f64>> for Broken {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Vector1<f64>> for Broken {
+        fn transition(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+            Vector1::new((1.0 - state.x).sqrt())
+        }
+        fn process_noise(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+            Matrix1::identity()
+        }
+    }
+
+    /// h(x) = 1 with R = 0: a singular innovation covariance.
+    struct Constant;
+    impl MeasurementModel<Vector1<f64>> for Constant {
+        type Z = Vector1<f64>;
+    }
+    impl GaussianMeasurement<Vector1<f64>> for Constant {
+        fn observe(&self, _state: &Vector1<f64>) -> Vector1<f64> {
+            Vector1::new(1.0)
+        }
+        fn measurement_noise(&self, _state: &Vector1<f64>) -> Matrix1<f64> {
+            Matrix1::new(0.0)
+        }
+    }
+
+    #[test]
+    fn ukf_failures_leave_the_belief_unchanged() {
+        let mut filter = Ukf::new(Vector1::new(0.5), Dense::new(Matrix1::new(1.0)).unwrap()).unwrap();
+        let before = filter.clone();
+        // √(1 − x) is NaN for some sigma points.
+        assert_eq!(filter.predict(&Broken, &()), Err(FilterError::NonFinite));
+        assert_eq!(filter, before);
+        // A singular innovation covariance: R = 0 and h constant.
+        assert_eq!(
+            filter.update(&Constant, &Vector1::new(1.0)),
+            Err(FilterError::NotPositiveDefinite)
         );
         assert_eq!(filter, before);
     }
