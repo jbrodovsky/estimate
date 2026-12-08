@@ -90,7 +90,7 @@ doc_paragraphs_missing_punctuation = "deny"
 missing_safety_doc = "deny"
 
 # Relaxed on purpose, with reasons. Relax lints here, once, never with call-site #[allow].
-# Equations are transcribed with parallel names (x/xp, h/hj, p/pp) on purpose.
+# Equations are transcribed with parallel names (prior/posterior, gain/gain_matrix) on purpose.
 similar_names = "allow"
 many_single_char_names = "allow"
 # Rewrites a*b + c as mul_add, which makes equations unreadable -- against the core thesis.

@@ -19,9 +19,9 @@ use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::Kf;
 use estimate::model::{LinearMeasurement, LinearProcess};
-use estimate::nalgebra::{Matrix1, SMatrix, SVector, Vector1};
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
+use nalgebra::{Matrix1, SMatrix, SVector, Vector1};
 
 /// Variance of the per-step drift.
 const DRIFT_VARIANCE: f64 = 0.1;

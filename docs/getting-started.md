@@ -24,25 +24,35 @@ estimate = { git = "https://github.com/jbrodovsky/estimate", default-features = 
 
 ## The shape of a program
 
-!!! note "Target API"
-    This is the intended shape (issues #7, #9 and #10), not code that compiles today.
+Every program has the same three steps: describe the problem with models, pick a filter, and run
+the predict/update recursion. Here a constant-velocity target is tracked from position readings
+with a Kalman filter. This code is compiled and tested in CI (`estimate/tests/getting_started.rs`),
+so it is always current.
+
+The examples import `nalgebra` directly, so add it alongside `estimate` (or use the re-export,
+`estimate::nalgebra`):
+
+```toml
+nalgebra = "0.35"
+```
 
 ```rust
-// 1. Describe the problem: models own f, h and the noise, and never see a filter.
-struct ConstantVelocity { dt: f64, q: f64 }
-impl GaussianProcess for ConstantVelocity { /* f(x, u), Q(x, u) */ }
-
-struct PositionSensor { r: f64 }
-impl GaussianMeasurement for PositionSensor { /* h(x), R(x) */ }
-
-// 2. Pick a filter. Its impl names only the capabilities it needs.
-let mut kf = Kf::new(x0, p0);
-
-// 3. Run the recursion. Errors never panic and leave the belief unchanged.
-kf.predict(&motion, &u)?;
-let report = kf.update(&sensor, &z)?;
-let log_likelihood = report.log_marginal_likelihood(); // log p(z_k | z_{1:k-1})
+--8<-- "estimate/tests/getting_started.rs:program"
 ```
+
+What to notice:
+
+- The models implement `transition`, `process_noise`, `observe` and `measurement_noise`, and the
+  filter calls nothing else. The same models would run unchanged in a UKF or particle filter.
+- `LinearizeProcess` and `LinearizeMeasurement` are empty: the Jacobians default to central
+  differences through $\boxplus$ / $\boxminus$. Override `transition_jacobian` and
+  `observation_jacobian` when you have analytic ones.
+- `Kf` and `Ekf` are the same type. See [KF, EKF and ESKF are one filter](filters/index.md).
+- `update` returns a report: NIS for consistency checks, and $\log p(z_k \mid z_{1:k-1})$ for
+  comparing models.
+
+For a model whose matrices are fixed, `model::LinearProcess` and `model::LinearMeasurement` save
+writing the traits; the crate-level rustdoc shows that version.
 
 ## Building the docs
 

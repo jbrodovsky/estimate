@@ -143,6 +143,21 @@ Over $M$ Monte Carlo runs:
 | Three radars, $Y_0 = 0$ | Extended information filter | + linearization | v0.2 |
 | Maneuvering target | RBPF over the mode | conditionally linear given $m_k$ | v0.3 (stretch) |
 
+## Building blocks
+
+How the model above maps onto the crate. The example code is written in
+[#23](https://github.com/jbrodovsky/estimate/issues/23).
+
+| Math | In `estimate` |
+|---|---|
+| State $x \in \mathbb{R}^4$ | `nalgebra::Vector4<f64>` (already a `Manifold`) |
+| Constant-velocity $F$, $Q$ | `model::LinearProcess::new(transition_matrix, input_matrix, process_noise)`, with a zero-column input matrix (`SMatrix<f64, 4, 0>`) |
+| Cartesian sensor $H$, $R$ | `model::LinearMeasurement::new(observation_matrix, measurement_noise)` |
+| Range-bearing radar | your own type implementing `MeasurementModel` (`type Z`), `GaussianMeasurement` (`observe`, `measurement_noise`) and `LinearizeMeasurement` (analytic `observation_jacobian`, or the finite-difference default) |
+| Bearing wrap-around | make `Z` a manifold whose $\boxminus$ wraps the bearing, e.g. a (range, `So2`) pair; with a plain `Vector2`, an innovation across $\pm\pi$ is wrong by $2\pi$ |
+| Filter | `gaussian::Kf<Vector4<f64>>`; the same type serves as the EKF for the radar |
+| Truth, NEES/NIS, CSV | the [example harness](harness.md) |
+
 ## Code
 
 !!! info "To come"

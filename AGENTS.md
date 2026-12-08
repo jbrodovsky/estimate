@@ -1,10 +1,14 @@
 # estimate — working notes for agents
 
-- Code reads like the equations. Name variables after the math (x, p, f, h, q, r, nu, k) and put the equation in a doc comment above the code that implements it. Variable names should represent the quality not the mathematical symbol (e.g. $x$ should be called `state`)
+- Code reads like the equations, with descriptive names: functions and variables are named for the quantity, not the symbol (`state`, not `x`; `measurement`, not `z`; `time_step`, not `dt`). Put the equation, with its symbols, in a doc comment above the code that implements it.
 - No panics in library code: no `unwrap`, `expect`, `panic!`, `todo!` or `[]` indexing. Return `FilterError`.
 - The core is `no_std`. Anything needing allocation goes behind the `alloc` feature.
 - Relax lints only in `[workspace.lints]` in Cargo.toml, with a reason. Never `#[allow]` at a call
   site.
+- Outside the core crate (tests, examples), import `nalgebra::...` directly, not
+  `estimate::nalgebra::...`. clippy resolves the `arithmetic-side-effects-allowed` paths in
+  clippy.toml only through a crate's own `nalgebra` dependency, so matrix equations written
+  through the re-export are flagged.
 - Toolchain is pinned in rust-toolchain.toml; keep `rust-version` and clippy's `msrv` in sync.
 - See docs/design.md before changing a public trait.
 - Read the README for project philosophy and design guide

@@ -1,0 +1,44 @@
+name: Docs
+
+# Builds the MkDocs user guide and deploys it to GitHub Pages on every push to main.
+# One-time setup: Settings > Pages > Source: "GitHub Actions". See design decision 17.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time; a newer push supersedes a queued one but never cancels a running deploy.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build user guide
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # setup-uv publishes no floating major tag, so it is pinned exactly.
+      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/configure-pages@v6
+      - run: uvx --with-requirements docs/requirements.txt mkdocs build --strict
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    name: deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

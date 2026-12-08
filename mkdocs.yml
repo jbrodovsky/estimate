@@ -1,5 +1,6 @@
 site_name: estimate
 site_description: Recursive Bayesian estimation in Rust, written the way the math is written.
+site_url: https://jbrodovsky.github.io/estimate/
 repo_url: https://github.com/jbrodovsky/estimate
 repo_name: jbrodovsky/estimate
 edit_uri: edit/main/docs/
@@ -38,6 +39,10 @@ markdown_extensions:
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.inlinehilite
+  # Pulls compiled code into pages: `--8<-- "path:section"` (sections marked in the source).
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
   - pymdownx.tabbed:
       alternate_style: true
   # Equations: $...$ inline, $$...$$ display, rendered by KaTeX.

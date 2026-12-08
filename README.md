@@ -2,7 +2,8 @@
 
 Recursive Bayesian estimation in Rust, written the way the math is written.
 
-> **Status:** pre-alpha scaffold. Not published.
+> **Status:** v0.1 in progress, not yet published. Manifolds (ℝⁿ, SO(2), SO(3)), the model and
+> filter traits, and the Kalman filter (KF/EKF/ESKF) are implemented; examples are in progress.
 
 ## Thesis
 
@@ -44,14 +45,14 @@ pub trait Manifold: Clone {
     type Scalar: RealField;
     type Dim: Dim;                                  // Const<N> or Dyn
     fn tangent_dim(&self) -> usize;                 // n, at runtime for Dyn
-    fn boxplus(&self, d: &Tangent<Self>) -> Self;   // x ⊞ δ
+    fn boxplus(&self, delta: &Tangent<Self>) -> Self;  // x ⊞ δ
     fn boxminus(&self, base: &Self) -> Tangent<Self>;  // y ⊟ x
 }
 ```
 
-- Provided impls: ℝⁿ (trivial), SO(2), SO(3), SE(2), SE(3), and unit quaternions.
-- Perturbation side (left/global vs. right/local) is part of the type, e.g. `SO3<Right>`. It changes every Jacobian, so it is never a runtime flag.
-- Composite states use `#[derive(Manifold)]` with a declared dimension; the macro emits a compile-time check that it equals the sum of its components.
+- Provided impls: ℝⁿ (trivial), `So2` and `So3` in v0.1; SE(2), SE(3) and SE₂(3) later.
+- Perturbation side (left/global vs. right/local) is part of the type, e.g. `So3<f64, Right>`. It changes every Jacobian, so it is never a runtime flag.
+- Composite states will use `#[derive(Manifold)]` (planned) with a declared dimension; the macro emits a compile-time check that it equals the sum of its components.
 
 ### Models: capability traits
 
@@ -66,14 +67,14 @@ Capabilities are layered on top. A filter's impl names only the ones it needs.
 
 | Capability              | Provides                 | Required by            |
 | ----------------------- | ------------------------ | ---------------------- |
-| `GaussianProcess`     | f(x, u), Q(x, u)         | KF, EKF, UKF, IF, EnKF |
+| `GaussianProcess`     | `transition` f(x, u), `process_noise` Q(x, u) | KF, EKF, UKF, IF, EnKF |
 | `SampleProcess`       | x′ \~ p(· \| x, u)     | PF, RBPF               |
 | `TransitionDensity`   | log p(x′ \| x, u)       | Histogram              |
-| `GaussianMeasurement` | h(x), R(x)               | KF, EKF, UKF, IF, EnKF |
+| `GaussianMeasurement` | `observe` h(x), `measurement_noise` R(x) | KF, EKF, UKF, IF, EnKF |
 | `Likelihood`          | log p(z \| x)            | PF, Histogram, RBPF    |
-| `Linearize`           | ∂/∂δ Jacobians (F, H) | EKF, IF                |
+| `LinearizeProcess`, `LinearizeMeasurement` | `transition_jacobian` F, `observation_jacobian` H | KF, EKF, IF |
 
-Blanket impls make Gaussian models usable everywhere: every `GaussianProcess` is a `SampleProcess` (sample w in the tangent space, apply ⊞), and every `GaussianMeasurement` is a `Likelihood` (via z ⊟ h(x)). `Linearize` has a default finite-difference impl taken with respect to the tangent perturbation; users override it with analytic Jacobians.
+Blanket impls make Gaussian models usable everywhere: every `GaussianProcess` is a `SampleProcess` (sample w in the tangent space, apply ⊞), and every `GaussianMeasurement` is a `Likelihood` (via z ⊟ h(x)). `LinearizeProcess` and `LinearizeMeasurement` have default central-difference Jacobians taken with respect to the tangent perturbation; users override them with analytic Jacobians. (The SampleProcess, TransitionDensity and Likelihood capabilities, and the blanket impls, arrive with the v0.2 filters.)
 
 ### Filters: belief + predict + update
 
@@ -90,12 +91,12 @@ pub trait Predict<P: ProcessModel<Self::State>>: Filter {
 
 pub trait Update<H: MeasurementModel<Self::State>>: Filter {
     type Report: UpdateReport;
-    fn update(&mut self, model: &H, z: &H::Z) -> Result<Self::Report, FilterError>;
+    fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError>;
 }
 
 // Requirements live on the impl, not the trait:
-impl<X: Manifold, P: GaussianProcess<X> + Linearize<X>> Predict<P> for Ekf<X> { … }
-impl<X: Manifold, P: GaussianProcess<X>>                 Predict<P> for Ukf<X> { … }
+impl<X: Manifold, C: Covariance<..>, P: LinearizeProcess<X>> Predict<P> for KalmanFilter<X, C> { … }
+impl<X: Manifold, P: GaussianProcess<X>>                     Predict<P> for Ukf<X> { … }
 impl<X, P: SampleProcess<X>>                             Predict<P> for ParticleFilter<X> { … }
 ```
 
@@ -108,7 +109,8 @@ impl<X, P: SampleProcess<X>>                             Predict<P> for Particle
 
 ```
 estimate/            core: manifold, model, filter traits + all filters (no_std)
-estimate-derive/     #[derive(Manifold)]
+estimate-derive/     #[derive(Manifold)] (planned)
+estimate-examples/   worked examples and their simulation harness (unpublished)
 estimate-py/         PyO3 bindings (later)
 ```
 
@@ -129,7 +131,7 @@ Feature flags:
 | `std`   | on      | Convenience I/O                                                       |
 | `alloc` | on      | `Dyn` dimensions, `Vec`-backed particle/histogram/ensemble storage |
 | `libm`  | off     | `no_std` math functions                                              |
-| `serde` | off     | Serialization of beliefs and reports                                   |
+| `serde` | off     | Serialization of beliefs and reports (planned)                         |
 
 **Enforcement:** CI builds the core with `--no-default-features` for `thumbv7em-none-eabihf` on every PR, and clippy denies `unwrap`, `expect`, `panic` and unchecked indexing in the core. Hot paths are checked with `no-panic`.
 
@@ -139,8 +141,7 @@ v0.1 proves the trait design on the simplest Gaussian filters; v0.3 proves it co
 
 | Filter                       | Release | Belief                   | Model capabilities required                          | Uses manifold                   |
 | ---------------------------- | ------- | ------------------------ | ---------------------------------------------------- | ------------------------------- |
-| Kalman (KF)                  | v0.1    | mean, cov                | Linear `GaussianProcess` + `GaussianMeasurement` | Vector only                     |
-| Extended Kalman (EKF / ESKF) | v0.1    | mean, cov                | Gaussian + `Linearize`                             | Yes                             |
+| Kalman (KF / EKF / ESKF)     | v0.1    | mean, cov                | Gaussian + `LinearizeProcess` / `LinearizeMeasurement` | Yes                         |
 | Unscented Kalman (UKF)       | v0.2    | mean, cov                | Gaussian                                             | Yes                             |
 | Information (IF / EIF)       | v0.2    | info vector, info matrix | Gaussian (+ `Linearize` for EIF)                   | Yes                             |
 | Particle (bootstrap, SIR)    | v0.2    | weighted particles       | `SampleProcess` + `Likelihood`                   | ⊞ for noise, ⊟ for statistics |
@@ -148,7 +149,7 @@ v0.1 proves the trait design on the simplest Gaussian filters; v0.3 proves it co
 | Ensemble Kalman (EnKF)       | v0.3    | ensemble                 | `SampleProcess` + `GaussianMeasurement`          | Yes                             |
 | Rao-Blackwellized PF (RBPF)  | v0.3    | particles × Gaussians   | Partitioned model                                    | Yes                             |
 
-**ESKF** is not a separate filter: it is the EKF on a manifold, where δ is the error state.
+**KF, EKF and ESKF are one type**, `gaussian::KalmanFilter`; `Kf<X>` and `Ekf<X>` are aliases of it. The KF is the EKF on a linear model (`LinearProcess` / `LinearMeasurement` supply exact Jacobians), and the ESKF is the EKF on a manifold, where δ is the error state.
 
 **RBPF is the design's acid test.** It should be pure composition — `Rbpf<ParticleFilter<Xn>, Ekf<Xl>>`, each particle carrying a Gaussian filter over the conditionally linear substate. Prototype it during v0.2 even though it ships in v0.3; if the traits can't express it cleanly, they're wrong.
 
@@ -178,6 +179,8 @@ The code alone won't make it the go-to library; FilterPy owes its position large
 ```
 estimate/          core crate (no_std): manifold, model, covariance, filter, filter families
 estimate-derive/   #[derive(Manifold)] for composite states (planned)
+estimate-examples/ worked examples and the shared simulation harness (unpublished)
+xtask/             repository tooling (`cargo xtask doc-lint`)
 docs/              user guide (MkDocs); docs/design.md records design decisions
 mkdocs.yml         docs site config
 ```
@@ -194,7 +197,7 @@ Preview the docs with `uvx --with-requirements docs/requirements.txt mkdocs serv
 
 ## Roadmap
 
-- **v0.1** — traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF, EKF/ESKF
+- **v0.1** — traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF/EKF/ESKF, examples harness *(implemented; examples and docs in progress)*
 - **v0.2** — UKF, information filter, particle filter, histogram filter, delayed fusion
 - **v0.3** — EnKF, RBPF
 

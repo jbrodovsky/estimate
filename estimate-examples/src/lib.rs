@@ -71,8 +71,8 @@ use estimate::FilterError;
 use estimate::gaussian::GaussianReport;
 use estimate::manifold::{Manifold, Tangent};
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel, StateMatrix};
-use estimate::nalgebra::allocator::Allocator;
-use estimate::nalgebra::{Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn, OMatrix, OVector, SymmetricEigen};
+use nalgebra::allocator::Allocator;
+use nalgebra::{Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn, OMatrix, OVector, SymmetricEigen};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
@@ -372,11 +372,9 @@ impl Simulator {
             });
         }
         let standard = zero.map(|_| self.standard_normal());
-        let mut sample = zero.clone_owned();
         if let Some(factor) = Cholesky::new(covariance.clone_owned()) {
             // Positive definite: Σ = L Lᵀ, sample = L z, with Σ used exactly as given.
-            sample.gemv(1.0, &factor.l(), &standard, 0.0);
-            return Ok(sample);
+            return Ok(factor.l() * standard);
         }
         // Semi-definite (a constant-velocity Q, a noise-free state): Σ = V Λ Vᵀ, and
         // sample = V Λ^{1/2} z with negative round-off eigenvalues clamped to 0, so zero-variance
@@ -399,8 +397,8 @@ impl Simulator {
                 .zip(standard.iter())
                 .map(|(value, draw)| value.max(0.0).sqrt() * draw),
         );
-        let mut rotated = DVector::zeros(dimension);
-        rotated.gemv(1.0, &decomposition.eigenvectors, &scaled, 0.0);
+        let rotated = decomposition.eigenvectors * scaled;
+        let mut sample = zero.clone_owned();
         sample
             .iter_mut()
             .zip(rotated.iter())
@@ -1273,7 +1271,7 @@ mod tests {
     /// noise is used exactly (no jitter).
     #[test]
     fn simulated_noise_respects_the_covariance() {
-        use estimate::nalgebra::{Matrix2, Vector2};
+        use nalgebra::{Matrix2, Vector2};
         let mut simulator = Simulator::new(3);
         let singular = Matrix2::new(1.0, 0.0, 0.0, 0.0);
         for _ in 0..100 {
@@ -1297,7 +1295,7 @@ mod tests {
     #[test]
     fn nees_error_is_based_at_the_estimate() {
         use estimate::manifold::so2::So2;
-        use estimate::nalgebra::Matrix1;
+        use nalgebra::Matrix1;
         let estimate = So2::from_radians(3.0);
         let truth = So2::from_radians(-3.0);
         let value = nees(&estimate, &Matrix1::new(1.0), &truth).unwrap();

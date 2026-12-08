@@ -7,9 +7,10 @@ what problem they are solving. States live on manifolds ($\boxplus$ / $\boxminus
 filter code handles vectors, rotations and poses. One API runs from a desktop research notebook to
 a microcontroller.
 
-!!! warning "Status: pre-alpha"
-    The crate is a scaffold and is not published. These pages describe the design and the
-    roadmap; APIs shown here are the target shape and may change.
+!!! warning "Status: v0.1 in progress"
+    Not yet published. Manifolds ($\mathbb{R}^n$, SO(2), SO(3)), the model and filter traits and
+    the Kalman filter (KF/EKF/ESKF) are implemented, and the code on these pages compiles. The
+    worked examples are being written; their pages describe the models until then.
 
 ## The two equations
 
@@ -33,7 +34,7 @@ Each layer depends only on the ones above it:
 |---|---|
 | [Manifolds](concepts/manifolds.md) | Geometry: $\boxplus$ / $\boxminus$ |
 | [Models](concepts/models.md) | What the problem is: $f$, $h$, noise, as capability traits |
-| Covariance | Covariance representations for Gaussian filters |
+| Covariance | Covariance representations for Gaussian filters (`Dense`, Joseph-form update) |
 | [Filters](concepts/filters.md) | How inference is done: belief, predict, update |
 | Families | [Gaussian, particle, discrete](filters/index.md) |
 | Fusion | Delayed and out-of-sequence measurements, around any filter |
