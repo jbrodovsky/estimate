@@ -1804,7 +1804,7 @@ pub mod so3 {
     /// \quad (\theta < \sqrt[4]{\varepsilon})
     /// ```
     fn exp<T: RealField>(phi: &Vector3<T>) -> UnitQuaternion<T> {
-        let theta = phi.norm();
+        let theta = overflow_safe_norm(phi);
         let half: T = nalgebra::convert(0.5);
         let half_theta = theta.clone() * half.clone();
         let k = if theta < small_angle() {
@@ -1816,9 +1816,29 @@ pub mod so3 {
         UnitQuaternion::new_unchecked(Quaternion::new(half_theta.cos(), v.x.clone(), v.y.clone(), v.z.clone()))
     }
 
+    /// $\lVert \phi \rVert$ with the largest component factored out, so the squares cannot overflow
+    /// (or underflow) for any finite $\phi$.
+    fn overflow_safe_norm<T: RealField>(phi: &Vector3<T>) -> T {
+        let scale = phi.amax();
+        if scale == T::zero() || !scale.is_finite() {
+            return phi.norm();
+        }
+        (phi / scale.clone()).norm() * scale
+    }
+
+    /// Whether the first non-zero component of `axis` is negative: the tie-break that makes
+    /// $\operatorname{Log}$ independent of the quaternion's sign at an exact half turn ($w = 0$).
+    fn leading_component_negative<T: RealField>(axis: &Vector3<T>) -> bool {
+        axis.iter()
+            .find(|component| **component != T::zero())
+            .is_some_and(|component| *component < T::zero())
+    }
+
     /// $\operatorname{Log}: SO(3) \to \mathbb{R}^3$, the shortest rotation vector.
     ///
-    /// Flips $q \to -q$ so that $w \ge 0$ (double cover), which gives $\theta \le \pi$. Uses
+    /// Flips $q \to -q$ so that $w \ge 0$ (double cover), which gives $\theta \le \pi$. At an exact
+    /// half turn ($w = 0$), it flips so the first non-zero axis component is positive, so $q$ and
+    /// $-q$ give the same vector. Uses
     /// `atan2` rather than `acos(w)`, which loses precision near $w = 1$.
     ///
     /// ```math
@@ -1829,7 +1849,7 @@ pub mod so3 {
     /// ```
     fn log<T: RealField>(rotation: &UnitQuaternion<T>) -> Vector3<T> {
         let q = rotation.quaternion();
-        let (w, v) = if q.w < T::zero() {
+        let (w, v) = if q.w < T::zero() || (q.w == T::zero() && leading_component_negative(&q.imag())) {
             (-q.w.clone(), -q.imag())
         } else {
             (q.w.clone(), q.imag())
@@ -2001,6 +2021,43 @@ pub mod so3 {
                 )));
                 assert!((half.boxminus(&identity).norm() - PI).abs() < 1e-15);
             }
+        }
+
+        /// At a half turn, $q$ and $-q$ (every component negated) give the same rotation vector.
+        #[test]
+        fn half_turn_is_sign_invariant() {
+            for axis in [
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(0.0, -0.6, 0.8),
+                Vector3::new(-1.0, 0.0, 0.0),
+            ] {
+                let positive = Quaternion::new(0.0, axis.x, axis.y, axis.z);
+                let rotation = So3::<f64, Right>::from_unit_quaternion(UnitQuaternion::new_unchecked(positive));
+                let negated = So3::<f64, Right>::from_unit_quaternion(UnitQuaternion::new_unchecked(-positive));
+                assert_eq!(rotation.rotation_vector(), negated.rotation_vector());
+                assert!((rotation.rotation_vector().norm() - PI).abs() < 1e-15);
+            }
+        }
+
+        /// A finite rotation vector of any length gives a finite rotation: the norm cannot overflow.
+        #[test]
+        fn huge_rotation_vector_stays_finite() {
+            let rotation = So3::<f64, Right>::from_rotation_vector(&Vector3::new(1e200, 0.0, 0.0));
+            assert!(
+                rotation
+                    .unit_quaternion()
+                    .coords
+                    .iter()
+                    .all(|component| component.is_finite())
+            );
+            let stepped = So3::<f64, Left>::identity().boxplus(&Vector3::new(0.0, -1e300, 1e300));
+            assert!(
+                stepped
+                    .unit_quaternion()
+                    .coords
+                    .iter()
+                    .all(|component| component.is_finite())
+            );
         }
 
         /// Left and right differ in general: $\operatorname{Exp}(\delta) \cdot x \ne x \cdot \operatorname{Exp}(\delta)$.
