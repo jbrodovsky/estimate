@@ -19,6 +19,9 @@ minor version bump (0.x) may contain breaking changes.
 - `manifold::so2::So2<T>`: $SO(2)$ stored as a unit complex number, with $\boxminus$ wrapped to
   $(-\pi, \pi]$. Angles cross the API with the unit in the name: `from_radians` / `radians()`
   and `from_degrees` / `degrees()`.
+- `manifold::so3::So3<T, P>`: $SO(3)$ stored as a unit quaternion, with the perturbation side
+  (`Right` body frame, `Left` world frame) as a type parameter, and in-house $\operatorname{Exp}$ /
+  $\operatorname{Log}$ accurate at $\theta \to 0$ and $\theta \to \pi$.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.
