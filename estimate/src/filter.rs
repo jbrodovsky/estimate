@@ -46,7 +46,7 @@
 //!
 //! /// x' = x + w, w ~ N(0, q).
 //! struct RandomWalk {
-//!     q: f64,
+//!     variance: f64,
 //! }
 //! impl ProcessModel<f64> for RandomWalk {
 //!     type Input = ();
@@ -54,7 +54,7 @@
 //!
 //! /// z = x + v, v ~ N(0, r).
 //! struct Direct {
-//!     r: f64,
+//!     variance: f64,
 //! }
 //! impl MeasurementModel<f64> for Direct {
 //!     type Z = f64;
@@ -75,7 +75,7 @@
 //! impl Predict<RandomWalk> for ScalarFilter {
 //!     /// P ← P + Q
 //!     fn predict(&mut self, model: &RandomWalk, _input: &()) -> Result<(), FilterError> {
-//!         self.belief.variance += model.q;
+//!         self.belief.variance += model.variance;
 //!         Ok(())
 //!     }
 //! }
@@ -94,11 +94,11 @@
 //!     /// S = P + R, K = P / S, x ← x + K (z − x), P ← (1 − K) P
 //!     fn update(&mut self, model: &Direct, z: &f64) -> Result<LogLikelihood, FilterError> {
 //!         let Normal { mean, variance } = self.belief;
-//!         let s = variance + model.r;
-//!         let k = variance / s;
+//!         let innovation_variance = variance + model.variance;
+//!         let gain = variance / innovation_variance;
 //!         let innovation = z - mean;
-//!         self.belief = Normal { mean: mean + k * innovation, variance: (1.0 - k) * variance };
-//!         let log_likelihood = -0.5 * (innovation * innovation / s + (2.0 * core::f64::consts::PI * s).ln());
+//!         self.belief = Normal { mean: mean + gain * innovation, variance: (1.0 - gain) * variance };
+//!         let log_likelihood = -0.5 * (innovation * innovation / innovation_variance + (2.0 * core::f64::consts::PI * innovation_variance).ln());
 //!         Ok(LogLikelihood(log_likelihood))
 //!     }
 //! }
@@ -108,7 +108,7 @@
 //! where
 //!     F: Filter<State = f64> + Predict<RandomWalk> + Update<Direct, Report = LogLikelihood>,
 //! {
-//!     let (motion, sensor) = (RandomWalk { q: 0.1 }, Direct { r: 1.0 });
+//!     let (motion, sensor) = (RandomWalk { variance: 0.1 }, Direct { variance: 1.0 });
 //!     let mut total = 0.0;
 //!     for z in measurements {
 //!         filter.predict(&motion, &())?;
@@ -377,7 +377,7 @@ pub trait Update<H: MeasurementModel<Self::State>>: Filter {
     /// # Arguments
     ///
     /// * `model` - The measurement model $p(z_k \mid x_k)$.
-    /// * `z` - The measurement $z_k$.
+    /// * `measurement` - The measurement $z_k$.
     ///
     /// # Returns
     ///
@@ -426,7 +426,7 @@ pub trait Update<H: MeasurementModel<Self::State>>: Filter {
     /// assert_eq!(report.log_marginal_likelihood(), 0.0);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn update(&mut self, model: &H, z: &H::Z) -> Result<Self::Report, FilterError>;
+    fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError>;
 }
 
 /// What every filter reports after an update: the measurement log-likelihood.

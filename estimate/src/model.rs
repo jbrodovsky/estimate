@@ -57,12 +57,12 @@
 //! }
 //!
 //! impl GaussianProcess<Vector2<f64>> for ConstantVelocity {
-//!     fn f(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
+//!     fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
 //!         Vector2::new(state.x + state.y * dt, state.y)
 //!     }
-//!     fn q(&self, _state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> {
-//!         let g = Vector2::new(0.5 * dt * dt, *dt);
-//!         g * g.transpose() * self.acceleration_variance
+//!     fn process_noise(&self, _state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> {
+//!         let noise_gain = Vector2::new(0.5 * dt * dt, *dt);
+//!         noise_gain * noise_gain.transpose() * self.acceleration_variance
 //!     }
 //! }
 //!
@@ -79,10 +79,10 @@
 //! }
 //!
 //! impl GaussianMeasurement<Vector2<f64>> for PositionSensor {
-//!     fn h(&self, state: &Vector2<f64>) -> Vector1<f64> {
+//!     fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
 //!         Vector1::new(state.x)
 //!     }
-//!     fn r(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+//!     fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
 //!         Matrix1::new(self.variance)
 //!     }
 //! }
@@ -91,16 +91,16 @@
 //!
 //! let motion = ConstantVelocity { acceleration_variance: 0.1 };
 //! let state = Vector2::new(0.0, 2.0);
-//! let f = motion.jacobian_f(&state, &0.5)?;
-//! assert!((f - Matrix2::new(1.0, 0.5, 0.0, 1.0)).norm() < 1e-9);
+//! let transition_matrix = motion.transition_jacobian(&state, &0.5)?;
+//! assert!((transition_matrix - Matrix2::new(1.0, 0.5, 0.0, 1.0)).norm() < 1e-9);
 //!
-//! let h = PositionSensor { variance: 1.0 }.jacobian_h(&state)?;
-//! assert!((h - Matrix1x2::new(1.0, 0.0)).norm() < 1e-9);
+//! let observation_matrix = PositionSensor { variance: 1.0 }.observation_jacobian(&state)?;
+//! assert!((observation_matrix - Matrix1x2::new(1.0, 0.0)).norm() < 1e-9);
 //! # Ok::<(), FilterError>(())
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, OMatrix, RealField, U1};
+use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField, U1};
 
 use crate::FilterError;
 use crate::manifold::{Manifold, Tangent};
@@ -170,8 +170,8 @@ pub trait MeasurementModel<X> {
 /// use estimate::model::StateMatrix;
 /// use estimate::nalgebra::{Matrix3, Vector3};
 ///
-/// let q: StateMatrix<Vector3<f64>> = Matrix3::identity();
-/// assert_eq!(q.shape(), (3, 3));
+/// let process_noise: StateMatrix<Vector3<f64>> = Matrix3::identity();
+/// assert_eq!(process_noise.shape(), (3, 3));
 /// ```
 pub type StateMatrix<X> = OMatrix<<X as Manifold>::Scalar, <X as Manifold>::Dim, <X as Manifold>::Dim>;
 
@@ -183,8 +183,8 @@ pub type StateMatrix<X> = OMatrix<<X as Manifold>::Scalar, <X as Manifold>::Dim,
 /// use estimate::model::MeasurementMatrix;
 /// use estimate::nalgebra::{Matrix1x3, Vector1, Vector3};
 ///
-/// let h: MeasurementMatrix<Vector3<f64>, Vector1<f64>> = Matrix1x3::new(1.0, 0.0, 0.0);
-/// assert_eq!(h.shape(), (1, 3));
+/// let observation_matrix: MeasurementMatrix<Vector3<f64>, Vector1<f64>> = Matrix1x3::new(1.0, 0.0, 0.0);
+/// assert_eq!(observation_matrix.shape(), (1, 3));
 /// ```
 pub type MeasurementMatrix<X, Z> = OMatrix<<X as Manifold>::Scalar, <Z as Manifold>::Dim, <X as Manifold>::Dim>;
 
@@ -205,7 +205,7 @@ pub type MeasurementMatrix<X, Z> = OMatrix<<X as Manifold>::Scalar, <Z as Manifo
 ///
 /// /// x' = a x, with Q = σ².
 /// struct Decay {
-///     a: f64,
+///     factor: f64,
 ///     variance: f64,
 /// }
 ///
@@ -214,16 +214,16 @@ pub type MeasurementMatrix<X, Z> = OMatrix<<X as Manifold>::Scalar, <Z as Manifo
 /// }
 ///
 /// impl GaussianProcess<Vector1<f64>> for Decay {
-///     fn f(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
-///         state * self.a
+///     fn transition(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+///         state * self.factor
 ///     }
-///     fn q(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+///     fn process_noise(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
 ///         Matrix1::new(self.variance)
 ///     }
 /// }
 ///
-/// let model = Decay { a: 0.5, variance: 0.1 };
-/// assert_eq!(model.f(&Vector1::new(4.0), &()), Vector1::new(2.0));
+/// let model = Decay { factor: 0.5, variance: 0.1 };
+/// assert_eq!(model.transition(&Vector1::new(4.0), &()), Vector1::new(2.0));
 /// ```
 pub trait GaussianProcess<X: Manifold>: ProcessModel<X>
 where
@@ -250,17 +250,17 @@ where
     /// #     type Input = f64;
     /// # }
     /// # impl GaussianProcess<Vector1<f64>> for Drift {
-    /// #     fn f(&self, state: &Vector1<f64>, dt: &f64) -> Vector1<f64> {
+    /// #     fn transition(&self, state: &Vector1<f64>, dt: &f64) -> Vector1<f64> {
     /// #         state.add_scalar(*dt)
     /// #     }
-    /// #     fn q(&self, _state: &Vector1<f64>, dt: &f64) -> Matrix1<f64> {
+    /// #     fn process_noise(&self, _state: &Vector1<f64>, dt: &f64) -> Matrix1<f64> {
     /// #         Matrix1::new(*dt)
     /// #     }
     /// # }
     /// // x' = x + Δt
-    /// assert_eq!(Drift.f(&Vector1::new(1.0), &0.5), Vector1::new(1.5));
+    /// assert_eq!(Drift.transition(&Vector1::new(1.0), &0.5), Vector1::new(1.5));
     /// ```
-    fn f(&self, state: &X, input: &Self::Input) -> X;
+    fn transition(&self, state: &X, input: &Self::Input) -> X;
 
     /// The process noise covariance $Q(x, u)$ in the tangent space at $f(x, u)$.
     ///
@@ -283,17 +283,17 @@ where
     /// #     type Input = f64;
     /// # }
     /// # impl GaussianProcess<Vector1<f64>> for Drift {
-    /// #     fn f(&self, state: &Vector1<f64>, dt: &f64) -> Vector1<f64> {
+    /// #     fn transition(&self, state: &Vector1<f64>, dt: &f64) -> Vector1<f64> {
     /// #         state.add_scalar(*dt)
     /// #     }
-    /// #     fn q(&self, _state: &Vector1<f64>, dt: &f64) -> Matrix1<f64> {
+    /// #     fn process_noise(&self, _state: &Vector1<f64>, dt: &f64) -> Matrix1<f64> {
     /// #         Matrix1::new(*dt)
     /// #     }
     /// # }
     /// // Q = Δt: variance grows linearly with time.
-    /// assert_eq!(Drift.q(&Vector1::new(1.0), &0.5), Matrix1::new(0.5));
+    /// assert_eq!(Drift.process_noise(&Vector1::new(1.0), &0.5), Matrix1::new(0.5));
     /// ```
-    fn q(&self, state: &X, input: &Self::Input) -> StateMatrix<X>;
+    fn process_noise(&self, state: &X, input: &Self::Input) -> StateMatrix<X>;
 }
 
 /// A measurement with additive Gaussian noise in the tangent space of the measurement.
@@ -322,15 +322,15 @@ where
 /// }
 ///
 /// impl GaussianMeasurement<Vector2<f64>> for Range {
-///     fn h(&self, state: &Vector2<f64>) -> Vector1<f64> {
+///     fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
 ///         Vector1::new(state.norm())
 ///     }
-///     fn r(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+///     fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
 ///         Matrix1::new(self.variance)
 ///     }
 /// }
 ///
-/// assert_eq!(Range { variance: 1.0 }.h(&Vector2::new(3.0, 4.0)), Vector1::new(5.0));
+/// assert_eq!(Range { variance: 1.0 }.observe(&Vector2::new(3.0, 4.0)), Vector1::new(5.0));
 /// ```
 pub trait GaussianMeasurement<X: Manifold>: MeasurementModel<X, Z: Manifold<Scalar = X::Scalar>>
 where
@@ -358,16 +358,16 @@ where
     /// #     type Z = Vector1<f64>;
     /// # }
     /// # impl GaussianMeasurement<Vector2<f64>> for Position {
-    /// #     fn h(&self, state: &Vector2<f64>) -> Vector1<f64> {
+    /// #     fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
     /// #         Vector1::new(state.x)
     /// #     }
-    /// #     fn r(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+    /// #     fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
     /// #         Matrix1::new(0.25)
     /// #     }
     /// # }
-    /// assert_eq!(Position.h(&Vector2::new(3.0, -1.0)), Vector1::new(3.0));
+    /// assert_eq!(Position.observe(&Vector2::new(3.0, -1.0)), Vector1::new(3.0));
     /// ```
-    fn h(&self, state: &X) -> Self::Z;
+    fn observe(&self, state: &X) -> Self::Z;
 
     /// The measurement noise covariance $R(x)$ in the tangent space at $h(x)$.
     ///
@@ -389,16 +389,16 @@ where
     /// #     type Z = Vector1<f64>;
     /// # }
     /// # impl GaussianMeasurement<Vector2<f64>> for Position {
-    /// #     fn h(&self, state: &Vector2<f64>) -> Vector1<f64> {
+    /// #     fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
     /// #         Vector1::new(state.x)
     /// #     }
-    /// #     fn r(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+    /// #     fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
     /// #         Matrix1::new(0.25)
     /// #     }
     /// # }
-    /// assert_eq!(Position.r(&Vector2::zeros()), Matrix1::new(0.25));
+    /// assert_eq!(Position.measurement_noise(&Vector2::zeros()), Matrix1::new(0.25));
     /// ```
-    fn r(&self, state: &X) -> StateMatrix<Self::Z>;
+    fn measurement_noise(&self, state: &X) -> StateMatrix<Self::Z>;
 }
 
 /// A [`GaussianProcess`] that can be linearized: provides the Jacobian $F$.
@@ -410,7 +410,7 @@ where
 /// ```
 ///
 /// An empty `impl` uses central finite differences (see
-/// [`jacobian_f`](LinearizeProcess::jacobian_f)); implement the method to supply an analytic
+/// [`transition_jacobian`](LinearizeProcess::transition_jacobian)); implement the method to supply an analytic
 /// Jacobian instead.
 ///
 /// # Examples
@@ -423,28 +423,28 @@ where
 /// use estimate::nalgebra::{Matrix1, Vector1};
 ///
 /// struct Decay {
-///     a: f64,
+///     factor: f64,
 /// }
 /// # impl ProcessModel<Vector1<f64>> for Decay {
 /// #     type Input = ();
 /// # }
 /// # impl GaussianProcess<Vector1<f64>> for Decay {
-/// #     fn f(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
-/// #         state * self.a
+/// #     fn transition(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+/// #         state * self.factor
 /// #     }
-/// #     fn q(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+/// #     fn process_noise(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
 /// #         Matrix1::new(0.1)
 /// #     }
 /// # }
 ///
 /// impl LinearizeProcess<Vector1<f64>> for Decay {
 ///     /// F = a
-///     fn jacobian_f(&self, _state: &Vector1<f64>, _input: &()) -> Result<Matrix1<f64>, FilterError> {
-///         Ok(Matrix1::new(self.a))
+///     fn transition_jacobian(&self, _state: &Vector1<f64>, _input: &()) -> Result<Matrix1<f64>, FilterError> {
+///         Ok(Matrix1::new(self.factor))
 ///     }
 /// }
 ///
-/// assert_eq!(Decay { a: 0.5 }.jacobian_f(&Vector1::new(2.0), &())?, Matrix1::new(0.5));
+/// assert_eq!(Decay { factor: 0.5 }.transition_jacobian(&Vector1::new(2.0), &())?, Matrix1::new(0.5));
 /// # Ok::<(), FilterError>(())
 /// ```
 pub trait LinearizeProcess<X: Manifold>: GaussianProcess<X>
@@ -497,10 +497,10 @@ where
     /// #     type Input = f64;
     /// # }
     /// impl GaussianProcess<Vector2<f64>> for Pendulum {
-    ///     fn f(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
+    ///     fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
     ///         Vector2::new(state.x + state.y * dt, state.y - state.x.sin() * dt)
     ///     }
-    ///     fn q(&self, _state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> {
+    ///     fn process_noise(&self, _state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> {
     ///         Matrix2::identity() * *dt
     ///     }
     /// }
@@ -508,11 +508,11 @@ where
     ///
     /// let (state, dt) = (Vector2::new(0.3_f64, 1.0), 0.1);
     /// let analytic = Matrix2::new(1.0, dt, -state.x.cos() * dt, 1.0);
-    /// assert!((Pendulum.jacobian_f(&state, &dt)? - analytic).norm() < 1e-9);
+    /// assert!((Pendulum.transition_jacobian(&state, &dt)? - analytic).norm() < 1e-9);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn jacobian_f(&self, state: &X, input: &Self::Input) -> Result<StateMatrix<X>, FilterError> {
-        central_difference(state, |x| self.f(x, input))
+    fn transition_jacobian(&self, state: &X, input: &Self::Input) -> Result<StateMatrix<X>, FilterError> {
+        central_difference(state, |state| self.transition(state, input))
     }
 }
 
@@ -525,7 +525,7 @@ where
 /// ```
 ///
 /// An empty `impl` uses central finite differences (see
-/// [`jacobian_h`](LinearizeMeasurement::jacobian_h)); implement the method to supply an analytic
+/// [`observation_jacobian`](LinearizeMeasurement::observation_jacobian)); implement the method to supply an analytic
 /// Jacobian instead.
 ///
 /// # Examples
@@ -541,18 +541,18 @@ where
 /// #     type Z = Vector1<f64>;
 /// # }
 /// impl GaussianMeasurement<Vector2<f64>> for Range {
-///     fn h(&self, state: &Vector2<f64>) -> Vector1<f64> {
+///     fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
 ///         Vector1::new(state.norm())
 ///     }
-///     fn r(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+///     fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
 ///         Matrix1::new(1.0)
 ///     }
 /// }
 /// impl LinearizeMeasurement<Vector2<f64>> for Range {}
 ///
 /// // H = xᵀ / ‖x‖
-/// let h = Range.jacobian_h(&Vector2::new(3.0, 4.0))?;
-/// assert!((h - Matrix1x2::new(0.6, 0.8)).norm() < 1e-9);
+/// let observation_matrix = Range.observation_jacobian(&Vector2::new(3.0, 4.0))?;
+/// assert!((observation_matrix - Matrix1x2::new(0.6, 0.8)).norm() < 1e-9);
 /// # Ok::<(), FilterError>(())
 /// ```
 pub trait LinearizeMeasurement<X: Manifold>: GaussianMeasurement<X>
@@ -574,7 +574,7 @@ where
     /// \qquad \epsilon = \sqrt[3]{\varepsilon}
     /// ```
     ///
-    /// The step and its limits are as for [`LinearizeProcess::jacobian_f`]. The default costs
+    /// The step and its limits are as for [`LinearizeProcess::transition_jacobian`]. The default costs
     /// $2n + 1$ calls to $h$.
     ///
     /// # Arguments
@@ -603,21 +603,337 @@ where
     /// #     type Z = Vector1<f64>;
     /// # }
     /// impl GaussianMeasurement<Vector2<f64>> for Product {
-    ///     fn h(&self, state: &Vector2<f64>) -> Vector1<f64> {
+    ///     fn observe(&self, state: &Vector2<f64>) -> Vector1<f64> {
     ///         Vector1::new(state.x * state.y)
     ///     }
-    ///     fn r(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
+    ///     fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix1<f64> {
     ///         Matrix1::new(1.0)
     ///     }
     /// }
     /// impl LinearizeMeasurement<Vector2<f64>> for Product {}
     ///
-    /// let h = Product.jacobian_h(&Vector2::new(2.0, 3.0))?;
-    /// assert!((h - Matrix1x2::new(3.0, 2.0)).norm() < 1e-9);
+    /// let observation_matrix = Product.observation_jacobian(&Vector2::new(2.0, 3.0))?;
+    /// assert!((observation_matrix - Matrix1x2::new(3.0, 2.0)).norm() < 1e-9);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn jacobian_h(&self, state: &X) -> Result<MeasurementMatrix<X, Self::Z>, FilterError> {
-        central_difference(state, |x| self.h(x))
+    fn observation_jacobian(&self, state: &X) -> Result<MeasurementMatrix<X, Self::Z>, FilterError> {
+        central_difference(state, |state| self.observe(state))
+    }
+}
+
+/// A linear-Gaussian process on $\mathbb{R}^n$: $x' = F x + B u + w$.
+///
+/// ```math
+/// f(x, u) = F x + B u, \qquad Q(x, u) = Q, \qquad
+/// \frac{\partial f}{\partial \delta} = F
+/// ```
+///
+/// The common case of the KF, ready-made: it implements [`GaussianProcess`] and
+/// [`LinearizeProcess`] with the exact $F$, so a Kalman filter on it is the textbook KF. The input
+/// $u$ is an $\mathbb{R}^p$ vector; use `U0` (`p = 0`) for a model with no input.
+///
+/// # Dimensions
+///
+/// The shapes are checked once, in [`new`](LinearProcess::new). With `Dyn` dimensions, an input
+/// $u$ of the wrong length cannot be reported through the infallible $f$; it makes $f$ return
+/// NaN, which the filter reports as [`FilterError::NonFinite`] instead of panicking.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::{GaussianProcess, LinearProcess};
+/// use estimate::nalgebra::{Matrix2, Matrix2x1, Vector1, Vector2};
+///
+/// // Constant velocity with an acceleration input, Δt = 1.
+/// let dt = 1.0;
+/// let model = LinearProcess::new(
+///     Matrix2::new(1.0, dt, 0.0, 1.0),
+///     Matrix2x1::new(0.5 * dt * dt, dt),
+///     Matrix2::identity() * 0.01,
+/// )?;
+/// let next = model.transition(&Vector2::new(0.0, 1.0), &Vector1::new(2.0));
+/// assert_eq!(next, Vector2::new(2.0, 3.0));
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearProcess<T: RealField, N: Dim, U: Dim>
+where
+    DefaultAllocator: Allocator<N, N> + Allocator<N, U>,
+{
+    /// $F$, $n \times n$.
+    transition_matrix: OMatrix<T, N, N>,
+    /// $B$, $n \times p$.
+    input_matrix: OMatrix<T, N, U>,
+    /// $Q$, $n \times n$.
+    process_noise: OMatrix<T, N, N>,
+}
+
+impl<T: RealField, N: Dim, U: Dim> LinearProcess<T, N, U>
+where
+    DefaultAllocator: Allocator<N, N> + Allocator<N, U>,
+{
+    /// A linear process from its matrices.
+    ///
+    /// # Arguments
+    ///
+    /// * `transition_matrix` - The transition matrix $F$, $n \times n$.
+    /// * `input_matrix` - The input matrix $B$, $n \times p$.
+    /// * `process_noise` - The process noise covariance $Q$, $n \times n$.
+    ///
+    /// # Returns
+    ///
+    /// The model $x' = F x + B u + w$, $w \sim \mathcal{N}(0, Q)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if the shapes do not agree (only possible with `Dyn`),
+    /// and [`FilterError::NonFinite`] if any entry is a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::model::LinearProcess;
+    /// use estimate::nalgebra::{Matrix1, SMatrix};
+    ///
+    /// // A random walk with no input.
+    /// let walk = LinearProcess::new(Matrix1::new(1.0), SMatrix::<f64, 1, 0>::zeros(), Matrix1::new(0.1))?;
+    /// assert_eq!(walk.transition_matrix(), &Matrix1::new(1.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(
+        transition_matrix: OMatrix<T, N, N>,
+        input_matrix: OMatrix<T, N, U>,
+        process_noise: OMatrix<T, N, N>,
+    ) -> Result<Self, FilterError> {
+        let state_dim = transition_matrix.nrows();
+        check_dims(transition_matrix.ncols(), state_dim)?;
+        check_dims(input_matrix.nrows(), state_dim)?;
+        check_dims(process_noise.nrows(), state_dim)?;
+        check_dims(process_noise.ncols(), state_dim)?;
+        check_finite(
+            transition_matrix
+                .iter()
+                .chain(input_matrix.iter())
+                .chain(process_noise.iter()),
+        )?;
+        Ok(Self {
+            transition_matrix,
+            input_matrix,
+            process_noise,
+        })
+    }
+
+    /// The transition matrix $F$.
+    ///
+    /// # Returns
+    ///
+    /// $F$, $n \times n$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::model::LinearProcess;
+    /// # use estimate::nalgebra::{Matrix1, SMatrix};
+    /// let walk = LinearProcess::new(Matrix1::new(0.9), SMatrix::<f64, 1, 0>::zeros(), Matrix1::new(0.1))?;
+    /// assert_eq!(walk.transition_matrix(), &Matrix1::new(0.9));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn transition_matrix(&self) -> &OMatrix<T, N, N> {
+        &self.transition_matrix
+    }
+}
+
+impl<T: RealField, N: Dim, U: Dim> ProcessModel<OVector<T, N>> for LinearProcess<T, N, U>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<N, U> + Allocator<U>,
+{
+    type Input = OVector<T, U>;
+}
+
+impl<T: RealField, N: Dim, U: Dim> GaussianProcess<OVector<T, N>> for LinearProcess<T, N, U>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<N, U> + Allocator<U>,
+{
+    /// $f(x, u) = F x + B u$, or NaN if a `Dyn` shape does not match.
+    fn transition(&self, state: &OVector<T, N>, input: &OVector<T, U>) -> OVector<T, N> {
+        if state.nrows() == self.transition_matrix.ncols() && input.nrows() == self.input_matrix.ncols() {
+            &self.transition_matrix * state + &self.input_matrix * input
+        } else {
+            state.map(|_| nalgebra::convert(f64::NAN))
+        }
+    }
+    /// $Q$.
+    fn process_noise(&self, _state: &OVector<T, N>, _input: &OVector<T, U>) -> OMatrix<T, N, N> {
+        self.process_noise.clone()
+    }
+}
+
+impl<T: RealField, N: Dim, U: Dim> LinearizeProcess<OVector<T, N>> for LinearProcess<T, N, U>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<N, U> + Allocator<U>,
+{
+    /// $F$, exactly.
+    fn transition_jacobian(
+        &self,
+        _state: &OVector<T, N>,
+        _input: &OVector<T, U>,
+    ) -> Result<OMatrix<T, N, N>, FilterError> {
+        Ok(self.transition_matrix.clone())
+    }
+}
+
+/// A linear-Gaussian measurement of $\mathbb{R}^n$: $z = H x + v$.
+///
+/// ```math
+/// h(x) = H x, \qquad R(x) = R, \qquad \frac{\partial h}{\partial \delta} = H
+/// ```
+///
+/// Implements [`GaussianMeasurement`] and [`LinearizeMeasurement`] with the exact $H$. A
+/// `Dyn` state of the wrong length makes $h$ return NaN, which the filter reports as
+/// [`FilterError::NonFinite`].
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::{GaussianMeasurement, LinearMeasurement};
+/// use estimate::nalgebra::{Matrix1, Matrix1x2, Vector1, Vector2};
+///
+/// // Measure position out of (position, velocity).
+/// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.25))?;
+/// assert_eq!(sensor.observe(&Vector2::new(3.0, -1.0)), Vector1::new(3.0));
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearMeasurement<T: RealField, M: Dim, N: Dim>
+where
+    DefaultAllocator: Allocator<M, N> + Allocator<M, M>,
+{
+    /// $H$, $m \times n$.
+    observation_matrix: OMatrix<T, M, N>,
+    /// $R$, $m \times m$.
+    measurement_noise: OMatrix<T, M, M>,
+}
+
+impl<T: RealField, M: Dim, N: Dim> LinearMeasurement<T, M, N>
+where
+    DefaultAllocator: Allocator<M, N> + Allocator<M, M>,
+{
+    /// A linear measurement from its matrices.
+    ///
+    /// # Arguments
+    ///
+    /// * `observation_matrix` - The measurement matrix $H$, $m \times n$.
+    /// * `measurement_noise` - The measurement noise covariance $R$, $m \times m$.
+    ///
+    /// # Returns
+    ///
+    /// The model $z = H x + v$, $v \sim \mathcal{N}(0, R)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if $R$ is not $m \times m$ (only possible with `Dyn`),
+    /// and [`FilterError::NonFinite`] if any entry is a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::model::LinearMeasurement;
+    /// use estimate::nalgebra::{Matrix1, Matrix1x2};
+    ///
+    /// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(f64::NAN));
+    /// assert_eq!(sensor, Err(FilterError::NonFinite));
+    /// ```
+    pub fn new(observation_matrix: OMatrix<T, M, N>, measurement_noise: OMatrix<T, M, M>) -> Result<Self, FilterError> {
+        let measurement_dim = observation_matrix.nrows();
+        check_dims(measurement_noise.nrows(), measurement_dim)?;
+        check_dims(measurement_noise.ncols(), measurement_dim)?;
+        check_finite(observation_matrix.iter().chain(measurement_noise.iter()))?;
+        Ok(Self {
+            observation_matrix,
+            measurement_noise,
+        })
+    }
+
+    /// The measurement matrix $H$.
+    ///
+    /// # Returns
+    ///
+    /// $H$, $m \times n$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, Matrix1x2};
+    /// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.25))?;
+    /// assert_eq!(sensor.observation_matrix(), &Matrix1x2::new(1.0, 0.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn observation_matrix(&self) -> &OMatrix<T, M, N> {
+        &self.observation_matrix
+    }
+}
+
+impl<T: RealField, M: Dim, N: Dim> MeasurementModel<OVector<T, N>> for LinearMeasurement<T, M, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, N> + Allocator<M, M>,
+{
+    type Z = OVector<T, M>;
+}
+
+impl<T: RealField, M: Dim, N: Dim> GaussianMeasurement<OVector<T, N>> for LinearMeasurement<T, M, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, N> + Allocator<M, M>,
+{
+    /// $h(x) = H x$, or NaN if a `Dyn` shape does not match.
+    fn observe(&self, state: &OVector<T, N>) -> OVector<T, M> {
+        if state.nrows() == self.observation_matrix.ncols() {
+            &self.observation_matrix * state
+        } else {
+            OVector::<T, M>::from_element_generic(
+                self.observation_matrix.shape_generic().0,
+                nalgebra::U1,
+                nalgebra::convert(f64::NAN),
+            )
+        }
+    }
+    /// $R$.
+    fn measurement_noise(&self, _state: &OVector<T, N>) -> OMatrix<T, M, M> {
+        self.measurement_noise.clone()
+    }
+}
+
+impl<T: RealField, M: Dim, N: Dim> LinearizeMeasurement<OVector<T, N>> for LinearMeasurement<T, M, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, N> + Allocator<M, M>,
+{
+    /// $H$, exactly.
+    fn observation_jacobian(&self, _state: &OVector<T, N>) -> Result<OMatrix<T, M, N>, FilterError> {
+        Ok(self.observation_matrix.clone())
+    }
+}
+
+/// `Ok` if a `Dyn` size matches the expected one.
+const fn check_dims(found: usize, expected: usize) -> Result<(), FilterError> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(FilterError::DimensionMismatch { expected, found })
+    }
+}
+
+/// `Ok` if every value is finite.
+fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Result<(), FilterError> {
+    if values.all(T::is_finite) {
+        Ok(())
+    } else {
+        Err(FilterError::NonFinite)
     }
 }
 
@@ -633,7 +949,10 @@ where
 ///
 /// The dimensions come from $x \boxminus x$ and $g(x) \boxminus g(x)$, so a `Dyn` manifold needs
 /// no size conversion (and so no panic path).
-fn central_difference<T, X, Y, G>(state: &X, g: G) -> Result<OMatrix<T, Y::Dim, X::Dim>, FilterError>
+pub(crate) fn central_difference<T, X, Y, G>(
+    state: &X,
+    noise_gain: G,
+) -> Result<OMatrix<T, Y::Dim, X::Dim>, FilterError>
 where
     T: RealField,
     X: Manifold<Scalar = T>,
@@ -643,20 +962,21 @@ where
 {
     let epsilon = T::default_epsilon().cbrt();
     let two_epsilon = epsilon.clone() + epsilon.clone();
-    let nominal = g(state);
-    let zero_x: Tangent<X> = state.boxminus(state);
-    let zero_y: Tangent<Y> = nominal.boxminus(&nominal);
-    let (n, _) = zero_x.shape_generic();
-    let (m, _) = zero_y.shape_generic();
-    if !zero_y.iter().all(T::is_finite) {
+    let nominal = noise_gain(state);
+    let zero_state: Tangent<X> = state.boxminus(state);
+    let zero_output: Tangent<Y> = nominal.boxminus(&nominal);
+    let (state_dim, _) = zero_state.shape_generic();
+    let (measurement_dim, _) = zero_output.shape_generic();
+    if !zero_output.iter().all(T::is_finite) {
         return Err(FilterError::NonFinite);
     }
-    let mut jacobian = OMatrix::<T, Y::Dim, X::Dim>::zeros_generic(m, n);
+    let mut jacobian = OMatrix::<T, Y::Dim, X::Dim>::zeros_generic(measurement_dim, state_dim);
     for (j, mut column) in jacobian.column_iter_mut().enumerate() {
         // ε e_j
-        let step = Tangent::<X>::from_fn_generic(n, U1, |i, _| if i == j { epsilon.clone() } else { T::zero() });
-        let forward = g(&state.boxplus(&step)).boxminus(&nominal);
-        let backward = g(&state.boxplus(&(-step))).boxminus(&nominal);
+        let step =
+            Tangent::<X>::from_fn_generic(state_dim, U1, |i, _| if i == j { epsilon.clone() } else { T::zero() });
+        let forward = noise_gain(&state.boxplus(&step)).boxminus(&nominal);
+        let backward = noise_gain(&state.boxplus(&(-step))).boxminus(&nominal);
         let derivative = (forward - backward) / two_epsilon.clone();
         if !derivative.iter().all(T::is_finite) {
             return Err(FilterError::NonFinite);
@@ -688,10 +1008,10 @@ mod tests {
     }
 
     impl GaussianProcess<Vector2<f64>> for Nonlinear {
-        fn f(&self, x: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
-            Vector2::new(x.x + x.y.sin() * dt, x.x * x.y)
+        fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
+            Vector2::new(state.x + state.y.sin() * dt, state.x * state.y)
         }
-        fn q(&self, _x: &Vector2<f64>, _dt: &f64) -> Matrix2<f64> {
+        fn process_noise(&self, _x: &Vector2<f64>, _dt: &f64) -> Matrix2<f64> {
             Matrix2::identity()
         }
     }
@@ -701,10 +1021,10 @@ mod tests {
     proptest! {
         #[test]
         fn euclidean_fd_matches_analytic(x0 in -3.0..3.0_f64, x1 in -3.0..3.0_f64, dt in 0.0..1.0_f64) {
-            let x = Vector2::new(x0, x1);
+            let state = Vector2::new(x0, x1);
             let analytic = Matrix2::new(1.0, x1.cos() * dt, x1, x0);
-            let fd = Nonlinear.jacobian_f(&x, &dt)?;
-            prop_assert!((fd - analytic).norm() < 1e-8, "{fd} vs {analytic}");
+            let finite_difference = Nonlinear.transition_jacobian(&state, &dt)?;
+            prop_assert!((finite_difference - analytic).norm() < 1e-8, "{finite_difference} vs {analytic}");
         }
 
         /// On $SO(3)$ with right perturbation: $f(R) = R \operatorname{Exp}(\omega \Delta t)$ has
@@ -719,14 +1039,14 @@ mod tests {
             let omega = Vector3::from(omega);
             let dt = 0.1;
             let rotation = So3::<f64, Right>::from_rotation_vector(&(omega * dt));
-            let analytic_f = rotation.unit_quaternion().to_rotation_matrix().matrix().transpose();
-            let fd_f = Gyro.jacobian_f(&attitude, &(omega, dt))?;
-            prop_assert!((fd_f - analytic_f).norm() < 1e-8, "{fd_f} vs {analytic_f}");
+            let analytic_transition = rotation.unit_quaternion().to_rotation_matrix().matrix().transpose();
+            let finite_difference_f = Gyro.transition_jacobian(&attitude, &(omega, dt))?;
+            prop_assert!((finite_difference_f - analytic_transition).norm() < 1e-8, "{finite_difference_f} vs {analytic_transition}");
 
             let g_body = attitude.unit_quaternion().inverse() * GRAVITY;
-            let analytic_h = g_body.cross_matrix();
-            let fd_h = Accelerometer.jacobian_h(&attitude)?;
-            prop_assert!((fd_h - analytic_h).norm() < 1e-7, "{fd_h} vs {analytic_h}");
+            let analytic_observation = g_body.cross_matrix();
+            let finite_difference_h = Accelerometer.observation_jacobian(&attitude)?;
+            prop_assert!((finite_difference_h - analytic_observation).norm() < 1e-7, "{finite_difference_h} vs {analytic_observation}");
         }
     }
 
@@ -740,10 +1060,10 @@ mod tests {
     }
 
     impl GaussianProcess<So3<f64, Right>> for Gyro {
-        fn f(&self, x: &So3<f64, Right>, (omega, dt): &(Vector3<f64>, f64)) -> So3<f64, Right> {
-            x.boxplus(&(omega * *dt))
+        fn transition(&self, state: &So3<f64, Right>, (omega, dt): &(Vector3<f64>, f64)) -> So3<f64, Right> {
+            state.boxplus(&(omega * *dt))
         }
-        fn q(&self, _x: &So3<f64, Right>, _input: &(Vector3<f64>, f64)) -> Matrix3<f64> {
+        fn process_noise(&self, _x: &So3<f64, Right>, _input: &(Vector3<f64>, f64)) -> Matrix3<f64> {
             Matrix3::identity()
         }
     }
@@ -758,10 +1078,10 @@ mod tests {
     }
 
     impl GaussianMeasurement<So3<f64, Right>> for Accelerometer {
-        fn h(&self, x: &So3<f64, Right>) -> Vector3<f64> {
-            x.unit_quaternion().inverse() * GRAVITY
+        fn observe(&self, state: &So3<f64, Right>) -> Vector3<f64> {
+            state.unit_quaternion().inverse() * GRAVITY
         }
-        fn r(&self, _x: &So3<f64, Right>) -> Matrix3<f64> {
+        fn measurement_noise(&self, _x: &So3<f64, Right>) -> Matrix3<f64> {
             Matrix3::identity()
         }
     }
@@ -776,10 +1096,10 @@ mod tests {
     }
 
     impl GaussianProcess<Vector1<f64>> for Broken {
-        fn f(&self, x: &Vector1<f64>, _input: &()) -> Vector1<f64> {
-            Vector1::new((1.0 - x.x).sqrt())
+        fn transition(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+            Vector1::new((1.0 - state.x).sqrt())
         }
-        fn q(&self, _x: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+        fn process_noise(&self, _x: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
             Matrix1::identity()
         }
     }
@@ -791,10 +1111,10 @@ mod tests {
     }
 
     impl GaussianMeasurement<Vector1<f64>> for Broken {
-        fn h(&self, x: &Vector1<f64>) -> Vector1<f64> {
-            Vector1::new(x.x.ln())
+        fn observe(&self, state: &Vector1<f64>) -> Vector1<f64> {
+            Vector1::new(state.x.ln())
         }
-        fn r(&self, _x: &Vector1<f64>) -> Matrix1<f64> {
+        fn measurement_noise(&self, _x: &Vector1<f64>) -> Matrix1<f64> {
             Matrix1::identity()
         }
     }
@@ -804,10 +1124,19 @@ mod tests {
     #[test]
     fn nan_model_is_an_error_not_a_nan_jacobian() {
         // NaN at the nominal point, and NaN only on one side of the stencil.
-        assert_eq!(Broken.jacobian_f(&Vector1::new(2.0), &()), Err(FilterError::NonFinite));
-        assert_eq!(Broken.jacobian_f(&Vector1::new(1.0), &()), Err(FilterError::NonFinite));
-        assert_eq!(Broken.jacobian_h(&Vector1::new(0.0)), Err(FilterError::NonFinite));
-        assert!(Broken.jacobian_f(&Vector1::new(0.0), &()).is_ok());
+        assert_eq!(
+            Broken.transition_jacobian(&Vector1::new(2.0), &()),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(
+            Broken.transition_jacobian(&Vector1::new(1.0), &()),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(
+            Broken.observation_jacobian(&Vector1::new(0.0)),
+            Err(FilterError::NonFinite)
+        );
+        assert!(Broken.transition_jacobian(&Vector1::new(0.0), &()).is_ok());
     }
 
     /// Wrapping on the measurement manifold: near $\pm\pi$ a bearing's Jacobian is still the
@@ -822,21 +1151,24 @@ mod tests {
             type Z = So2<f64>;
         }
         impl GaussianMeasurement<Vector2<f64>> for Bearing {
-            fn h(&self, p: &Vector2<f64>) -> So2<f64> {
-                So2::from_angle(p.y.atan2(p.x))
+            fn observe(&self, position: &Vector2<f64>) -> So2<f64> {
+                So2::from_angle(position.y.atan2(position.x))
             }
-            fn r(&self, _p: &Vector2<f64>) -> Matrix1<f64> {
+            fn measurement_noise(&self, _p: &Vector2<f64>) -> Matrix1<f64> {
                 Matrix1::identity()
             }
         }
         impl LinearizeMeasurement<Vector2<f64>> for Bearing {}
 
         // On the negative x axis the bearing is ±π: a raw difference would jump by 2π.
-        let p = Vector2::new(-2.0, 0.0);
-        let h = Bearing.jacobian_h(&p).unwrap();
-        let analytic = nalgebra::Matrix1x2::new(-p.y, p.x) / p.norm_squared();
-        assert!((h - analytic).norm() < 1e-8, "{h} vs {analytic}");
-        assert!((Bearing.h(&p).angle() - PI).abs() < 1e-12);
+        let position = Vector2::new(-2.0, 0.0);
+        let observation_matrix = Bearing.observation_jacobian(&position).unwrap();
+        let analytic = nalgebra::Matrix1x2::new(-position.y, position.x) / position.norm_squared();
+        assert!(
+            (observation_matrix - analytic).norm() < 1e-8,
+            "{observation_matrix} vs {analytic}"
+        );
+        assert!((Bearing.observe(&position).angle() - PI).abs() < 1e-12);
     }
 
     #[cfg(feature = "alloc")]
@@ -849,16 +1181,18 @@ mod tests {
             type Input = ();
         }
         impl GaussianProcess<DVector<f64>> for Scale {
-            fn f(&self, x: &DVector<f64>, _input: &()) -> DVector<f64> {
-                x * 2.0
+            fn transition(&self, state: &DVector<f64>, _input: &()) -> DVector<f64> {
+                state * 2.0
             }
-            fn q(&self, x: &DVector<f64>, _input: &()) -> DMatrix<f64> {
-                DMatrix::identity(x.len(), x.len())
+            fn process_noise(&self, state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
+                DMatrix::identity(state.len(), state.len())
             }
         }
         impl LinearizeProcess<DVector<f64>> for Scale {}
 
-        let f = Scale.jacobian_f(&DVector::from_vec(vec![1.0, 2.0, 3.0]), &()).unwrap();
-        assert!((f - DMatrix::identity(3, 3) * 2.0).norm() < 1e-9);
+        let transition_matrix = Scale
+            .transition_jacobian(&DVector::from_vec(vec![1.0, 2.0, 3.0]), &())
+            .unwrap();
+        assert!((transition_matrix - DMatrix::identity(3, 3) * 2.0).norm() < 1e-9);
     }
 }

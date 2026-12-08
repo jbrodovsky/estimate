@@ -12,13 +12,14 @@ SO(2) wraps correctly.
 ```rust
 impl ProcessModel<Vector2<f64>> for ConstantVelocity { type Input = f64; } // Δt
 impl GaussianProcess<Vector2<f64>> for ConstantVelocity {
-    fn f(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> { /* x' = [p + v Δt, v] */ }
-    fn q(&self, state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> { /* Q(Δt) */ }
+    fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> { /* x' = [p + v Δt, v] */ }
+    fn process_noise(&self, state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> { /* Q(Δt) */ }
 }
 impl LinearizeProcess<Vector2<f64>> for ConstantVelocity {} // finite-difference F
 ```
 
-$f$, $h$, $Q$ and $R$ return plain values; filters check them for NaN and $\pm\infty$. Only
+`transition` ($f$), `observe` ($h$), `process_noise` ($Q$) and `measurement_noise` ($R$) return
+plain values; filters check them for NaN and $\pm\infty$. Only
 linearization returns `Result`, so a model that breaks at the evaluation points is reported as
 `FilterError::NonFinite` rather than producing a NaN Jacobian.
 
@@ -42,5 +43,5 @@ $$
 
 The linearization traits default to central finite differences of this definition, with an
 absolute tangent step $\epsilon = \varepsilon^{1/3}$ ($6 \times 10^{-6}$ in `f64`). Override
-`jacobian_f` / `jacobian_h` to supply an analytic Jacobian, which you should do for states whose
+`transition_jacobian` ($F$) / `observation_jacobian` ($H$) to supply an analytic Jacobian, which you should do for states whose
 tangent coordinates are far from order one.

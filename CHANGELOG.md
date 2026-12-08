@@ -31,6 +31,9 @@ minor version bump (0.x) may contain breaking changes.
   central-finite-difference Jacobian taken through $\boxplus$ / $\boxminus$.
 - Filter traits `Predict<P>`, `Update<H>` and `UpdateReport` (`log_marginal_likelihood`), with
   the unchanged-on-error contract, and `gaussian::GaussianReport` (innovation, $S$, NIS).
+- `gaussian::KalmanFilter`: the KF, EKF and ESKF as one type, with aliases `Kf`, `Ekf` and
+  `EkfDyn`, an opt-in covariance reset, and `model::LinearProcess` / `LinearMeasurement` for the
+  linear case.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.

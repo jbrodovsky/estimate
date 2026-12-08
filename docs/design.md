@@ -44,13 +44,15 @@ decisions that shape the code.
     `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
 
 11. **Model traits:** `ProcessModel<X> { Input }` and `MeasurementModel<X> { Z }` put no bound on
-    `X` (histogram states are not manifolds). `GaussianProcess<X: Manifold>` gives `f`, `q`;
-    `GaussianMeasurement<X: Manifold>` requires `Z: Manifold<Scalar = X::Scalar>` and gives `h`,
-    `r`, so the innovation is $z \boxminus h(x)$. `f`, `h`, `q`, `r` are infallible (plain math;
-    filters check outputs for non-finite values). `LinearizeProcess::jacobian_f` and
-    `LinearizeMeasurement::jacobian_h` return `Result` and default to central differences with an
-    absolute step $\varepsilon^{1/3}$; the dimensions come from $x \boxminus x$, so `Dyn` needs
-    no size conversion. Method names follow the symbols ($f$, $h$, $Q$, $R$).
+    `X` (histogram states are not manifolds). `GaussianProcess<X: Manifold>` gives
+    `transition` ($f$) and `process_noise` ($Q$); `GaussianMeasurement<X: Manifold>` requires
+    `Z: Manifold<Scalar = X::Scalar>` and gives `observe` ($h$) and `measurement_noise` ($R$), so
+    the innovation is $z \boxminus h(x)$. These are infallible (plain math; filters check outputs
+    for non-finite values). `LinearizeProcess::transition_jacobian` ($F$) and
+    `LinearizeMeasurement::observation_jacobian` ($H$) return `Result` and default to central
+    differences with an absolute step $\varepsilon^{1/3}$; the dimensions come from
+    $x \boxminus x$, so `Dyn` needs no size conversion. Names describe the quantity, not the
+    symbol (James, 2026-12-08); docs give the symbol alongside.
 
 12. **Filter traits:** `Predict<P: ProcessModel<Self::State>>` and
     `Update<H: MeasurementModel<Self::State>>` on top of `Filter`, static dispatch only, with
@@ -69,6 +71,17 @@ decisions that shape the code.
       implements `Predict<P>`/`Update<H>` wherever `F` does, forwarding; an out-of-sequence
       update restores the snapshot before $t$, applies it, and re-predicts. It relies on the
       unchanged-on-`Err` contract so a failed replay can restore the pre-replay filter.
+
+13. **One Kalman filter:** `gaussian::KalmanFilter<X, C>` is the KF, EKF and ESKF. `Kf<X>` and
+    `Ekf<X>` are aliases of it with `C = Dense`, and `EkfDyn = Ekf<DVector<f64>>` (alloc). There is
+    no linear-only code path: `model::LinearProcess` / `LinearMeasurement` implement the
+    linearization traits with their exact matrices. The covariance reset $P \leftarrow G P G^\top$
+    is opt-in (`with_covariance_reset`), off by default, with $G$ by central differences;
+    $G = I$ on $\mathbb{R}^n$. Predict and update compute into temporaries and commit last, so
+    a failed step leaves the belief bit-identical. Approved by James, 2026-12-08.
+14. **Naming:** functions and variables have descriptive names (`transition`, `observe`,
+    `process_noise`, `measurement_noise`, `kalman_gain`, `innovation_covariance`), never bare
+    math symbols. Docs give the symbol next to the name. Standing rule from James, 2026-12-08.
 
 ## Constraints
 

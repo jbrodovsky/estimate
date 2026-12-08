@@ -31,10 +31,10 @@
 //! use estimate::nalgebra::Matrix1;
 //!
 //! let mut covariance = Dense::new(Matrix1::new(1.0))?;
-//! let (h, r) = (Matrix1::new(1.0), Matrix1::new(1.0));
-//! let gain = covariance.gain(&h, &r)?;
-//! assert!((gain.k().x - 0.5_f64).abs() < 1e-15);
-//! covariance.update(&gain, &h, &r)?;
+//! let (observation_jacobian, measurement_noise) = (Matrix1::new(1.0), Matrix1::new(1.0));
+//! let gain = covariance.gain(&observation_jacobian, &measurement_noise)?;
+//! assert!((gain.kalman_gain().x - 0.5_f64).abs() < 1e-15);
+//! covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
 //! assert!((covariance.dense().x - 0.5_f64).abs() < 1e-15);
 //! # Ok::<(), FilterError>(())
 //! ```
@@ -86,11 +86,11 @@ use crate::FilterError;
 ///
 /// fn step<C: Covariance<f64, U2>>(covariance: &mut C) -> Result<(), FilterError> {
 ///     // Constant velocity, dt = 1; measure position.
-///     let f = Matrix2::new(1.0, 1.0, 0.0, 1.0);
-///     covariance.propagate(&f, &Matrix2::identity())?;
-///     let (h, r) = (Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5));
-///     let gain = covariance.gain(&h, &r)?;
-///     covariance.update(&gain, &h, &r)
+///     let transition_jacobian = Matrix2::new(1.0, 1.0, 0.0, 1.0);
+///     covariance.propagate(&transition_jacobian, &Matrix2::identity())?;
+///     let (observation_jacobian, measurement_noise) = (Matrix1x2::new(1.0, 0.0), Matrix1::new(0.5));
+///     let gain = covariance.gain(&observation_jacobian, &measurement_noise)?;
+///     covariance.update(&gain, &observation_jacobian, &measurement_noise)
 /// }
 ///
 /// let mut covariance = Dense::new(Matrix2::identity())?;
@@ -110,8 +110,8 @@ where
     ///
     /// # Arguments
     ///
-    /// * `f` - The state transition Jacobian $F$, $n \times n$.
-    /// * `q` - The process noise covariance $Q$, $n \times n$.
+    /// * `transition_jacobian` - The state transition Jacobian $F$, $n \times n$.
+    /// * `process_noise` - The process noise covariance $Q$, $n \times n$.
     ///
     /// # Returns
     ///
@@ -136,7 +136,11 @@ where
     /// assert_eq!(covariance.dense(), Matrix1::new(1.25));
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn propagate(&mut self, f: &OMatrix<T, N, N>, q: &OMatrix<T, N, N>) -> Result<(), FilterError>;
+    fn propagate(
+        &mut self,
+        transition_jacobian: &OMatrix<T, N, N>,
+        process_noise: &OMatrix<T, N, N>,
+    ) -> Result<(), FilterError>;
 
     /// Computes the innovation covariance $S$ and the Kalman gain $K$ for one measurement.
     ///
@@ -149,8 +153,8 @@ where
     ///
     /// # Arguments
     ///
-    /// * `h` - The measurement Jacobian $H$, $m \times n$.
-    /// * `r` - The measurement noise covariance $R$, $m \times m$.
+    /// * `observation_jacobian` - The measurement Jacobian $H$, $m \times n$.
+    /// * `measurement_noise` - The measurement noise covariance $R$, $m \times m$.
     ///
     /// # Returns
     ///
@@ -172,11 +176,15 @@ where
     /// let covariance = Dense::new(Matrix1::new(3.0))?;
     /// let gain = covariance.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
     /// // S = 3 + 1, K = 3 / 4.
-    /// assert_eq!(gain.s(), &Matrix1::new(4.0));
-    /// assert_eq!(gain.k(), &Matrix1::new(0.75));
+    /// assert_eq!(gain.innovation_covariance(), &Matrix1::new(4.0));
+    /// assert_eq!(gain.kalman_gain(), &Matrix1::new(0.75));
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn gain<M: Dim>(&self, h: &OMatrix<T, M, N>, r: &OMatrix<T, M, M>) -> Result<Gain<T, N, M>, FilterError>
+    fn gain<M: Dim>(
+        &self,
+        observation_jacobian: &OMatrix<T, M, N>,
+        measurement_noise: &OMatrix<T, M, M>,
+    ) -> Result<Gain<T, N, M>, FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
 
@@ -192,8 +200,8 @@ where
     /// # Arguments
     ///
     /// * `gain` - The [`Gain`] from [`gain`](Covariance::gain) with the same $H$ and $R$.
-    /// * `h` - The measurement Jacobian $H$, $m \times n$.
-    /// * `r` - The measurement noise covariance $R$, $m \times m$.
+    /// * `observation_jacobian` - The measurement Jacobian $H$, $m \times n$.
+    /// * `measurement_noise` - The measurement noise covariance $R$, $m \times m$.
     ///
     /// # Returns
     ///
@@ -213,9 +221,9 @@ where
     /// use estimate::nalgebra::Matrix1;
     ///
     /// let mut covariance = Dense::new(Matrix1::new(3.0))?;
-    /// let (h, r) = (Matrix1::new(1.0), Matrix1::new(1.0));
-    /// let gain = covariance.gain(&h, &r)?;
-    /// covariance.update(&gain, &h, &r)?;
+    /// let (observation_jacobian, measurement_noise) = (Matrix1::new(1.0), Matrix1::new(1.0));
+    /// let gain = covariance.gain(&observation_jacobian, &measurement_noise)?;
+    /// covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
     /// // (1 − 3/4)² · 3 + (3/4)² · 1 = 3/4.
     /// assert!((covariance.dense()[(0, 0)] - 0.75_f64).abs() < 1e-15);
     /// # Ok::<(), FilterError>(())
@@ -223,8 +231,8 @@ where
     fn update<M: Dim>(
         &mut self,
         gain: &Gain<T, N, M>,
-        h: &OMatrix<T, M, N>,
-        r: &OMatrix<T, M, M>,
+        observation_jacobian: &OMatrix<T, M, N>,
+        measurement_noise: &OMatrix<T, M, M>,
     ) -> Result<(), FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
@@ -245,8 +253,8 @@ where
     /// use estimate::covariance::{Covariance, Dense};
     /// use estimate::nalgebra::Matrix2;
     ///
-    /// let p = Matrix2::new(2.0, 0.5, 0.5, 1.0);
-    /// assert_eq!(Dense::new(p)?.dense(), p);
+    /// let covariance = Matrix2::new(2.0, 0.5, 0.5, 1.0);
+    /// assert_eq!(Dense::new(covariance)?.dense(), covariance);
     /// # Ok::<(), FilterError>(())
     /// ```
     fn dense(&self) -> OMatrix<T, N, N>;
@@ -271,7 +279,7 @@ where
 ///
 /// let covariance = Dense::new(Matrix1::new(3.0))?;
 /// let gain = covariance.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
-/// // Innovation y = 2 with S = 4: NIS = 2²/4.
+/// // Innovation 2 with S = 4: NIS = 2²/4.
 /// assert_eq!(gain.nis(&Vector1::new(2.0))?, 1.0);
 /// # Ok::<(), FilterError>(())
 /// ```
@@ -281,9 +289,9 @@ where
     DefaultAllocator: Allocator<N, M> + Allocator<M, M>,
 {
     /// $K$, $n \times m$.
-    k: OMatrix<T, N, M>,
+    matrix: OMatrix<T, N, M>,
     /// $S$, $m \times m$.
-    s: OMatrix<T, M, M>,
+    innovation_covariance: OMatrix<T, M, M>,
     /// $S = L L^\top$.
     cholesky: Cholesky<T, M>,
 }
@@ -306,11 +314,11 @@ where
     /// use estimate::nalgebra::Matrix1;
     ///
     /// let gain = Dense::new(Matrix1::new(1.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
-    /// assert!((gain.k().x - 0.5_f64).abs() < 1e-15);
+    /// assert!((gain.kalman_gain().x - 0.5_f64).abs() < 1e-15);
     /// # Ok::<(), FilterError>(())
     /// ```
-    pub const fn k(&self) -> &OMatrix<T, N, M> {
-        &self.k
+    pub const fn kalman_gain(&self) -> &OMatrix<T, N, M> {
+        &self.matrix
     }
 
     /// The innovation covariance $S = H P H^\top + R$.
@@ -327,11 +335,11 @@ where
     /// use estimate::nalgebra::Matrix1;
     ///
     /// let gain = Dense::new(Matrix1::new(1.0))?.gain(&Matrix1::new(2.0), &Matrix1::new(1.0))?;
-    /// assert_eq!(gain.s(), &Matrix1::new(5.0));
+    /// assert_eq!(gain.innovation_covariance(), &Matrix1::new(5.0));
     /// # Ok::<(), FilterError>(())
     /// ```
-    pub const fn s(&self) -> &OMatrix<T, M, M> {
-        &self.s
+    pub const fn innovation_covariance(&self) -> &OMatrix<T, M, M> {
+        &self.innovation_covariance
     }
 
     /// The normalized innovation squared (NIS) of an innovation $y$.
@@ -368,9 +376,9 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn nis(&self, innovation: &OVector<T, M>) -> Result<T, FilterError> {
-        check_shape(innovation, self.s.nrows(), 1)?;
-        let s_inv_y = self.cholesky.solve(innovation);
-        finite(innovation.dot(&s_inv_y))
+        check_shape(innovation, self.innovation_covariance.nrows(), 1)?;
+        let weighted_innovation = self.cholesky.solve(innovation);
+        finite(innovation.dot(&weighted_innovation))
     }
 
     /// The log-likelihood of an innovation $y$ under $\mathcal{N}(0, S)$.
@@ -403,7 +411,7 @@ where
     /// use estimate::covariance::{Covariance, Dense};
     /// use estimate::nalgebra::{Matrix1, Vector1};
     ///
-    /// // S = 1: the standard normal log-density at y = 0.
+    /// // S = 1: the standard normal log-density at an innovation of 0.
     /// let gain = Dense::new(Matrix1::new(0.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
     /// let expected = -0.5 * (2.0 * PI).ln();
     /// assert!((gain.log_likelihood(&Vector1::new(0.0))? - expected).abs() < 1e-15);
@@ -413,7 +421,7 @@ where
         let nis = self.nis(innovation)?;
         let log_2pi = T::two_pi().ln();
         // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
-        let m_log_2pi = (0..self.s.nrows()).fold(T::zero(), |sum, _| sum + log_2pi.clone());
+        let m_log_2pi = (0..self.innovation_covariance.nrows()).fold(T::zero(), |sum, _| sum + log_2pi.clone());
         let half: T = nalgebra::convert(0.5);
         finite(-half * (nis + self.cholesky.ln_determinant() + m_log_2pi))
     }
@@ -451,7 +459,7 @@ where
     DefaultAllocator: Allocator<N, N>,
 {
     /// $P$, symmetric.
-    p: OMatrix<T, N, N>,
+    covariance: OMatrix<T, N, N>,
 }
 
 impl<T: RealField, N: Dim> Dense<T, N>
@@ -469,7 +477,7 @@ where
     ///
     /// # Arguments
     ///
-    /// * `p` - The covariance $P$, $n \times n$.
+    /// * `covariance` - The covariance $P$, $n \times n$.
     ///
     /// # Returns
     ///
@@ -491,10 +499,10 @@ where
     /// assert_eq!(covariance.dense(), Matrix2::new(1.0, 0.5, 0.5, 1.0));
     /// # Ok::<(), FilterError>(())
     /// ```
-    pub fn new(p: OMatrix<T, N, N>) -> Result<Self, FilterError> {
-        check_shape(&p, p.nrows(), p.nrows())?;
+    pub fn new(covariance: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        check_shape(&covariance, covariance.nrows(), covariance.nrows())?;
         Ok(Self {
-            p: symmetrize(&all_finite(p)?),
+            covariance: symmetrize(&all_finite(covariance)?),
         })
     }
 }
@@ -504,56 +512,74 @@ where
     DefaultAllocator: Allocator<N, N>,
 {
     /// $P \leftarrow \tfrac{1}{2} (F P F^\top + Q + (F P F^\top + Q)^\top)$.
-    fn propagate(&mut self, f: &OMatrix<T, N, N>, q: &OMatrix<T, N, N>) -> Result<(), FilterError> {
-        let n = self.p.nrows();
-        check_shape(f, n, n)?;
-        check_shape(q, n, n)?;
-        let pp = all_finite(f * &self.p * f.transpose() + q)?;
-        self.p = symmetrize(&pp);
+    fn propagate(
+        &mut self,
+        transition_jacobian: &OMatrix<T, N, N>,
+        process_noise: &OMatrix<T, N, N>,
+    ) -> Result<(), FilterError> {
+        let state_dim = self.covariance.nrows();
+        check_shape(transition_jacobian, state_dim, state_dim)?;
+        check_shape(process_noise, state_dim, state_dim)?;
+        let updated =
+            all_finite(transition_jacobian * &self.covariance * transition_jacobian.transpose() + process_noise)?;
+        self.covariance = symmetrize(&updated);
         Ok(())
     }
 
     /// $S = H P H^\top + R$, $K = (S^{-1} H P)^\top$ by Cholesky solve.
-    fn gain<M: Dim>(&self, h: &OMatrix<T, M, N>, r: &OMatrix<T, M, M>) -> Result<Gain<T, N, M>, FilterError>
+    fn gain<M: Dim>(
+        &self,
+        observation_jacobian: &OMatrix<T, M, N>,
+        measurement_noise: &OMatrix<T, M, M>,
+    ) -> Result<Gain<T, N, M>, FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let n = self.p.nrows();
-        let m = h.nrows();
-        check_shape(h, m, n)?;
-        check_shape(r, m, m)?;
-        let hp = all_finite(h * &self.p)?;
-        let s = symmetrize(&all_finite(&hp * h.transpose() + r)?);
-        let cholesky = Cholesky::new(s.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+        let state_dim = self.covariance.nrows();
+        let measurement_dim = observation_jacobian.nrows();
+        check_shape(observation_jacobian, measurement_dim, state_dim)?;
+        check_shape(measurement_noise, measurement_dim, measurement_dim)?;
+        let projected = all_finite(observation_jacobian * &self.covariance)?;
+        let innovation_covariance = symmetrize(&all_finite(
+            &projected * observation_jacobian.transpose() + measurement_noise,
+        )?);
+        let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
         // K = P Hᵀ S⁻¹ = (S⁻¹ H P)ᵀ, since P and S are symmetric.
-        let k = all_finite(cholesky.solve(&hp).transpose())?;
-        Ok(Gain { k, s, cholesky })
+        let kalman_gain = all_finite(cholesky.solve(&projected).transpose())?;
+        Ok(Gain {
+            matrix: kalman_gain,
+            innovation_covariance,
+            cholesky,
+        })
     }
 
     /// $P \leftarrow (I - K H) P (I - K H)^\top + K R K^\top$, then symmetrized.
     fn update<M: Dim>(
         &mut self,
         gain: &Gain<T, N, M>,
-        h: &OMatrix<T, M, N>,
-        r: &OMatrix<T, M, M>,
+        observation_jacobian: &OMatrix<T, M, N>,
+        measurement_noise: &OMatrix<T, M, M>,
     ) -> Result<(), FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let n = self.p.nrows();
-        let m = h.nrows();
-        check_shape(h, m, n)?;
-        check_shape(r, m, m)?;
-        check_shape(&gain.k, n, m)?;
-        let (rows, cols) = self.p.shape_generic();
-        let i_kh = OMatrix::<T, N, N>::identity_generic(rows, cols) - &gain.k * h;
-        let pp = all_finite(&i_kh * &self.p * i_kh.transpose() + &gain.k * r * gain.k.transpose())?;
-        self.p = symmetrize(&pp);
+        let state_dim = self.covariance.nrows();
+        let measurement_dim = observation_jacobian.nrows();
+        check_shape(observation_jacobian, measurement_dim, state_dim)?;
+        check_shape(measurement_noise, measurement_dim, measurement_dim)?;
+        check_shape(&gain.matrix, state_dim, measurement_dim)?;
+        let (rows, cols) = self.covariance.shape_generic();
+        let joseph_factor = OMatrix::<T, N, N>::identity_generic(rows, cols) - &gain.matrix * observation_jacobian;
+        let updated = all_finite(
+            &joseph_factor * &self.covariance * joseph_factor.transpose()
+                + &gain.matrix * measurement_noise * gain.matrix.transpose(),
+        )?;
+        self.covariance = symmetrize(&updated);
         Ok(())
     }
 
     fn dense(&self) -> OMatrix<T, N, N> {
-        self.p.clone()
+        self.covariance.clone()
     }
 }
 
@@ -565,11 +591,11 @@ fn check_shape<T: nalgebra::Scalar, R: Dim, C: Dim, S: Storage<T, R, C>>(
     rows: usize,
     cols: usize,
 ) -> Result<(), FilterError> {
-    let (r, c) = matrix.shape();
-    if r != rows {
+    let (measurement_noise, c) = matrix.shape();
+    if measurement_noise != rows {
         Err(FilterError::DimensionMismatch {
             expected: rows,
-            found: r,
+            found: measurement_noise,
         })
     } else if c != cols {
         Err(FilterError::DimensionMismatch {
@@ -603,12 +629,12 @@ fn finite<T: RealField>(value: T) -> Result<T, FilterError> {
 }
 
 /// $\tfrac{1}{2} (P + P^\top)$.
-fn symmetrize<T: RealField, N: Dim>(p: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+fn symmetrize<T: RealField, N: Dim>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
     let half: T = nalgebra::convert(0.5);
-    (p + p.transpose()) * half
+    (covariance + covariance.transpose()) * half
 }
 
 #[cfg(test)]
@@ -621,8 +647,8 @@ mod tests {
     /// A random symmetric positive definite $N \times N$ matrix $A A^\top + \lambda I$.
     fn spd<const N: usize>(min_eigenvalue: f64) -> impl Strategy<Value = SMatrix<f64, N, N>> {
         prop::array::uniform::<_, N>(prop::array::uniform::<_, N>(-2.0..2.0_f64)).prop_map(move |rows| {
-            let a = SMatrix::<f64, N, N>::from_fn(|i, j| rows[i][j]);
-            a * a.transpose() + SMatrix::identity() * min_eigenvalue
+            let factor = SMatrix::<f64, N, N>::from_fn(|i, j| rows[i][j]);
+            factor * factor.transpose() + SMatrix::identity() * min_eigenvalue
         })
     }
 
@@ -631,8 +657,8 @@ mod tests {
             .prop_map(|rows| SMatrix::<f64, R, C>::from_fn(|i, j| rows[i][j]))
     }
 
-    fn min_eigenvalue<const N: usize>(p: &SMatrix<f64, N, N>) -> f64 {
-        SymmetricEigen::new(nalgebra::DMatrix::from_column_slice(N, N, p.as_slice()))
+    fn min_eigenvalue<const N: usize>(covariance: &SMatrix<f64, N, N>) -> f64 {
+        SymmetricEigen::new(nalgebra::DMatrix::from_column_slice(N, N, covariance.as_slice()))
             .eigenvalues
             .min()
     }
@@ -645,46 +671,46 @@ mod tests {
             p0 in spd::<3>(0.1),
             steps in prop::collection::vec((matrix::<3, 3>(), spd::<3>(0.01), matrix::<2, 3>(), spd::<2>(0.01)), 1..100),
         ) {
-            let mut covariance = Dense::new(p0)?;
-            for (f, q, h, r) in steps {
+            let mut representation = Dense::new(p0)?;
+            for (transition_jacobian, process_noise, observation_jacobian, measurement_noise) in steps {
                 // Keep F a contraction-ish map so P stays bounded over 100 steps.
-                covariance.propagate(&(f * 0.5), &q)?;
-                let gain = covariance.gain(&h, &r)?;
-                covariance.update(&gain, &h, &r)?;
-                let p = covariance.dense();
-                prop_assert_eq!(p, p.transpose());
-                prop_assert!(min_eigenvalue(&p) > -1e-9 * p.norm());
+                representation.propagate(&(transition_jacobian * 0.5), &process_noise)?;
+                let gain = representation.gain(&observation_jacobian, &measurement_noise)?;
+                representation.update(&gain, &observation_jacobian, &measurement_noise)?;
+                let covariance = representation.dense();
+                prop_assert_eq!(covariance, covariance.transpose());
+                prop_assert!(min_eigenvalue(&covariance) > -1e-9 * covariance.norm());
             }
         }
 
         /// The gain matches the textbook $K = P H^\top S^{-1}$ with an explicit inverse.
         #[test]
-        fn gain_matches_explicit_inverse(p in spd::<3>(0.1), h in matrix::<2, 3>(), r in spd::<2>(0.1)) {
-            let gain = Dense::new(p)?.gain(&h, &r)?;
-            let s = h * p * h.transpose() + r;
-            let k = p * h.transpose() * s.try_inverse().unwrap();
-            prop_assert!((gain.k() - k).norm() < 1e-9 * (1.0 + k.norm()));
+        fn gain_matches_explicit_inverse(covariance in spd::<3>(0.1), observation_jacobian in matrix::<2, 3>(), measurement_noise in spd::<2>(0.1)) {
+            let gain = Dense::new(covariance)?.gain(&observation_jacobian, &measurement_noise)?;
+            let innovation_covariance = observation_jacobian * covariance * observation_jacobian.transpose() + measurement_noise;
+            let expected_gain = covariance * observation_jacobian.transpose() * innovation_covariance.try_inverse().unwrap();
+            prop_assert!((gain.kalman_gain() - expected_gain).norm() < 1e-9 * (1.0 + expected_gain.norm()));
         }
 
         /// With the optimal gain, Joseph equals the short form $(I - K H) P$.
         #[test]
-        fn joseph_matches_short_form_at_optimal_gain(p in spd::<3>(0.1), h in matrix::<2, 3>(), r in spd::<2>(0.1)) {
-            let mut covariance = Dense::new(p)?;
-            let gain = covariance.gain(&h, &r)?;
-            let short = (Matrix3::identity() - gain.k() * h) * p;
-            covariance.update(&gain, &h, &r)?;
-            prop_assert!((covariance.dense() - short).norm() < 1e-9 * (1.0 + p.norm()));
+        fn joseph_matches_short_form_at_optimal_gain(covariance in spd::<3>(0.1), observation_jacobian in matrix::<2, 3>(), measurement_noise in spd::<2>(0.1)) {
+            let mut representation = Dense::new(covariance)?;
+            let gain = representation.gain(&observation_jacobian, &measurement_noise)?;
+            let short = (Matrix3::identity() - gain.kalman_gain() * observation_jacobian) * covariance;
+            representation.update(&gain, &observation_jacobian, &measurement_noise)?;
+            prop_assert!((representation.dense() - short).norm() < 1e-9 * (1.0 + covariance.norm()));
         }
 
         /// The log-likelihood matches the Gaussian density written out.
         #[test]
-        fn log_likelihood_matches_density(p in spd::<3>(0.1), h in matrix::<2, 3>(), r in spd::<2>(0.1), y in matrix::<2, 1>()) {
-            let gain = Dense::new(p)?.gain(&h, &r)?;
-            let s = gain.s();
-            let expected = -0.5 * ((y.transpose() * s.try_inverse().unwrap() * y).x
-                + s.determinant().ln()
+        fn log_likelihood_matches_density(covariance in spd::<3>(0.1), observation_jacobian in matrix::<2, 3>(), measurement_noise in spd::<2>(0.1), innovation in matrix::<2, 1>()) {
+            let gain = Dense::new(covariance)?.gain(&observation_jacobian, &measurement_noise)?;
+            let innovation_covariance = gain.innovation_covariance();
+            let expected = -0.5 * ((innovation.transpose() * innovation_covariance.try_inverse().unwrap() * innovation).x
+                + innovation_covariance.determinant().ln()
                 + 2.0 * (2.0 * core::f64::consts::PI).ln());
-            prop_assert!((gain.log_likelihood(&y)? - expected).abs() < 1e-9);
+            prop_assert!((gain.log_likelihood(&innovation)? - expected).abs() < 1e-9);
         }
     }
 
@@ -692,18 +718,20 @@ mod tests {
     /// $(I - K H) P$ does not.
     #[test]
     fn joseph_survives_suboptimal_gain() {
-        let p = Matrix2::new(4.0, 1.0, 1.0, 2.0);
-        let (h, r) = (nalgebra::Matrix1x2::new(1.0, 0.0), Matrix1::new(0.1));
-        let mut covariance = Dense::new(p).unwrap();
-        let optimal = covariance.gain(&h, &r).unwrap();
+        let covariance = Matrix2::new(4.0, 1.0, 1.0, 2.0);
+        let (observation_jacobian, measurement_noise) = (nalgebra::Matrix1x2::new(1.0, 0.0), Matrix1::new(0.1));
+        let mut representation = Dense::new(covariance).unwrap();
+        let optimal = representation.gain(&observation_jacobian, &measurement_noise).unwrap();
         let bad = Gain {
-            k: optimal.k * 3.0,
+            matrix: optimal.matrix * 3.0,
             ..optimal
         };
-        let short = (Matrix2::identity() - bad.k * h) * p;
+        let short = (Matrix2::identity() - bad.matrix * observation_jacobian) * covariance;
         assert!(min_eigenvalue(&short) < 0.0 || short != short.transpose());
-        covariance.update(&bad, &h, &r).unwrap();
-        let joseph = covariance.dense();
+        representation
+            .update(&bad, &observation_jacobian, &measurement_noise)
+            .unwrap();
+        let joseph = representation.dense();
         assert_eq!(joseph, joseph.transpose());
         assert!(min_eigenvalue(&joseph) >= 0.0);
     }
@@ -711,49 +739,53 @@ mod tests {
     /// $S$ not positive definite: an error, and $P$ is unchanged.
     #[test]
     fn indefinite_s_is_an_error() {
-        let p = Matrix2::new(1.0, 0.0, 0.0, 1.0);
-        let covariance = Dense::new(p).unwrap();
-        let h = nalgebra::Matrix1x2::new(1.0, 0.0);
+        let covariance = Matrix2::new(1.0, 0.0, 0.0, 1.0);
+        let representation = Dense::new(covariance).unwrap();
+        let observation_jacobian = nalgebra::Matrix1x2::new(1.0, 0.0);
         assert_eq!(
-            covariance.gain(&h, &Matrix1::new(-5.0)).unwrap_err(),
+            representation
+                .gain(&observation_jacobian, &Matrix1::new(-5.0))
+                .unwrap_err(),
             FilterError::NotPositiveDefinite
         );
-        assert_eq!(covariance.dense(), p);
+        assert_eq!(representation.dense(), covariance);
     }
 
     /// NaN in any input: [`FilterError::NonFinite`], and $P$ is unchanged.
     #[test]
     fn non_finite_inputs_are_errors() {
-        let p = Matrix2::new(2.0, 0.5, 0.5, 1.0);
-        let mut covariance = Dense::new(p).unwrap();
+        let covariance = Matrix2::new(2.0, 0.5, 0.5, 1.0);
+        let mut representation = Dense::new(covariance).unwrap();
         let nan = Matrix2::new(1.0, f64::NAN, 0.0, 1.0);
-        let h = nalgebra::Matrix1x2::new(1.0, 0.0);
-        let r = Matrix1::new(1.0);
+        let observation_jacobian = nalgebra::Matrix1x2::new(1.0, 0.0);
+        let measurement_noise = Matrix1::new(1.0);
         assert_eq!(
-            covariance.propagate(&nan, &Matrix2::identity()),
+            representation.propagate(&nan, &Matrix2::identity()),
             Err(FilterError::NonFinite)
         );
         assert_eq!(
-            covariance.propagate(&Matrix2::identity(), &nan),
+            representation.propagate(&Matrix2::identity(), &nan),
             Err(FilterError::NonFinite)
         );
-        assert_eq!(covariance.dense(), p);
+        assert_eq!(representation.dense(), covariance);
         assert_eq!(
-            covariance
-                .gain(&nalgebra::Matrix1x2::new(f64::NAN, 0.0), &r)
+            representation
+                .gain(&nalgebra::Matrix1x2::new(f64::NAN, 0.0), &measurement_noise)
                 .unwrap_err(),
             FilterError::NonFinite
         );
         assert_eq!(
-            covariance.gain(&h, &Matrix1::new(f64::INFINITY)).unwrap_err(),
+            representation
+                .gain(&observation_jacobian, &Matrix1::new(f64::INFINITY))
+                .unwrap_err(),
             FilterError::NonFinite
         );
-        let gain = covariance.gain(&h, &r).unwrap();
+        let gain = representation.gain(&observation_jacobian, &measurement_noise).unwrap();
         assert_eq!(
-            covariance.update(&gain, &h, &Matrix1::new(f64::NAN)),
+            representation.update(&gain, &observation_jacobian, &Matrix1::new(f64::NAN)),
             Err(FilterError::NonFinite)
         );
-        assert_eq!(covariance.dense(), p);
+        assert_eq!(representation.dense(), covariance);
         assert_eq!(gain.nis(&SVector::<f64, 1>::new(f64::NAN)), Err(FilterError::NonFinite));
     }
 
@@ -761,12 +793,18 @@ mod tests {
     /// the right shapes.
     #[test]
     fn const_shapes() {
-        let mut covariance = Dense::new(Matrix3::identity()).unwrap();
-        let h = Matrix2x3::new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
-        let gain = covariance.gain(&h, &Matrix2::identity()).unwrap();
-        let _: &Matrix3x2<f64> = gain.k();
-        covariance.update(&gain, &h, &Matrix2::identity()).unwrap();
-        assert!((covariance.dense() - Matrix3::from_diagonal(&nalgebra::Vector3::new(0.5, 0.5, 1.0))).norm() < 1e-15);
+        let mut representation = Dense::new(Matrix3::identity()).unwrap();
+        let observation_jacobian = Matrix2x3::new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+        let gain = representation
+            .gain(&observation_jacobian, &Matrix2::identity())
+            .unwrap();
+        let _: &Matrix3x2<f64> = gain.kalman_gain();
+        representation
+            .update(&gain, &observation_jacobian, &Matrix2::identity())
+            .unwrap();
+        assert!(
+            (representation.dense() - Matrix3::from_diagonal(&nalgebra::Vector3::new(0.5, 0.5, 1.0))).norm() < 1e-15
+        );
         assert!((gain.nis(&Vector2::new(2.0, 0.0)).unwrap() - 2.0).abs() < 1e-15);
     }
 
@@ -778,44 +816,52 @@ mod tests {
 
         #[test]
         fn dyn_update_matches_const() {
-            let mut covariance = Dense::new(DMatrix::identity(3, 3)).unwrap();
-            let h = DMatrix::from_row_slice(2, 3, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-            let r = DMatrix::identity(2, 2);
-            let gain = covariance.gain(&h, &r).unwrap();
-            covariance.update(&gain, &h, &r).unwrap();
+            let mut representation = Dense::new(DMatrix::identity(3, 3)).unwrap();
+            let observation_jacobian = DMatrix::from_row_slice(2, 3, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let measurement_noise = DMatrix::identity(2, 2);
+            let gain = representation.gain(&observation_jacobian, &measurement_noise).unwrap();
+            representation
+                .update(&gain, &observation_jacobian, &measurement_noise)
+                .unwrap();
             let expected = DMatrix::from_diagonal(&DVector::from_vec(vec![0.5, 0.5, 1.0]));
-            assert!((covariance.dense() - expected).norm() < 1e-15);
+            assert!((representation.dense() - expected).norm() < 1e-15);
         }
 
         /// Wrong `Dyn` shapes are errors, not panics, and leave $P$ unchanged.
         #[test]
         fn dyn_shape_mismatch_is_an_error() {
-            let p = DMatrix::<f64>::identity(3, 3);
-            let mut covariance = Dense::new(p.clone()).unwrap();
+            let covariance = DMatrix::<f64>::identity(3, 3);
+            let mut representation = Dense::new(covariance.clone()).unwrap();
             assert_eq!(
                 Dense::new(DMatrix::<f64>::zeros(2, 3)).unwrap_err(),
                 FilterError::DimensionMismatch { expected: 2, found: 3 }
             );
             assert_eq!(
-                covariance.propagate(&DMatrix::identity(2, 2), &DMatrix::identity(3, 3)),
+                representation.propagate(&DMatrix::identity(2, 2), &DMatrix::identity(3, 3)),
                 Err(FilterError::DimensionMismatch { expected: 3, found: 2 })
             );
-            let h = DMatrix::<f64>::zeros(1, 2);
+            let observation_jacobian = DMatrix::<f64>::zeros(1, 2);
             assert_eq!(
-                covariance.gain(&h, &DMatrix::identity(1, 1)).unwrap_err(),
+                representation
+                    .gain(&observation_jacobian, &DMatrix::identity(1, 1))
+                    .unwrap_err(),
                 FilterError::DimensionMismatch { expected: 3, found: 2 }
             );
-            let h = DMatrix::<f64>::from_row_slice(1, 3, &[1.0, 0.0, 0.0]);
+            let observation_jacobian = DMatrix::<f64>::from_row_slice(1, 3, &[1.0, 0.0, 0.0]);
             assert_eq!(
-                covariance.gain(&h, &DMatrix::identity(2, 2)).unwrap_err(),
+                representation
+                    .gain(&observation_jacobian, &DMatrix::identity(2, 2))
+                    .unwrap_err(),
                 FilterError::DimensionMismatch { expected: 1, found: 2 }
             );
-            let gain = covariance.gain(&h, &DMatrix::identity(1, 1)).unwrap();
+            let gain = representation
+                .gain(&observation_jacobian, &DMatrix::identity(1, 1))
+                .unwrap();
             assert_eq!(
                 gain.nis(&DVector::zeros(2)),
                 Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
             );
-            assert_eq!(covariance.dense(), p);
+            assert_eq!(representation.dense(), covariance);
         }
     }
 }
