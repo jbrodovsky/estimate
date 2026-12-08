@@ -103,6 +103,13 @@ decisions that shape the code.
     via descending order statistics), and `resample` is public for reuse. Shared pieces:
     `manifold::weighted_mean` (bounded iteration, new `FilterError::NotConverged`) and the
     `filter::Estimate` trait (a point estimate from any belief: mean, weighted manifold mean, MAP).
+17. **Histogram filter:** `discrete::HistogramFilter<T, S>` with state `usize` (a cell index;
+    the model owns what a cell means) and belief `S: AsRef<[T]> + AsMut<[T]> + Clone` of
+    normalized $\log p(j)$. Predict needs `TransitionDensity<usize> + Neighbourhood`, where
+    `Neighbourhood::sources(cell, cell_count, input)` names the cells a target can be reached
+    from and defaults to all of them (dense); a stencil makes predict $O(n \cdot \text{stencil})$.
+    `TransitionMatrix<T, N>` covers small dense HMMs (input `()`). Marginals take a cell-to-bin
+    map and a caller buffer, so nothing allocates.
 
 ## Constraints
 

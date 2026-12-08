@@ -53,6 +53,9 @@ minor version bump (0.x) may contain breaking changes.
 - `manifold::weighted_mean`, the iterated weighted mean on a manifold, and
   `FilterError::NotConverged` for when it does not converge.
 - `filter::Estimate`, a point estimate from any filter's belief.
+- `discrete::HistogramFilter`: the exact discrete Bayes filter over cell indices, in log space,
+  with dense (`TransitionMatrix`) or stencil (`Neighbourhood`) transitions, MAP, marginals and
+  $\log p(z_k \mid z_{1:k-1})$.
 
 ### Changed
 
