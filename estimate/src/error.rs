@@ -81,6 +81,13 @@ pub enum FilterError {
         /// The dimension it was given.
         found: usize,
     },
+    /// An iteration did not converge within its bound.
+    ///
+    /// Raised by [`weighted_mean`](crate::manifold::weighted_mean) (the UKF's sigma-point mean,
+    /// the particle filter's point estimate) when the tangent step is still above the tolerance
+    /// after the maximum number of iterations, usually because the points are spread too widely
+    /// on a curved manifold.
+    NotConverged,
 }
 
 impl core::fmt::Display for FilterError {
@@ -93,6 +100,7 @@ impl core::fmt::Display for FilterError {
             Self::DimensionMismatch { expected, found } => {
                 write!(f, "dimension mismatch: expected {expected}, found {found}")
             }
+            Self::NotConverged => write!(f, "iteration did not converge"),
         }
     }
 }
@@ -104,12 +112,13 @@ mod tests {
     use super::FilterError;
     use core::error::Error;
 
-    const ALL: [FilterError; 5] = [
+    const ALL: [FilterError; 6] = [
         FilterError::NotPositiveDefinite,
         FilterError::NonFinite,
         FilterError::Degenerate,
         FilterError::Gated,
         FilterError::DimensionMismatch { expected: 3, found: 4 },
+        FilterError::NotConverged,
     ];
 
     #[test]
@@ -125,6 +134,7 @@ mod tests {
             FilterError::DimensionMismatch { expected: 3, found: 4 }.to_string(),
             "dimension mismatch: expected 3, found 4"
         );
+        assert_eq!(FilterError::NotConverged.to_string(), "iteration did not converge");
     }
 
     #[test]

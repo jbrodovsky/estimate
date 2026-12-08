@@ -29,7 +29,7 @@ use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 
 use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain};
-use crate::filter::{Filter, Predict, Update, UpdateReport};
+use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use crate::manifold::{Manifold, Tangent};
 use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, central_difference};
 
@@ -531,6 +531,13 @@ impl<X, C> Filter for KalmanFilter<X, C> {
     type Belief = Gaussian<X, C>;
     fn belief(&self) -> &Gaussian<X, C> {
         &self.belief
+    }
+}
+
+impl<X: Clone, C> Estimate for KalmanFilter<X, C> {
+    /// x̂ = the mean.
+    fn estimate(&self) -> Result<X, FilterError> {
+        Ok(self.belief.mean.clone())
     }
 }
 

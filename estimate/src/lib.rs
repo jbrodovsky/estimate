@@ -63,6 +63,9 @@
 // CI build check that.
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod covariance;
 pub mod discrete;
 pub mod error;

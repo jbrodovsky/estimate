@@ -94,6 +94,15 @@ decisions that shape the code.
     `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
     `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
     blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
+16. **Particle filter:** `particle::ParticleFilter<X, S, R>`. Storage `S` is any
+    `AsRef<[Particle<X, T>]> + AsMut<…> + Clone` (`ParticleArray<X, N>` without alloc,
+    `ParticleVec<X>` with it); a `Particle` is a public `(state, log_weight)` pair, reusable by the
+    EnKF and RBPF. The filter **owns** its RNG `R: rand_core::Rng`, since `Predict`/`Update` take
+    none; on `Err` the particles are unchanged but the RNG has advanced. Log weights stay
+    normalized (log-sum-exp). Resampling is a `#[non_exhaustive]` enum, all $O(N)$ (multinomial
+    via descending order statistics), and `resample` is public for reuse. Shared pieces:
+    `manifold::weighted_mean` (bounded iteration, new `FilterError::NotConverged`) and the
+    `filter::Estimate` trait (a point estimate from any belief: mean, weighted manifold mean, MAP).
 
 ## Constraints
 
