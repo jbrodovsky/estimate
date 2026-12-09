@@ -84,6 +84,29 @@ jobs:
             cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100 || exit 1
           done
 
+  coverage:
+    name: coverage (tarpaulin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - uses: Swatinem/rust-cache@v2
+      # Prebuilt binary; `cargo install` would add minutes to every run.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-tarpaulin
+      # Settings and the 90% gate live in tarpaulin.toml. opt-level 0 so inlining cannot
+      # misattribute lines ([profile.test] uses 2 for fast property tests).
+      - run: cargo tarpaulin --config tarpaulin.toml
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: 0
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-report
+          path: target/coverage/
+
   rustdoc:
     name: rustdoc
     runs-on: ubuntu-latest

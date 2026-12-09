@@ -31,6 +31,8 @@ For security vulnerabilities, follow [SECURITY.md](SECURITY.md) and don't open a
 - **[just](https://github.com/casey/just)** runs the task recipes in the [`justfile`](justfile).
 - **[uv](https://docs.astral.sh/uv/)** builds the MkDocs user guide (`just user-guide`). Preview
   it with `uvx --with-requirements docs/requirements.txt mkdocs serve`.
+- **[cargo-tarpaulin](https://github.com/xd009642/tarpaulin)** measures coverage
+  (`just coverage`): `cargo install cargo-tarpaulin`.
 
 ## Before you open a pull request
 
@@ -47,6 +49,8 @@ just ci
 | `fmt`        | `rustfmt` formatting (fix with `just fmt-fix`)                         |
 | `clippy`     | clippy across the feature matrix: default, `no_std`, `+alloc`, `+libm` |
 | `test`       | unit tests, property tests and doctests                                |
+| `examples`   | every example with a short horizon; fails if NEES/NIS leave their bounds |
+| `coverage`   | line coverage of the core with cargo-tarpaulin, at least 90%           |
 | `rustdoc`    | `cargo doc` with every rustdoc lint denied                             |
 | `doc-lint`   | `cargo xtask doc-lint`: every public item follows the doc template     |
 | `user-guide` | strict MkDocs build of the user guide                                  |
@@ -54,6 +58,21 @@ just ci
 
 Every warning is an error, both locally and in CI. Run `just` with no arguments to list all
 recipes, so you can run one job at a time.
+
+## Test coverage
+
+`just coverage` (CI job `coverage`) measures line coverage of the `estimate` crate with
+cargo-tarpaulin and fails below 90%. Settings live in [`tarpaulin.toml`](tarpaulin.toml).
+
+- **What it counts:** unit tests, property tests and the integration tests in `estimate/tests/`.
+- **What it doesn't:** doctests. Tarpaulin measures them only on nightly, and the toolchain is
+  pinned to stable. A line exercised only by a doctest shows as uncovered; add a unit test only
+  if the branch matters, such as an error path or the unchanged-on-`Err` contract.
+- **Reading the report:** open `target/coverage/tarpaulin-report.html` (in CI, download the
+  `coverage-report` artifact). Red lines never ran. Most gaps worth closing are `FilterError`
+  branches.
+- **Exclusions** need a real reason and a comment, in the same spirit as lint relaxations. Don't
+  exclude code to reach the number.
 
 ## Code rules
 

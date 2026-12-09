@@ -44,7 +44,8 @@ minor version bump (0.x) may contain breaking changes.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.
 - The MkDocs user guide and `docs/design.md`, deployed to GitHub Pages from `main`. User-guide
   code is pulled from compiled, tested sources (`pymdownx.snippets`).
-- CI and a `justfile` that mirrors it (`just ci`).
+- CI and a `justfile` that mirrors it (`just ci`), including a coverage gate: cargo-tarpaulin
+  over the core's unit, property and integration tests, at least 90% of lines.
 - Community files: CONTRIBUTING, CITATION, CODE_OF_CONDUCT, SECURITY, and issue and pull
   request templates.
 
