@@ -82,7 +82,7 @@ These are settled as part of the harness issue, [#22](https://github.com/jbrodov
   (`estimate-examples`) so simulation and plotting dependencies (`rand`, `rand_distr`, a plotting
   or CSV crate) never touch the core crate's dependency tree. The battery example needs its own
   bare-metal crate for the MCU runtime.
-- **Plots in the docs.** Either examples write CSV and a small script renders figures for these
-  pages, or examples render directly with a Rust plotting crate.
+- **Plots in the docs.** Decided: examples render their figures directly in Rust
+  (`estimate_examples::figure::Figure`, built on `plotters`) when run with `--figure`; no Python.
 - **Shared harness.** A seeded truth simulator and metrics (RMSE, NEES, NIS, runtime) shared by
   all examples, so filter comparisons are like for like.

@@ -1,0 +1,21 @@
+[package]
+name = "estimate-examples"
+description = "Worked examples for estimate, with a shared seeded simulator and consistency metrics."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# Never published: simulation dependencies stay out of the core crate's tree.
+publish = false
+
+[dependencies]
+estimate = { path = "../estimate" }
+nalgebra = { workspace = true, features = ["std"] }
+plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series"] }
+rand = "0.10"
+rand_distr = "0.6"
+
+[lints]
+workspace = true

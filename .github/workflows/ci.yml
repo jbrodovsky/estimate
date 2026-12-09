@@ -43,12 +43,14 @@ jobs:
         include:
           - name: default
             flags: ""
+          # estimate-examples needs std and depends on estimate's default features. Cargo unifies
+          # features across the workspace, so it is excluded here or it would turn std back on.
           - name: no_std
-            flags: --no-default-features
+            flags: --exclude estimate-examples --no-default-features
           - name: no_std + alloc
-            flags: --no-default-features --features alloc
+            flags: --exclude estimate-examples --no-default-features --features alloc
           - name: no_std + libm
-            flags: --no-default-features --features libm
+            flags: --exclude estimate-examples --no-default-features --features libm
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
@@ -67,6 +69,20 @@ jobs:
         run: rustup toolchain install && rustup show
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+
+  examples:
+    name: examples (short horizon)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - uses: Swatinem/rust-cache@v2
+      # Every example, few runs and steps. An example fails if its NEES/NIS leave their bounds.
+      - run: |
+          for file in estimate-examples/examples/*.rs; do
+            cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100 || exit 1
+          done
 
   rustdoc:
     name: rustdoc

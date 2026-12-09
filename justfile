@@ -12,7 +12,7 @@ default:
     @just --list
 
 # Every CI job, in order.
-ci: fmt clippy test rustdoc doc-lint user-guide bare-metal
+ci: fmt clippy test examples rustdoc doc-lint user-guide bare-metal
 
 # rustfmt: check formatting.
 fmt:
@@ -31,19 +31,23 @@ clippy-default:
 
 # clippy (no_std)
 clippy-no-std:
-    cargo clippy --workspace --all-targets --no-default-features
+    cargo clippy --workspace --exclude estimate-examples --all-targets --no-default-features
 
 # clippy (no_std + alloc)
 clippy-no-std-alloc:
-    cargo clippy --workspace --all-targets --no-default-features --features alloc
+    cargo clippy --workspace --exclude estimate-examples --all-targets --no-default-features --features alloc
 
 # clippy (no_std + libm)
 clippy-no-std-libm:
-    cargo clippy --workspace --all-targets --no-default-features --features libm
+    cargo clippy --workspace --exclude estimate-examples --all-targets --no-default-features --features libm
 
 # test (unit tests, property tests and doctests)
 test:
     cargo test --workspace
+
+# examples: every example with a short horizon; each fails if its NEES/NIS leave their bounds.
+examples:
+    for file in estimate-examples/examples/*.rs; do cargo run -p estimate-examples --example "$(basename "$file" .rs)" -- --runs 10 --steps 100 || exit 1; done
 
 # rustdoc
 rustdoc:
