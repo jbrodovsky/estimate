@@ -9,7 +9,8 @@
 //! - [`Simulator`] — draws the truth: $x_k = f(x_{k-1}, u_k) \boxplus w_k$ and
 //!   $z_k = h(x_k) \boxplus v_k$, from a seeded generator
 //! - [`MonteCarlo`] — RMSE, NEES and NIS over runs, against two-sided $\chi^2$ bounds
-//! - [`Csv`] — one file per run, for the plotting script in `docs/scripts/`
+//! - [`Csv`] — one file per run, for analysis outside the example
+//! - [`figure::Figure`] — an SVG chart of one run for the example's page, written with `--figure`
 //!
 //! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
 //! (where its covariance lives), so manifold states work unchanged:
@@ -76,7 +77,9 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
-/// Command-line options shared by every example: `--seed`, `--runs` and `--steps`.
+pub mod figure;
+
+/// Command-line options shared by every example: `--seed`, `--runs`, `--steps` and `--figure`.
 ///
 /// Each defaults to the value the example passes, so a bare `cargo run --example <name>` is
 /// reproducible. The seed can also come from the `ESTIMATE_SEED` environment variable.
@@ -86,8 +89,8 @@ use rand_distr::{Distribution, StandardNormal};
 /// ```
 /// use estimate_examples::Options;
 ///
-/// let options = Options::parse_from(["--runs", "5"], Options { seed: 1, runs: 50, steps: 100 })?;
-/// assert_eq!(options, Options { seed: 1, runs: 5, steps: 100 });
+/// let options = Options::parse_from(["--runs", "5"], Options { seed: 1, runs: 50, steps: 100, figure: false })?;
+/// assert_eq!(options, Options { seed: 1, runs: 5, steps: 100, figure: false });
 /// # Ok::<(), String>(())
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +101,10 @@ pub struct Options {
     pub runs: u32,
     /// Number of steps $K$ per run.
     pub steps: u32,
+    /// Whether to draw the example's figure into `docs/examples/figures/` (`--figure`).
+    ///
+    /// Off by default, so short CI runs don't rewrite the committed figure.
+    pub figure: bool,
 }
 
 impl Options {
@@ -120,7 +127,7 @@ impl Options {
     /// ```
     /// use estimate_examples::Options;
     ///
-    /// let defaults = Options { seed: 7, runs: 10, steps: 20 };
+    /// let defaults = Options { seed: 7, runs: 10, steps: 20, figure: false };
     /// // Under `cargo test` there are no example arguments to read.
     /// # let options = defaults;
     /// assert_eq!(options.seed, 7);
@@ -133,7 +140,7 @@ impl Options {
         Ok(options)
     }
 
-    /// Parses `--seed N`, `--runs N` and `--steps N` from a list of arguments.
+    /// Parses `--seed N`, `--runs N`, `--steps N` and `--figure` from a list of arguments.
     ///
     /// # Arguments
     ///
@@ -153,7 +160,7 @@ impl Options {
     /// ```
     /// use estimate_examples::Options;
     ///
-    /// let defaults = Options { seed: 1, runs: 50, steps: 100 };
+    /// let defaults = Options { seed: 1, runs: 50, steps: 100, figure: false };
     /// assert!(Options::parse_from(["--speed", "3"], defaults).is_err());
     /// ```
     pub fn parse_from<I, S>(arguments: I, defaults: Self) -> Result<Self, String>
@@ -165,6 +172,10 @@ impl Options {
         let mut arguments = arguments.into_iter();
         while let Some(flag) = arguments.next() {
             let flag = flag.as_ref().to_owned();
+            if flag == "--figure" {
+                options.figure = true;
+                continue;
+            }
             let value = arguments.next().ok_or_else(|| format!("{flag} needs a value"))?;
             let value = value.as_ref();
             let bad = || format!("{flag} {value}: not a number");
@@ -172,7 +183,11 @@ impl Options {
                 "--seed" => options.seed = value.parse().map_err(|_| bad())?,
                 "--runs" => options.runs = value.parse().map_err(|_| bad())?,
                 "--steps" => options.steps = value.parse().map_err(|_| bad())?,
-                _ => return Err(format!("unknown option {flag} (expected --seed, --runs or --steps)")),
+                _ => {
+                    return Err(format!(
+                        "unknown option {flag} (expected --seed, --runs, --steps or --figure)"
+                    ));
+                }
             }
         }
         if options.runs == 0 || options.steps == 0 {
@@ -1039,7 +1054,8 @@ impl fmt::Display for Summary {
 /// A CSV file with a fixed header, one row of numbers per step.
 ///
 /// Files go under `target/examples/<example>/` (or `$ESTIMATE_OUTPUT/<example>/`), named by the
-/// caller, usually `run-<i>.csv`. The plotting script `docs/scripts/plot.py` reads them.
+/// caller, usually `run-<i>.csv`. Figures for the user guide come from [`figure::Figure`]
+/// instead, so the CSVs are for your own analysis.
 ///
 /// # Examples
 ///
@@ -1203,6 +1219,7 @@ mod tests {
             seed: 1,
             runs: 2,
             steps: 3,
+            figure: false,
         };
         let parsed = Options::parse_from(["--seed", "9", "--steps", "4"], defaults).unwrap();
         assert_eq!(
@@ -1210,8 +1227,14 @@ mod tests {
             Options {
                 seed: 9,
                 runs: 2,
-                steps: 4
+                steps: 4,
+                figure: false,
             }
+        );
+        assert!(
+            Options::parse_from(["--figure", "--runs", "5"], defaults)
+                .unwrap()
+                .figure
         );
         assert!(Options::parse_from(["--runs"], defaults).is_err());
         assert!(Options::parse_from(["--runs", "x"], defaults).is_err());

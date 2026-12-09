@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 estimate = { path = "../estimate" }
 nalgebra = { workspace = true, features = ["std"] }
+plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series"] }
 rand = "0.10"
 rand_distr = "0.6"
 

@@ -8,11 +8,12 @@ example and checks it end to end on the simplest possible system.
 
 | Piece | What it does |
 |---|---|
-| `Options` | `--seed`, `--runs` and `--steps` from the command line (or `ESTIMATE_SEED`), with defaults the example picks. |
+| `Options` | `--seed`, `--runs`, `--steps` and `--figure` from the command line (or `ESTIMATE_SEED`), with defaults the example picks. |
 | `Simulator` | Draws the truth from a seeded generator: $x_k = f(x_{k-1}, u_k) \boxplus w_k$, $z_k = h(x_k) \boxplus v_k$. `simulate` returns one `Record { time, truth, input, measurement }` per step. |
 | `MonteCarlo` | Accumulates RMSE, NEES and NIS over runs, and the runtime of the filter steps you wrap in `time`. |
 | `Summary` | The printed table: RMSE, mean NEES and NIS against their 95% $\chi^2$ bounds, the percentage of steps inside them, and µs per step. |
-| `Csv` | One file per run under `target/examples/<example>/`, read by `docs/scripts/plot.py`. |
+| `Csv` | One file per run under `target/examples/<example>/`, for your own analysis. |
+| `figure::Figure` | An SVG chart (lines, measurement dots, $\pm 2\sigma$ bands) saved to `docs/examples/figures/<example>.svg` when the example runs with `--figure`. Drawn in Rust with `plotters`. |
 
 The error is taken with $\boxminus$ in the tangent space at the estimate, where $P_k$ lives, so
 manifold states need nothing extra:
@@ -49,8 +50,7 @@ in the model. The example fails (non-zero exit) if fewer than 80% of steps are i
 and CI runs it on every pull request.
 
 ```sh
-cargo run -p estimate-examples --example random_walk
-uv run docs/scripts/plot.py random_walk
+cargo run -p estimate-examples --example random_walk -- --figure
 ```
 
 With the defaults (seed 42, 50 runs, 200 steps):
@@ -75,6 +75,7 @@ The runtime column is a debug build on a CI-class machine; use `--release` for r
 3. Wrap each `predict` and `update` in `MonteCarlo::time`, then `record` the posterior and the
    update's report.
 4. Print `Summary::HEADER` and the summary, and write a `Csv` per run.
-5. Add a function to `PLOTS` in `docs/scripts/plot.py` and embed the SVG on the example's page.
+5. When `options.figure` is set, build a `Figure` from run 0 and `save` it, then embed the SVG on
+   the example's page.
 
 `estimate-examples/examples/random_walk.rs` is the template.

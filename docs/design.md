@@ -83,11 +83,12 @@ decisions that shape the code.
 14. **Naming:** functions and variables have descriptive names (`transition`, `observe`,
     `process_noise`, `measurement_noise`, `kalman_gain`, `innovation_covariance`), never bare
     math symbols. Docs give the symbol next to the name. Standing rule from James, 2026-12-08.
-15. **Example plots:** examples write CSV through the harness (`estimate-examples`), and
-    `docs/scripts/plot.py`, run with `uv run`, renders SVG into `docs/examples/figures/`
-    (option A in #22). It keeps plotting out of the Rust dependency tree and matches the existing
-    `uv` docs tooling; a figure is reproducible from the seed. Rejected: `plotters` (option B), a
-    heavier Rust dependency for output only the docs use.
+15. **Example plots:** examples write CSV through the harness (`estimate-examples`), and draw
+    their user-guide figure in Rust with `estimate_examples::figure::Figure` (`plotters`, SVG
+    backend only) when run with `--figure`. The SVG goes to `docs/examples/figures/` and is
+    reproducible from the seed. `plotters` lives only in the unpublished examples crate, so the
+    core's dependency tree is unchanged. Rejected: a Python plotting script (`uv` + matplotlib),
+    because James wants no Python in the project until the Python bindings, 2026-12-09.
 16. **Examples in CI:** every example runs on each pull request with `--runs 10 --steps 100`
     (`just examples`) and fails if NEES or NIS is inside its 95% bounds on fewer than 80% of
     steps. `estimate-examples` needs `std` and depends on `estimate`'s default features, so the

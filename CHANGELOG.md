@@ -38,7 +38,7 @@ minor version bump (0.x) may contain breaking changes.
   linear case.
 - `estimate-examples` (unpublished): the shared example harness, with a seeded truth simulator,
   RMSE, NEES and NIS against $\chi^2$ bounds, runtime per step and CSV output; a 1-D random-walk
-  example; `docs/scripts/plot.py` for figures; and an `examples` CI job.
+  example; SVG figures drawn in Rust (`figure::Figure`, `--figure`); and an `examples` CI job.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.
