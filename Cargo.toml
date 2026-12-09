@@ -3,13 +3,19 @@ members = ["estimate", "estimate-derive", "estimate-examples", "xtask"]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 authors = ["James Brodovsky"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 homepage = "https://www.estimate.rs"
 repository = "https://github.com/jbrodovsky/estimate"
-categories = ["science", "science::robotics", "mathematics", "no-std", "embedded"]
+categories = [
+    "science",
+    "science::robotics",
+    "mathematics",
+    "no-std",
+    "embedded",
+]
 keywords = ["kalman", "filter", "estimation", "bayesian", "manifold"]
 # Minimum supported Rust version. Keep in sync with rust-toolchain.toml and clippy.toml.
 rust-version = "1.100"
