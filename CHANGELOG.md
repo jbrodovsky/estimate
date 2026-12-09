@@ -42,12 +42,16 @@ minor version bump (0.x) may contain breaking changes.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.
-- The MkDocs user guide and `docs/design.md`.
+- The MkDocs user guide and `docs/design.md`, deployed to GitHub Pages from `main`. User-guide
+  code is pulled from compiled, tested sources (`pymdownx.snippets`).
 - CI and a `justfile` that mirrors it (`just ci`).
 - Community files: CONTRIBUTING, CITATION, CODE_OF_CONDUCT, SECURITY, and issue and pull
   request templates.
 
 ### Changed
+
+- Descriptive names throughout: `Manifold::boxminus(&self, base)`, `axioms::check(base, target,
+  delta, tolerance)` and `AxiomViolation { residual, tolerance }` (was `tol`).
 
 - `arithmetic_side_effects` now allows float scalars (`T`), `nalgebra::Matrix` and
   `nalgebra::Unit` (clippy.toml), so equations stay readable; it still checks integer arithmetic.

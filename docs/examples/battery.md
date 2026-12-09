@@ -128,6 +128,19 @@ The `f32` desktop run is compared against an `f64` run to quantify the precision
 | Flat OCV region | UKF | `GaussianProcess`, `GaussianMeasurement` | v0.2 |
 | Capacity fade, $R_0$ growth | EKF / UKF on the augmented state | as above | v0.2 |
 
+## Building blocks
+
+How the model above maps onto the crate. The example code is written in
+[#26](https://github.com/jbrodovsky/estimate/issues/26).
+
+| Math | In `estimate` |
+|---|---|
+| State $(\text{SoC}, V_1) \in \mathbb{R}^2$ | `nalgebra::Vector2<f32>` (and `f64` for the precision comparison) |
+| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess` with a one-column input matrix for $\tilde I_k$, or a custom `GaussianProcess` if $Q_k$ should depend on the current |
+| Terminal voltage $h(x)$ | a type implementing `GaussianMeasurement` (`Z = Vector1<f32>`) and `LinearizeMeasurement` with the analytic $H$ from the OCV table |
+| Filter | `gaussian::Ekf<Vector2<f32>>` |
+| `no_std` build | `estimate = { git = "https://github.com/jbrodovsky/estimate", default-features = false, features = ["libm"] }` (until it is published); `Const` dimensions only, no allocation, every step returns `Result` and never panics. CI already builds the core for `thumbv7em-none-eabihf` |
+
 ## Code
 
 !!! info "To come"

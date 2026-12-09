@@ -1,6 +1,7 @@
 //! Gaussian filters: mean on the manifold, covariance in its tangent space.
 //!
-//! Roadmap: KF and EKF/ESKF (v0.1); UKF and information filter (v0.2); EnKF (v0.3).
+//! v0.1 ships the KF, EKF and ESKF; the UKF and information filter follow in v0.2 and the EnKF in
+//! v0.3.
 //!
 //! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`], [`Ekf`] and
 //!   `EkfDyn` are aliases of it, not separate types
@@ -335,9 +336,9 @@ impl<X, C> Gaussian<X, C> {
 /// use estimate::model::{LinearMeasurement, LinearProcess};
 /// use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Vector1, Vector2};
 ///
-/// let dt = 1.0;
+/// let time_step = 1.0;
 /// let motion = LinearProcess::new(
-///     Matrix2::new(1.0, dt, 0.0, 1.0),
+///     Matrix2::new(1.0, time_step, 0.0, 1.0),
 ///     Matrix2x1::zeros(),
 ///     Matrix2::new(0.25, 0.5, 0.5, 1.0) * 0.01,
 /// )?;
@@ -678,12 +679,12 @@ mod tests {
     impl Normal {
         fn uniform(&mut self) -> f64 {
             self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.seed;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
+            let mut measurement = self.seed;
+            measurement = (measurement ^ (measurement >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            measurement = (measurement ^ (measurement >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            measurement ^= measurement >> 31;
             // 32 random bits in (0, 1].
-            (f64::from(u32::try_from(z >> 32).unwrap()) + 1.0) / 4_294_967_296.0
+            (f64::from(u32::try_from(measurement >> 32).unwrap()) + 1.0) / 4_294_967_296.0
         }
 
         fn sample(&mut self) -> f64 {

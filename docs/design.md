@@ -23,7 +23,7 @@ decisions that shape the code.
    `usize`), so signatures stay `Result<_, FilterError>`. `Gated` carries no test statistic;
    callers who need it gate themselves using the `UpdateReport`. New variants (UKF mean not
    converging, measurement older than the rollback horizon) land with the issue that returns them.
-8. **`Manifold` signature:** `boxplus(&self, δ) -> Self` and `boxminus(&self, x) -> Tangent<Self>`,
+8. **`Manifold` signature:** `boxplus(&self, δ) -> Self` and `boxminus(&self, base) -> Tangent<Self>`,
    with `y.boxminus(&x)` reading y ⊟ x. Both are infallible: tangent vectors always have
    `tangent_dim()` rows, and callers (filters) uphold that. `Tangent<X>` aliases
    `OVector<X::Scalar, X::Dim>`. The trait carries `where DefaultAllocator: Allocator<Self::Dim>`;
@@ -94,6 +94,13 @@ decisions that shape the code.
     steps. `estimate-examples` needs `std` and depends on `estimate`'s default features, so the
     `no_std` clippy jobs pass `--exclude estimate-examples`; otherwise Cargo's feature
     unification turns `std` back on for the whole workspace.
+17. **Docs hosting:** the user guide deploys to GitHub Pages from `.github/workflows/docs.yml` on
+    every push to `main` (Pages source: GitHub Actions). The API reference is docs.rs once the
+    crate is published. `estimate.rs` (decision 7) can be pointed at Pages later as a custom
+    domain without changing the workflow. Chosen by James, 2026-12-08.
+18. **User-guide code is compiled:** pages include code from tested sources with
+    `pymdownx.snippets` (`--8<-- "path:section"`), so it cannot go stale. Getting started pulls
+    from `estimate/tests/getting_started.rs`.
 
 ## Constraints
 

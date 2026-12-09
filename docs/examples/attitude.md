@@ -111,6 +111,21 @@ growing without bound when the magnetometer is switched off.
 | Right and left perturbation | EKF | `GaussianProcess`, `GaussianMeasurement`, linearization (analytic) | v0.1 |
 | Large errors, high rates | UKF | `GaussianProcess`, `GaussianMeasurement` | v0.2 |
 
+## Building blocks
+
+How the model above maps onto the crate. The example code is written in
+[#25](https://github.com/jbrodovsky/estimate/issues/25).
+
+| Math | In `estimate` |
+|---|---|
+| State $R \in SO(3)$, right or left perturbation | `manifold::so3::So3<f64, Right>` or `So3<f64, Left>`; the side is a type parameter, so one model `impl` generic over `P: Perturbation` can serve both |
+| $\operatorname{Exp}$ / $\operatorname{Log}$ | `So3::from_rotation_vector` and `rotation_vector`; `boxplus` and `boxminus` apply them on the chosen side |
+| Gyro propagation, $Q$ | a type implementing `ProcessModel` (`Input` = measured rate and $\Delta t$), `GaussianProcess` and `LinearizeProcess`, overriding `transition_jacobian` with the analytic $F$ above |
+| Accelerometer, magnetometer | `GaussianMeasurement` with `Z = Vector3<f64>`, and `LinearizeMeasurement` with the analytic $H$ |
+| Gating on NIS | `update` commits the posterior before it returns its `GaussianReport`, so gate on a copy: `let mut candidate = filter.clone();` update `candidate`, and assign it back to `filter` only if `report.nis()` is under the threshold |
+| Covariance reset | `KalmanFilter::with_covariance_reset(true)` applies $P \leftarrow G P G^\top$ after each update |
+| Filter | `gaussian::Ekf<So3<f64, Right>>` |
+
 ## Code
 
 !!! info "To come"

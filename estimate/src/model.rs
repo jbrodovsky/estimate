@@ -57,11 +57,11 @@
 //! }
 //!
 //! impl GaussianProcess<Vector2<f64>> for ConstantVelocity {
-//!     fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
-//!         Vector2::new(state.x + state.y * dt, state.y)
+//!     fn transition(&self, state: &Vector2<f64>, time_step: &f64) -> Vector2<f64> {
+//!         Vector2::new(state.x + state.y * time_step, state.y)
 //!     }
-//!     fn process_noise(&self, _state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> {
-//!         let noise_gain = Vector2::new(0.5 * dt * dt, *dt);
+//!     fn process_noise(&self, _state: &Vector2<f64>, time_step: &f64) -> Matrix2<f64> {
+//!         let noise_gain = Vector2::new(0.5 * time_step * time_step, *time_step);
 //!         noise_gain * noise_gain.transpose() * self.acceleration_variance
 //!     }
 //! }
@@ -250,11 +250,11 @@ where
     /// #     type Input = f64;
     /// # }
     /// # impl GaussianProcess<Vector1<f64>> for Drift {
-    /// #     fn transition(&self, state: &Vector1<f64>, dt: &f64) -> Vector1<f64> {
-    /// #         state.add_scalar(*dt)
+    /// #     fn transition(&self, state: &Vector1<f64>, time_step: &f64) -> Vector1<f64> {
+    /// #         state.add_scalar(*time_step)
     /// #     }
-    /// #     fn process_noise(&self, _state: &Vector1<f64>, dt: &f64) -> Matrix1<f64> {
-    /// #         Matrix1::new(*dt)
+    /// #     fn process_noise(&self, _state: &Vector1<f64>, time_step: &f64) -> Matrix1<f64> {
+    /// #         Matrix1::new(*time_step)
     /// #     }
     /// # }
     /// // x' = x + Δt
@@ -283,11 +283,11 @@ where
     /// #     type Input = f64;
     /// # }
     /// # impl GaussianProcess<Vector1<f64>> for Drift {
-    /// #     fn transition(&self, state: &Vector1<f64>, dt: &f64) -> Vector1<f64> {
-    /// #         state.add_scalar(*dt)
+    /// #     fn transition(&self, state: &Vector1<f64>, time_step: &f64) -> Vector1<f64> {
+    /// #         state.add_scalar(*time_step)
     /// #     }
-    /// #     fn process_noise(&self, _state: &Vector1<f64>, dt: &f64) -> Matrix1<f64> {
-    /// #         Matrix1::new(*dt)
+    /// #     fn process_noise(&self, _state: &Vector1<f64>, time_step: &f64) -> Matrix1<f64> {
+    /// #         Matrix1::new(*time_step)
     /// #     }
     /// # }
     /// // Q = Δt: variance grows linearly with time.
@@ -497,18 +497,18 @@ where
     /// #     type Input = f64;
     /// # }
     /// impl GaussianProcess<Vector2<f64>> for Pendulum {
-    ///     fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
-    ///         Vector2::new(state.x + state.y * dt, state.y - state.x.sin() * dt)
+    ///     fn transition(&self, state: &Vector2<f64>, time_step: &f64) -> Vector2<f64> {
+    ///         Vector2::new(state.x + state.y * time_step, state.y - state.x.sin() * time_step)
     ///     }
-    ///     fn process_noise(&self, _state: &Vector2<f64>, dt: &f64) -> Matrix2<f64> {
-    ///         Matrix2::identity() * *dt
+    ///     fn process_noise(&self, _state: &Vector2<f64>, time_step: &f64) -> Matrix2<f64> {
+    ///         Matrix2::identity() * *time_step
     ///     }
     /// }
     /// impl LinearizeProcess<Vector2<f64>> for Pendulum {}
     ///
-    /// let (state, dt) = (Vector2::new(0.3_f64, 1.0), 0.1);
-    /// let analytic = Matrix2::new(1.0, dt, -state.x.cos() * dt, 1.0);
-    /// assert!((Pendulum.transition_jacobian(&state, &dt)? - analytic).norm() < 1e-9);
+    /// let (state, time_step) = (Vector2::new(0.3_f64, 1.0), 0.1);
+    /// let analytic = Matrix2::new(1.0, time_step, -state.x.cos() * time_step, 1.0);
+    /// assert!((Pendulum.transition_jacobian(&state, &time_step)? - analytic).norm() < 1e-9);
     /// # Ok::<(), FilterError>(())
     /// ```
     fn transition_jacobian(&self, state: &X, input: &Self::Input) -> Result<StateMatrix<X>, FilterError> {
@@ -646,10 +646,10 @@ where
 /// use estimate::nalgebra::{Matrix2, Matrix2x1, Vector1, Vector2};
 ///
 /// // Constant velocity with an acceleration input, Δt = 1.
-/// let dt = 1.0;
+/// let time_step = 1.0;
 /// let model = LinearProcess::new(
-///     Matrix2::new(1.0, dt, 0.0, 1.0),
-///     Matrix2x1::new(0.5 * dt * dt, dt),
+///     Matrix2::new(1.0, time_step, 0.0, 1.0),
+///     Matrix2x1::new(0.5 * time_step * time_step, time_step),
 ///     Matrix2::identity() * 0.01,
 /// )?;
 /// let next = model.transition(&Vector2::new(0.0, 1.0), &Vector1::new(2.0));
@@ -1022,10 +1022,10 @@ mod tests {
     }
 
     impl GaussianProcess<Vector2<f64>> for Nonlinear {
-        fn transition(&self, state: &Vector2<f64>, dt: &f64) -> Vector2<f64> {
-            Vector2::new(state.x + state.y.sin() * dt, state.x * state.y)
+        fn transition(&self, state: &Vector2<f64>, time_step: &f64) -> Vector2<f64> {
+            Vector2::new(state.x + state.y.sin() * time_step, state.x * state.y)
         }
-        fn process_noise(&self, _x: &Vector2<f64>, _dt: &f64) -> Matrix2<f64> {
+        fn process_noise(&self, _x: &Vector2<f64>, _time_step: &f64) -> Matrix2<f64> {
             Matrix2::identity()
         }
     }
@@ -1034,10 +1034,10 @@ mod tests {
 
     proptest! {
         #[test]
-        fn euclidean_fd_matches_analytic(x0 in -3.0..3.0_f64, x1 in -3.0..3.0_f64, dt in 0.0..1.0_f64) {
+        fn euclidean_fd_matches_analytic(x0 in -3.0..3.0_f64, x1 in -3.0..3.0_f64, time_step in 0.0..1.0_f64) {
             let state = Vector2::new(x0, x1);
-            let analytic = Matrix2::new(1.0, x1.cos() * dt, x1, x0);
-            let finite_difference = Nonlinear.transition_jacobian(&state, &dt)?;
+            let analytic = Matrix2::new(1.0, x1.cos() * time_step, x1, x0);
+            let finite_difference = Nonlinear.transition_jacobian(&state, &time_step)?;
             prop_assert!((finite_difference - analytic).norm() < 1e-8, "{finite_difference} vs {analytic}");
         }
 
@@ -1051,10 +1051,10 @@ mod tests {
         ) {
             let attitude = So3::<f64, Right>::from_rotation_vector(&Vector3::from(phi));
             let omega = Vector3::from(omega);
-            let dt = 0.1;
-            let rotation = So3::<f64, Right>::from_rotation_vector(&(omega * dt));
+            let time_step = 0.1;
+            let rotation = So3::<f64, Right>::from_rotation_vector(&(omega * time_step));
             let analytic_transition = rotation.unit_quaternion().to_rotation_matrix().matrix().transpose();
-            let finite_difference_f = Gyro.transition_jacobian(&attitude, &(omega, dt))?;
+            let finite_difference_f = Gyro.transition_jacobian(&attitude, &(omega, time_step))?;
             prop_assert!((finite_difference_f - analytic_transition).norm() < 1e-8, "{finite_difference_f} vs {analytic_transition}");
 
             let g_body = attitude.unit_quaternion().inverse() * GRAVITY;
@@ -1074,8 +1074,8 @@ mod tests {
     }
 
     impl GaussianProcess<So3<f64, Right>> for Gyro {
-        fn transition(&self, state: &So3<f64, Right>, (omega, dt): &(Vector3<f64>, f64)) -> So3<f64, Right> {
-            state.boxplus(&(omega * *dt))
+        fn transition(&self, state: &So3<f64, Right>, (omega, time_step): &(Vector3<f64>, f64)) -> So3<f64, Right> {
+            state.boxplus(&(omega * *time_step))
         }
         fn process_noise(&self, _x: &So3<f64, Right>, _input: &(Vector3<f64>, f64)) -> Matrix3<f64> {
             Matrix3::identity()

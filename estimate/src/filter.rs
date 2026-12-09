@@ -92,11 +92,11 @@
 //! impl Update<Direct> for ScalarFilter {
 //!     type Report = LogLikelihood;
 //!     /// S = P + R, K = P / S, x ← x + K (z − x), P ← (1 − K) P
-//!     fn update(&mut self, model: &Direct, z: &f64) -> Result<LogLikelihood, FilterError> {
+//!     fn update(&mut self, model: &Direct, measurement: &f64) -> Result<LogLikelihood, FilterError> {
 //!         let Normal { mean, variance } = self.belief;
 //!         let innovation_variance = variance + model.variance;
 //!         let gain = variance / innovation_variance;
-//!         let innovation = z - mean;
+//!         let innovation = measurement - mean;
 //!         self.belief = Normal { mean: mean + gain * innovation, variance: (1.0 - gain) * variance };
 //!         let log_likelihood = -0.5 * (innovation * innovation / innovation_variance + (2.0 * core::f64::consts::PI * innovation_variance).ln());
 //!         Ok(LogLikelihood(log_likelihood))
@@ -110,9 +110,9 @@
 //! {
 //!     let (motion, sensor) = (RandomWalk { variance: 0.1 }, Direct { variance: 1.0 });
 //!     let mut total = 0.0;
-//!     for z in measurements {
+//!     for measurement in measurements {
 //!         filter.predict(&motion, &())?;
-//!         total += filter.update(&sensor, z)?.log_marginal_likelihood();
+//!         total += filter.update(&sensor, measurement)?.log_marginal_likelihood();
 //!     }
 //!     Ok(total)
 //! }
@@ -221,8 +221,8 @@ pub trait Filter {
 /// }
 ///
 /// impl Predict<Velocity> for Position {
-///     fn predict(&mut self, model: &Velocity, dt: &f64) -> Result<(), FilterError> {
-///         let next = self.0 + model.0 * dt;
+///     fn predict(&mut self, model: &Velocity, time_step: &f64) -> Result<(), FilterError> {
+///         let next = self.0 + model.0 * time_step;
 ///         if !next.is_finite() {
 ///             return Err(FilterError::NonFinite); // belief untouched
 ///         }
@@ -278,8 +278,8 @@ pub trait Predict<P: ProcessModel<Self::State>>: Filter {
     /// #     type Input = f64;
     /// # }
     /// # impl Predict<Velocity> for Position {
-    /// #     fn predict(&mut self, model: &Velocity, dt: &f64) -> Result<(), FilterError> {
-    /// #         self.0 += model.0 * dt;
+    /// #     fn predict(&mut self, model: &Velocity, time_step: &f64) -> Result<(), FilterError> {
+    /// #         self.0 += model.0 * time_step;
     /// #         Ok(())
     /// #     }
     /// # }
@@ -345,15 +345,15 @@ pub trait Predict<P: ProcessModel<Self::State>>: Filter {
 ///
 /// impl Update<Metres> for Latest {
 ///     type Report = Report;
-///     fn update(&mut self, _model: &Metres, z: &f64) -> Result<Report, FilterError> {
-///         self.0 = *z;
+///     fn update(&mut self, _model: &Metres, measurement: &f64) -> Result<Report, FilterError> {
+///         self.0 = *measurement;
 ///         Ok(Report)
 ///     }
 /// }
 /// impl Update<Millimetres> for Latest {
 ///     type Report = Report;
-///     fn update(&mut self, _model: &Millimetres, z: &i32) -> Result<Report, FilterError> {
-///         self.0 = f64::from(*z) / 1000.0;
+///     fn update(&mut self, _model: &Millimetres, measurement: &i32) -> Result<Report, FilterError> {
+///         self.0 = f64::from(*measurement) / 1000.0;
 ///         Ok(Report)
 ///     }
 /// }
@@ -416,8 +416,8 @@ pub trait Update<H: MeasurementModel<Self::State>>: Filter {
     /// # }
     /// # impl Update<Metres> for Latest {
     /// #     type Report = Report;
-    /// #     fn update(&mut self, _model: &Metres, z: &f64) -> Result<Report, FilterError> {
-    /// #         self.0 = *z;
+    /// #     fn update(&mut self, _model: &Metres, measurement: &f64) -> Result<Report, FilterError> {
+    /// #         self.0 = *measurement;
     /// #         Ok(Report)
     /// #     }
     /// # }

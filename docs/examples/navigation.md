@@ -231,6 +231,20 @@ linear/nonlinear model of the marginalized particle filter (Schön, Gustafsson a
 | Delayed GNSS | Rollback, delayed horizon over the EKF | as the EKF | v0.2 |
 | Map matching + biases | RBPF | mixed conditionally linear model | v0.3 |
 
+## Building blocks
+
+How the model above maps onto the crate. The example code is written in
+[#24](https://github.com/jbrodovsky/estimate/issues/24).
+
+| Math | In `estimate` |
+|---|---|
+| State $(p, \theta) \in \mathbb{R}^2 \times SO(2)$ | a `Pose` struct (a `Vector2<f64>` and a `manifold::so2::So2<f64>`) with a hand-written `Manifold` impl: `Dim = U3`, $\boxplus$ and $\boxminus$ componentwise as above. `#[derive(Manifold)]` is not in v0.1, so this example is also the walkthrough for writing a `Manifold`; test it with `manifold::axioms::check` |
+| Odometry $f(x, \tilde u)$, $Q$ | a type implementing `ProcessModel` (`Input` = measured speed and turn rate, and $\Delta t$), `GaussianProcess` (`transition`, `process_noise`) and `LinearizeProcess` |
+| GNSS | `GaussianMeasurement` with `Z = Vector2<f64>` |
+| Compass | `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
+| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`) |
+| Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
+
 ## Code
 
 !!! info "To come"
