@@ -61,6 +61,7 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Concepts:
+      - Bayesian Estimation: concepts/bayesian-estimation.md
       - Manifolds: concepts/manifolds.md
       - Models: concepts/models.md
       - Filters: concepts/filters.md
