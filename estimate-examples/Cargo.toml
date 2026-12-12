@@ -17,5 +17,8 @@ plotters = { version = "0.3", default-features = false, features = ["svg_backend
 rand = "0.10"
 rand_distr = "0.6"
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

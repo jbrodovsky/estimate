@@ -159,6 +159,7 @@ dependencies = [
  "estimate",
  "nalgebra",
  "plotters",
+ "proptest",
  "rand",
  "rand_distr",
 ]

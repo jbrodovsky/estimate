@@ -12,6 +12,9 @@
 //! - [`Csv`] — one file per run, for analysis outside the example
 //! - [`figure::Figure`] — an SVG chart of one run for the example's page, written with `--figure`
 //!
+//! The models of each example family live in a module of their own, so later examples reuse them:
+//! [`tracking`].
+//!
 //! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
 //! (where its covariance lives), so manifold states work unchanged:
 //!
@@ -78,6 +81,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
 pub mod figure;
+pub mod tracking;
 
 /// Command-line options shared by every example: `--seed`, `--runs`, `--steps` and `--figure`.
 ///
@@ -654,8 +658,35 @@ pub fn chi_squared_bounds(samples: u32, dof: u32) -> (f64, f64) {
     )
 }
 
-/// The $p$-quantile of $\chi^2_k$, by bisection on its CDF $P(k/2, x/2)$.
-fn chi_squared_quantile(probability: f64, dof: f64) -> f64 {
+/// The $p$-quantile of $\chi^2_k$: the value a $\chi^2_k$ sample stays below with probability $p$.
+///
+/// Found by bisection on the CDF, exact to about $10^{-9}$:
+///
+/// ```math
+/// P\!\left(\tfrac{k}{2}, \tfrac{\chi^2_k(p)}{2}\right) = p
+/// ```
+///
+/// Use it for one-sided checks, such as the fraction of NEES samples above $\chi^2_n(0.99)$, which
+/// is 1% for a consistent filter.
+///
+/// # Arguments
+///
+/// * `probability` - The probability $p$, in $(0, 1)$.
+/// * `dof` - The degrees of freedom $k$ (positive).
+///
+/// # Returns
+///
+/// $\chi^2_k(p)$.
+///
+/// # Examples
+///
+/// ```
+/// use estimate_examples::chi_squared_quantile;
+///
+/// // 99% of chi-squared(4) samples are below 13.277.
+/// assert!((chi_squared_quantile(0.99, 4.0) - 13.2767).abs() < 1e-3);
+/// ```
+pub fn chi_squared_quantile(probability: f64, dof: f64) -> f64 {
     let shape = 0.5 * dof;
     let cdf = |value: f64| regularized_lower_gamma(shape, 0.5 * value);
     let mut low = 0.0;
@@ -812,7 +843,8 @@ impl Consistency {
 /// use estimate_examples::MonteCarlo;
 ///
 /// let metrics = MonteCarlo::new(100, 50);
-/// assert_eq!(metrics.summary("none").rmse, 0.0);
+/// // Nothing recorded yet.
+/// assert!(metrics.summary("none").rmse.is_nan());
 /// ```
 #[derive(Clone, Debug)]
 pub struct MonteCarlo {
@@ -911,22 +943,144 @@ impl MonteCarlo {
         M: Dim,
         DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim> + Allocator<M> + Allocator<M, M>,
     {
+        self.record_estimate(step, estimate, covariance, truth)?;
+        self.record_innovation(step, report);
+        Ok(())
+    }
+
+    /// Records the posterior of one step of one run against the truth: the NEES and RMSE only.
+    ///
+    /// For a filter with several sensors, record the estimate here once per step, and each
+    /// sensor's innovations with [`record_innovation`](MonteCarlo::record_innovation) on an
+    /// accumulator of its own, so each NIS is checked against its own degrees of freedom.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step index $k$, from 0.
+    /// * `estimate` - The posterior mean $\hat x_k$.
+    /// * `covariance` - The posterior covariance $P_k$.
+    /// * `truth` - The true state $x_k$.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once recorded.
+    ///
+    /// # Errors
+    ///
+    /// As for [`nees`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    /// use estimate_examples::MonteCarlo;
+    ///
+    /// let mut metrics = MonteCarlo::new(1, 1);
+    /// metrics.record_estimate(0, &Vector1::new(2.0), &Matrix1::new(4.0), &Vector1::new(0.0))?;
+    /// let summary = metrics.summary("estimate only");
+    /// assert_eq!(summary.nees.mean, 1.0);
+    /// assert_eq!(summary.nis.steps_checked, 0);
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub fn record_estimate<X>(
+        &mut self,
+        step: usize,
+        estimate: &X,
+        covariance: &StateMatrix<X>,
+        truth: &X,
+    ) -> Result<(), FilterError>
+    where
+        X: Manifold<Scalar = f64>,
+        DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+    {
         let value = nees(estimate, covariance, truth)?;
         let error = truth.boxminus(estimate);
         self.squared_error.0 += error.norm_squared();
         self.squared_error.1 += 1.0;
-        let state_dof = u32::try_from(error.nrows()).unwrap_or(u32::MAX);
-        let measurement_dof = u32::try_from(report.innovation().nrows()).unwrap_or(u32::MAX);
-        self.dof = (state_dof, measurement_dof);
+        self.dof.0 = u32::try_from(error.nrows()).unwrap_or(u32::MAX);
         if let Some(slot) = self.nees.get_mut(step) {
             slot.0 += value;
             slot.1 = slot.1.saturating_add(1);
         }
+        Ok(())
+    }
+
+    /// Records one update's innovation: the NIS only.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step index $k$, from 0.
+    /// * `report` - The update's report.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::covariance::{Covariance, Dense};
+    /// # use estimate::gaussian::GaussianReport;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// use estimate_examples::MonteCarlo;
+    ///
+    /// // S = 1 + 1 = 2 and y = 2, so the NIS is 2.
+    /// # let gain = Dense::new(Matrix1::new(1.0))?.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// # let report = GaussianReport::new(&gain, Vector1::new(2.0))?;
+    /// let mut compass = MonteCarlo::new(1, 1);
+    /// compass.record_innovation(0, &report);
+    /// assert!((compass.summary("compass").nis.mean - 2.0).abs() < 1e-12);
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub fn record_innovation<M>(&mut self, step: usize, report: &GaussianReport<f64, M>)
+    where
+        M: Dim,
+        DefaultAllocator: Allocator<M> + Allocator<M, M>,
+    {
+        self.dof.1 = u32::try_from(report.innovation().nrows()).unwrap_or(u32::MAX);
         if let Some(slot) = self.nis.get_mut(step) {
             slot.0 += report.nis();
             slot.1 = slot.1.saturating_add(1);
         }
-        Ok(())
+    }
+
+    /// The NEES at each step, averaged over runs.
+    ///
+    /// # Returns
+    ///
+    /// One value per step: $\frac{1}{N} \sum_i \text{NEES}_{i,k}$, or NaN for a step that does not
+    /// have a sample from every run.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    /// use estimate_examples::MonteCarlo;
+    ///
+    /// let mut metrics = MonteCarlo::new(2, 2);
+    /// metrics.record_estimate(0, &Vector1::new(1.0), &Matrix1::new(1.0), &Vector1::new(0.0))?;
+    /// metrics.record_estimate(0, &Vector1::new(3.0), &Matrix1::new(1.0), &Vector1::new(0.0))?;
+    /// let average = metrics.nees_per_step();
+    /// assert_eq!(average[0], 5.0);
+    /// assert!(average[1].is_nan());
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub fn nees_per_step(&self) -> Vec<f64> {
+        per_step_average(&self.nees, self.runs)
+    }
+
+    /// The NIS at each step, averaged over runs.
+    ///
+    /// # Returns
+    ///
+    /// One value per step, or NaN for a step that does not have a sample from every run.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_examples::MonteCarlo;
+    ///
+    /// let metrics = MonteCarlo::new(3, 4);
+    /// assert_eq!(metrics.nis_per_step().len(), 4);
+    /// ```
+    pub fn nis_per_step(&self) -> Vec<f64> {
+        per_step_average(&self.nis, self.runs)
     }
 
     /// Runs `work` and adds its wall-clock time to the per-step runtime.
@@ -979,7 +1133,7 @@ impl MonteCarlo {
         let rmse = if self.squared_error.1 > 0.0 {
             (self.squared_error.0 / self.squared_error.1).sqrt()
         } else {
-            0.0
+            f64::NAN
         };
         Summary {
             name: name.to_owned(),
@@ -989,6 +1143,19 @@ impl MonteCarlo {
             runtime_per_step: self.runtime.0.checked_div(self.runtime.1),
         }
     }
+}
+
+/// Per-step sums over runs, divided by the number of runs; NaN where a run is missing.
+fn per_step_average(sums: &[(f64, u32)], runs: u32) -> Vec<f64> {
+    sums.iter()
+        .map(|&(sum, samples)| {
+            if samples == runs && runs > 0 {
+                sum / f64::from(runs)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect()
 }
 
 /// The result of a Monte Carlo evaluation, printed as one row of a table.
@@ -1006,7 +1173,7 @@ impl MonteCarlo {
 pub struct Summary {
     /// The label, usually the filter's name.
     pub name: String,
-    /// Root mean squared error over every run and step.
+    /// Root mean squared error over every run and step, or NaN if no estimate was recorded.
     pub rmse: f64,
     /// NEES statistics.
     pub nees: Consistency,
@@ -1024,7 +1191,11 @@ impl Summary {
 
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A column with nothing recorded (an innovation-only accumulator has no NEES) prints "-".
         let consistency = |statistic: &Consistency| {
+            if statistic.mean.is_nan() {
+                return "-".to_owned();
+            }
             format!(
                 "{:6.3} [{:5.3}, {:5.3}] {:5.1}%",
                 statistic.mean,
@@ -1033,15 +1204,20 @@ impl fmt::Display for Summary {
                 100.0 * statistic.fraction_inside
             )
         };
+        let rmse = if self.rmse.is_nan() {
+            "-".to_owned()
+        } else {
+            format!("{:.4}", self.rmse)
+        };
         let micros = self.runtime_per_step.map_or_else(
             || "-".to_owned(),
             |duration| format!("{:.2}", duration.as_secs_f64() * 1e6),
         );
         write!(
             f,
-            "{:<14} {:8.4}  {:<34} {:<34} {}",
+            "{:<14} {:>8}  {:<34} {:<34} {}",
             self.name,
-            self.rmse,
+            rmse,
             consistency(&self.nees),
             consistency(&self.nis),
             micros
@@ -1199,7 +1375,7 @@ fn output_directory() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonteCarlo, Options, chi_squared_bounds};
+    use super::{MonteCarlo, Options, chi_squared_bounds, chi_squared_quantile};
     use crate::{Simulator, nees};
 
     /// Bounds against tabulated $\chi^2$ quantiles.
@@ -1259,7 +1435,7 @@ mod tests {
             (0.025, 100.0, 74.221_93),
             (0.975, 100.0, 129.561_2),
         ] {
-            let quantile = super::chi_squared_quantile(probability, dof);
+            let quantile = chi_squared_quantile(probability, dof);
             assert!(
                 (quantile - expected).abs() < 1e-5 * expected.max(1.0),
                 "{probability} {dof}: {quantile}"
