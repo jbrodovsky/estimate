@@ -48,6 +48,10 @@ minor version bump (0.x) may contain breaking changes.
   over the core's unit, property and integration tests, at least 90% of lines.
 - Community files: CONTRIBUTING, CITATION, CODE_OF_CONDUCT, SECURITY, and issue and pull
   request templates.
+- CI: a `Semver` workflow that runs cargo-semver-checks on pull requests against the latest
+  crates.io release (skipped until a crate is published), and checks weekly for a
+  semver-incompatible nalgebra release. Policy: a breaking nalgebra update is a breaking
+  `estimate` release (minor while 0.x). See "Versioning" in CONTRIBUTING.md.
 
 ### Changed
 

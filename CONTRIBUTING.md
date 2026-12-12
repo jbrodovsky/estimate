@@ -126,6 +126,19 @@ is consistent, following the README's
   change.
 - Fill in the checklist in the pull request template.
 
+## Versioning
+
+`estimate` follows [Semantic Versioning](https://semver.org/). The `Semver` workflow runs
+[cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) on every pull request
+against the latest release on crates.io, so an accidental breaking change fails CI.
+
+nalgebra is part of the public API: states, covariances and Jacobians are nalgebra types, and
+`estimate::nalgebra` re-exports the crate. Moving to a semver-incompatible nalgebra release is
+therefore a breaking change for `estimate`: a minor bump while `estimate` is 0.x, a major bump
+after 1.0. The same workflow checks crates.io weekly and opens an issue when such a nalgebra
+release is out. While nalgebra is itself 0.x, a 1.0 of `estimate` would need a major release for
+every nalgebra update.
+
 ## Code of conduct
 
 Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
