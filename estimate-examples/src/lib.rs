@@ -13,7 +13,8 @@
 //! - [`figure::Figure`] — an SVG chart of one run for the example's page, written with `--figure`
 //!
 //! The models of each example family live in a module of their own, so later examples reuse them:
-//! [`tracking`], [`navigation`] and [`attitude`].
+//! [`tracking`], [`navigation`] and [`attitude`]. The battery example's model and filter live in
+//! the `no_std` crate `estimate-battery` instead, because its firmware compiles them too.
 //!
 //! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
 //! (where its covariance lives), so manifold states work unchanged:
