@@ -13,7 +13,7 @@
 //! - [`figure::Figure`] — an SVG chart of one run for the example's page, written with `--figure`
 //!
 //! The models of each example family live in a module of their own, so later examples reuse them:
-//! [`tracking`].
+//! [`tracking`] and [`navigation`].
 //!
 //! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
 //! (where its covariance lives), so manifold states work unchanged:
@@ -81,6 +81,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
 pub mod figure;
+pub mod navigation;
 pub mod tracking;
 
 /// Command-line options shared by every example: `--seed`, `--runs`, `--steps` and `--figure`.
