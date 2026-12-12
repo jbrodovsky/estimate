@@ -1035,9 +1035,36 @@ impl MonteCarlo {
         M: Dim,
         DefaultAllocator: Allocator<M> + Allocator<M, M>,
     {
-        self.dof.1 = u32::try_from(report.innovation().nrows()).unwrap_or(u32::MAX);
+        let dof = u32::try_from(report.innovation().nrows()).unwrap_or(u32::MAX);
+        self.record_nis(step, report.nis(), dof);
+    }
+
+    /// Records one update's NIS, given as a value.
+    ///
+    /// For an estimator that reports the NIS rather than a [`GaussianReport`].
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step index $k$, from 0.
+    /// * `nis` - The update's NIS, $y^\top S^{-1} y$.
+    /// * `dof` - The measurement dimension $m$, the NIS's degrees of freedom.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_examples::MonteCarlo;
+    ///
+    /// let mut voltage = MonteCarlo::new(1, 2);
+    /// voltage.record_nis(0, 0.5, 1);
+    /// voltage.record_nis(1, 1.5, 1);
+    /// let summary = voltage.summary("voltage");
+    /// assert!((summary.nis.mean - 1.0).abs() < 1e-12);
+    /// assert_eq!(summary.nis.dof, 1);
+    /// ```
+    pub fn record_nis(&mut self, step: usize, nis: f64, dof: u32) {
+        self.dof.1 = dof;
         if let Some(slot) = self.nis.get_mut(step) {
-            slot.0 += report.nis();
+            slot.0 += nis;
             slot.1 = slot.1.saturating_add(1);
         }
     }

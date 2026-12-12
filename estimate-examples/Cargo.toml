@@ -18,6 +18,8 @@ rand = "0.10"
 rand_distr = "0.6"
 
 [dev-dependencies]
+# The battery example's model and filter, shared with its firmware.
+estimate-battery = { path = "../estimate-battery" }
 proptest.workspace = true
 
 [lints]
