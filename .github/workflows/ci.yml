@@ -148,3 +148,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # No std on the target, so any accidental std use in the core fails to link here.
       - run: cargo build -p estimate --no-default-features --features libm --target thumbv7em-none-eabihf
+      # The battery example's model, filter and firmware, linted as the target sees them: the
+      # clippy job only builds the firmware's host half.
+      - run: cargo clippy -p estimate-battery -p estimate-battery-firmware --target thumbv7em-none-eabihf
+      - run: cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
+      - name: Footprint (flash is .vector_table + .text + .rodata + .data, RAM is .data + .bss + stack)
+        run: size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
+
+  qemu:
+    name: battery firmware under QEMU (Cortex-M4F)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
+      - run: cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
+      # mps2-an386 is a Cortex-M4 with an FPU, which a thumbv7em-none-eabihf binary needs (the
+      # lm3s6965evb is a Cortex-M3 without one). Semihosting carries the report to stdout and the
+      # exit status back; `-icount shift=0` ties SysTick to instructions executed, so the
+      # firmware's cost per step is an instruction count.
+      - name: Run under QEMU
+        run: >-
+          timeout 300 qemu-system-arm -machine mps2-an386 -nographic
+          -semihosting-config enable=on,target=native -icount shift=0
+          -kernel target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
+          > target/battery-qemu.txt
+      - run: cat target/battery-qemu.txt
+      # The same code and recording on the host: the rows must agree to the stated tolerance.
+      - run: cargo run --release -p estimate-battery-firmware -- --compare target/battery-qemu.txt

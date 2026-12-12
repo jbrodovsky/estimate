@@ -39,6 +39,16 @@ minor version bump (0.x) may contain breaking changes.
 - `estimate-examples` (unpublished): the shared example harness, with a seeded truth simulator,
   RMSE, NEES and NIS against $\chi^2$ bounds, runtime per step and CSV output; a 1-D random-walk
   example; SVG figures drawn in Rust (`figure::Figure`, `--figure`); and an `examples` CI job.
+  Per-step NEES and NIS (`MonteCarlo::record_estimate`, `record_innovation`, `record_nis`,
+  `nees_per_step`, `nis_per_step`) and `chi_squared_quantile`.
+- Four worked examples, each with a user-guide page, figures, and consistency checks that fail
+  the run: 2-D target tracking (a KF on Cartesian and an EKF on range-bearing measurements), 2-D
+  navigation on $\mathbb{R}^2 \times SO(2)$ (against an EKF that does not wrap the heading),
+  attitude on $SO(3)$ with the right and the left perturbation, and battery state of charge.
+- `estimate-battery` (unpublished): the battery example's `no_std` model and EKF, generic over
+  the scalar, with a monotone piecewise-cubic OCV curve; its bare-metal firmware for
+  `thumbv7em-none-eabihf`; and a `qemu` CI job that runs the firmware on an emulated Cortex-M4F
+  and checks its estimates against the same code on the host.
 - The `std`, `alloc` and `libm` features. The core is `no_std` and builds for
   `thumbv7em-none-eabihf`.
 - A doc-comment standard, enforced by `cargo xtask doc-lint`, with KaTeX math in rustdoc.

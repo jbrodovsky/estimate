@@ -90,10 +90,15 @@ decisions that shape the code.
     core's dependency tree is unchanged. Rejected: a Python plotting script (`uv` + matplotlib),
     because James wants no Python in the project until the Python bindings, 2026-12-09.
 16. **Examples in CI:** every example runs on each pull request with `--runs 10 --steps 100`
-    (`just examples`) and fails if NEES or NIS is inside its 95% bounds on fewer than 80% of
-    steps. `estimate-examples` needs `std` and depends on `estimate`'s default features, so the
-    `no_std` clippy jobs pass `--exclude estimate-examples`; otherwise Cargo's feature
-    unification turns `std` back on for the whole workspace.
+    (`just examples`) and fails if its consistency checks fail. By default NEES and NIS must be
+    inside their 95% bounds on at least 80% of steps. Where the estimation error is correlated
+    over long stretches (navigation), or has a part shared by every run (the battery's current
+    bias), the per-step NEES swings even when the filter is right on average; those examples
+    check that the mean NEES is inside its bounds instead, after the filter has converged from
+    its prior if that takes time (attitude, battery). `estimate-examples` needs `std` and
+    depends on `estimate`'s default features, so the `no_std` clippy jobs pass
+    `--exclude estimate-examples`; otherwise Cargo's feature unification turns `std` back on for
+    the whole workspace.
 17. **Docs hosting:** the user guide deploys to GitHub Pages from `.github/workflows/docs.yml` on
     every push to `main` (Pages source: GitHub Actions). The API reference is docs.rs once the
     crate is published. `estimate.rs` (decision 7) can be pointed at Pages later as a custom
@@ -101,6 +106,19 @@ decisions that shape the code.
 18. **User-guide code is compiled:** pages include code from tested sources with
     `pymdownx.snippets` (`--8<-- "path:section"`), so it cannot go stale. Getting started pulls
     from `estimate/tests/getting_started.rs`.
+19. **The embedded demonstration (#26):** the battery example's model and filter live in
+    `estimate-battery`, a `no_std` crate generic over the scalar, compiled unchanged into the
+    desktop example and into `estimate-battery/firmware`, a cortex-m-rt binary for
+    `thumbv7em-none-eabihf`. The firmware is a workspace member that also builds for the host,
+    where it replays the same recording with std, so the workspace clippy and test jobs need no
+    exclusions; the `bare-metal` job lints and builds it for the target. CI's `qemu` job runs it
+    on QEMU's `mps2-an386`, a Cortex-M4 with an FPU. The `lm3s6965evb` first planned is a
+    Cortex-M3 without one, so it cannot run an `eabihf` binary. The job checks the target's
+    estimates against the host's to $10^{-5}$; they agree exactly. Its link arguments come from
+    a build script, because CI's `RUSTFLAGS` would replace a `.cargo/config.toml` `rustflags`
+    entry. Its input is run 0 of the desktop example, committed as
+    `estimate-battery/data/drive.bin` (86 KB) and embedded with `include_bytes!`. Cost per step
+    is an instruction count under QEMU's `-icount`, since QEMU does not model cycles.
 
 ## Constraints
 

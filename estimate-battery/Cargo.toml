@@ -1,0 +1,22 @@
+[package]
+name = "estimate-battery"
+description = "Battery state of charge with an EKF: one no_std model and filter for the desktop and for microcontrollers."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# An example, never published: the desktop example and the bare-metal firmware share it.
+publish = false
+
+[dependencies]
+# No std: the same code runs on a Cortex-M4F. `libm` supplies the float math there.
+estimate = { path = "../estimate", default-features = false, features = ["libm"] }
+nalgebra.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

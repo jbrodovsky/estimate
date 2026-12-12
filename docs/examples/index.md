@@ -2,8 +2,9 @@
 
 !!! note "Models first"
     Each example page starts with the mathematical model: the system, the state, and what is
-    observed. Code and results are added as each example is implemented. Progress is tracked
-    under the [`example` label](https://github.com/jbrodovsky/estimate/labels/example).
+    observed. Code and results are added as each example is implemented: tracking, navigation,
+    attitude and battery have theirs for v0.1. Progress is tracked under the
+    [`example` label](https://github.com/jbrodovsky/estimate/labels/example).
 
 Every filter gets at least one example, and most get two: one in navigation, where state
 estimation is the everyday tool, and one somewhere else, to show that the filters never know
@@ -14,8 +15,8 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 
 | Filter | [Tracking](tracking.md) | [Navigation](navigation.md) | [Attitude](attitude.md) | [Epidemic](epidemic.md) | [Battery](battery.md) | [Lorenz-96](lorenz96.md) | [Machine health](machine-health.md) |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| KF               | ● | | | | | | |
-| EKF / ESKF       | ● | ● | ● | | ● | ● | |
+| KF               | ✓ | | | | | | |
+| EKF / ESKF       | ✓ | ✓ | ✓ | | ✓ | ● | |
 | UKF              | ● | ● | ● | ● | ● | ● | |
 | Information      | ● | | | | | | |
 | Particle         | | ● | | ● | | ○ | |
@@ -25,7 +26,7 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 | EnKF             | | | | ● | | ● | |
 | RBPF             | ○ | ● | | | | | ● |
 
-● planned  ○ optional
+✓ implemented  ● planned  ○ optional
 
 ## The examples
 
@@ -74,15 +75,17 @@ Shared by every example page:
 Process and measurement noises are zero-mean, white and mutually independent unless a page says
 otherwise.
 
-## Open questions
+## Where examples live
 
-These are settled as part of the harness issue, [#22](https://github.com/jbrodovsky/estimate/issues/22).
+Settled in the harness issue, [#22](https://github.com/jbrodovsky/estimate/issues/22), and the
+battery example, [#26](https://github.com/jbrodovsky/estimate/issues/26).
 
-- **Where examples live.** Recommended: a separate, unpublished workspace crate
-  (`estimate-examples`) so simulation and plotting dependencies (`rand`, `rand_distr`, a plotting
-  or CSV crate) never touch the core crate's dependency tree. The battery example needs its own
-  bare-metal crate for the MCU runtime.
-- **Plots in the docs.** Decided: examples render their figures directly in Rust
-  (`estimate_examples::figure::Figure`, built on `plotters`) when run with `--figure`; no Python.
+- **Crates.** Examples live in `estimate-examples`, a separate, unpublished workspace crate, so
+  simulation and plotting dependencies (`rand`, `rand_distr`, `plotters`) never touch the core
+  crate's dependency tree. The battery example's model and filter live in `estimate-battery`, a
+  `no_std` crate that both the desktop example and its bare-metal firmware
+  (`estimate-battery/firmware`) compile unchanged.
+- **Plots.** Examples render their figures in Rust (`estimate_examples::figure::Figure`, built on
+  `plotters`) when run with `--figure`; no Python.
 - **Shared harness.** A seeded truth simulator and metrics (RMSE, NEES, NIS, runtime) shared by
-  all examples, so filter comparisons are like for like.
+  all examples, so filter comparisons are like for like. See [the harness](harness.md).
