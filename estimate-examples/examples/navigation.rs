@@ -16,7 +16,6 @@
 //! comparison would show nothing).
 
 use std::error::Error;
-use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use estimate::FilterError;
@@ -29,7 +28,7 @@ use estimate::model::{
     GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
 };
 use estimate_examples::figure::{Color, Figure};
-use estimate_examples::navigation::{Compass, Gnss, Odometry, Pose, Unicycle};
+use estimate_examples::navigation::{Compass, Gnss, Odometry, Pose, Unicycle, Weave};
 use estimate_examples::{Consistency, Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
 use nalgebra::{Matrix1, Matrix1x3, Matrix2, Matrix2x3, Matrix3, U1, U2, Vector1, Vector2, Vector3};
 
@@ -49,14 +48,14 @@ const SLIP_DEVIATION: (f64, f64) = (1e-2, 3e-4);
 const GNSS_DEVIATION: f64 = 2.0;
 /// Compass noise $\sigma_c$, in degrees.
 const COMPASS_DEVIATION_DEGREES: f64 = 3.0;
-/// Vehicle speed, in m/s.
-const SPEED: f64 = 5.0;
-/// The heading weaves as $\theta(t) = \pi + A \sin(2\pi t / T + \phi)$: amplitude $A$ in radians.
-const WEAVE_AMPLITUDE: f64 = 1.5;
-/// The weave's period $T$, in seconds; the heading crosses ±π twice per period.
-const WEAVE_PERIOD: f64 = 20.0;
-/// The time of the first crossing of ±π, in seconds, which sets the phase $\phi$.
-const FIRST_CROSSING: f64 = 2.0;
+/// The drive: 5 m/s, the heading weaving as $\theta(t) = \pi + A \sin(2\pi t / T + \phi)$ with
+/// $A = 1.5$ rad and $T = 20$ s, so it crosses ±π twice per period, first at 2 s.
+const WEAVE: Weave = Weave {
+    speed: 5.0,
+    amplitude: 1.5,
+    period: 20.0,
+    first_crossing: 2.0,
+};
 /// Prior standard deviations: position (m) and heading (degrees).
 const PRIOR_DEVIATION: (f64, f64) = (2.0, 5.0);
 /// The fraction of steps whose NIS must lie in its 95% bounds.
@@ -148,20 +147,6 @@ impl LinearizeMeasurement<Vector3<f64>> for Naive<Compass> {
     }
 }
 // --8<-- [end:naive]
-
-/// The commanded speed and yaw rate at time $t$: $\omega(t) = \dot\theta(t)$ for the weave.
-fn command(time: f64) -> Odometry {
-    let frequency = 2.0 * PI / WEAVE_PERIOD;
-    Odometry {
-        speed: SPEED,
-        turn_rate: WEAVE_AMPLITUDE * frequency * frequency.mul_add(time, phase()).cos(),
-    }
-}
-
-/// The weave's phase $\phi$, so that $\theta(t) = \pi$ first at `FIRST_CROSSING`.
-fn phase() -> f64 {
-    -2.0 * PI * FIRST_CROSSING / WEAVE_PERIOD
-}
 
 /// Accumulators for one filter: the estimate, and each sensor's innovations.
 #[derive(Debug)]
@@ -349,7 +334,7 @@ impl Experiment {
         for step in 0..self.steps {
             readings.clear();
             for _ in 0..ODOMETRY_STEPS_PER_EPOCH {
-                let commanded = command(time + 0.5 * ODOMETRY_STEP);
+                let commanded = WEAVE.command(time + 0.5 * ODOMETRY_STEP);
                 truth = self.simulator.advance(&truth_motion, &truth, &commanded)?;
                 readings.push(Odometry {
                     speed: SPEED_DEVIATION.mul_add(self.simulator.standard_normal(), commanded.speed),
@@ -442,7 +427,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ));
     let prior_mean = Pose {
         position: Vector2::zeros(),
-        heading: So2::from_radians(WEAVE_AMPLITUDE.mul_add(phase().sin(), PI)),
+        heading: WEAVE.initial_heading(),
     };
     let mut experiment = Experiment {
         models: Models::new(),

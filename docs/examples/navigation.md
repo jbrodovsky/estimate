@@ -220,13 +220,11 @@ over nearly a minute, so the errors of one run were correlated over the whole ru
 is a more honest figure for wheel odometry and shortens that to a few seconds.
 
 !!! note "Nominal values for the later variants"
-    These are starting points for the v0.2 and v0.3 variants and will be tuned when they are
-    written.
+    These are starting points for the variants not yet written, and will be tuned when they are.
+    The landmark and particle-filter examples list their own values below.
 
     | Quantity | Symbol | Value |
     |---|---|---|
-    | Landmark range / bearing noise | $\sigma_r, \sigma_b$ | 0.3 m, 2° |
-    | Range finder | $B, r_{\max}, \sigma_{\mathrm{hit}}$ | 36 beams, 10 m, 0.1 m |
     | Grid | $\Delta_{xy}, N_\theta$ | 0.25 m, 36 bins |
     | GNSS delay | $\tau$ | 150–300 ms |
     | True scale factor, gyro bias (RBPF) | $s, b$ | 1.03, 0.5 °/s |
@@ -261,7 +259,9 @@ How the model above maps onto the crate.
 | Odometry $f(x, \tilde u)$, $Q$, $F$ | `estimate_examples::navigation::Unicycle`, implementing `ProcessModel` (`Input = Odometry`, the measured speed and turn rate), `GaussianProcess` (`transition`, `process_noise`) and `LinearizeProcess` (analytic `transition_jacobian`) |
 | GNSS | `estimate_examples::navigation::Gnss`, a `GaussianMeasurement` with `Z = Vector2<f64>` |
 | Compass | `estimate_examples::navigation::Compass`, a `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
-| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`) |
+| Landmark range and bearing | `estimate_examples::navigation::Landmark`, a `GaussianMeasurement` with `Z = RangeBearing`, an $\mathbb{R} \times SO(2)$ manifold, and the default (central-difference) `LinearizeMeasurement` |
+| Map and range finder | `estimate_examples::navigation::Map` (walls and rectangular obstacles, with a ray caster) and `RangeFinder<B>`, a `Likelihood` only, with `expected_ranges` and a matching `scan` |
+| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
 
 ## Code
@@ -400,6 +400,223 @@ epoch near the crossing, so the kicks win. Once the heading is wrong, the odomet
 position the wrong way and the GNSS innovations grow too, which is why the position RMSE reaches
 41 m. Nothing about this is specific to the EKF: any filter that subtracts angles as numbers fails
 the same way, and $\boxminus$ on `So2` is the fix.
+
+## Landmarks with the UKF
+
+`estimate-examples/examples/navigation_ukf.rs` drives the same weave through a field of known
+landmarks: a grid with 20 m spacing, of which the vehicle measures every landmark within 25 m
+(4 to 6 per epoch) at 10 Hz, nearest first, with known correspondences. Odometry, slip and the
+prior are as in the v0.1 scenario. Range noise is 0.3 m and bearing noise is 2°.
+
+```sh
+cargo run --release -p estimate-examples --example navigation_ukf -- --figure
+```
+
+The landmark model lives in the shared module, beside the pose. Its measurement is a range and a
+bearing, $\mathbb{R} \times SO(2)$, so `RangeBearing` gets its own small `Manifold` impl, and the
+bearing innovation wraps for the same reason the compass's does:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:landmark"
+```
+
+The empty `LinearizeMeasurement` impl gives the EKF its central-difference Jacobian; the UKF
+needs none. The example builds the odometry model and the landmark field once:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_ukf.rs:models"
+```
+
+The UKF and the EKF start from the same prior and differ only in type:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_ukf.rs:filters"
+```
+
+Each epoch runs ten odometry predictions, then one update per visible landmark. The UKF moves its
+sigma points with $\boxplus$ and averages them with $\boxminus$ on `Pose`, so nothing in the loop
+knows that the heading wraps:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_ukf.rs:updates"
+```
+
+### Results
+
+With the defaults (seed 7, 100 runs, 600 epochs) and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+UKF R²×SO(2)     0.0953   2.975 [2.539, 3.499]  94.7%       -                                  23.04
+  landmark            -  -                                   2.001 [1.627, 2.411]  95.3%       -
+  position RMSE 0.095 m, heading RMSE 0.231°, largest heading error 2.24°
+EKF R²×SO(2)     0.1714  26.871 [2.539, 3.499]  90.2%       -                                  6.29
+  landmark            -  -                                   2.698 [1.627, 2.411]  92.8%       -
+  position RMSE 0.171 m, heading RMSE 0.263°, largest heading error 4.54°
+landmarks measured per epoch: 4 to 6
+```
+
+The landmark NIS is that of the nearest landmark each epoch, one sample per epoch, so it is
+$\chi^2_2$. The UKF is consistent: its NEES averages 2.98 against 3 and its NIS 2.00 against 2,
+each inside its bounds on about 95% of epochs. Its position error is 10 cm, a quarter of the
+GNSS-aided EKF's in v0.1, because a landmark 10 m away at 2° pins the position to about 35 cm per
+reading, and there are several per epoch.
+
+The EKF tracks almost as well once it has settled, but its mean NEES is 27. Nearly all of that is
+the first second:
+
+![Run-averaged NEES of the UKF and EKF, on a log scale, against the 95% bounds](figures/navigation_ukf_nees.svg)
+
+The prior is 2 m off in position, so the first landmark bearings are linearized about a point
+metres from the truth. A range-and-bearing model is strongly curved at 10–25 m: a 2 m error moves
+a bearing by several degrees, and the Jacobian taken at the wrong point understates how much the
+update can move the heading. The EKF takes a confident step to the wrong place and its NEES starts
+near $10^4$. It recovers within about 3 s, as the estimate moves close enough for the
+linearization to hold. The spike at 22 s is the same effect, smaller: a landmark passes within a
+few metres, where the bearing changes fastest. The UKF's sigma points span the prior's spread, so
+its first updates already see the curvature. This is why the example checks only the UKF.
+
+![Heading error of both filters in run 0, with the UKF's 2σ band](figures/navigation_ukf_heading.svg)
+
+![Run 0's track through the landmark field](figures/navigation_ukf_track.svg)
+
+The UKF costs about four times the EKF per epoch here, 23 µs against 6 µs. Most of the difference
+is the ten predictions per epoch: the EKF's uses the unicycle's analytic $F$, while the UKF's
+factors the covariance and moves seven sigma points through the unicycle each time.
+
+## Global localization with the particle filter
+
+`estimate-examples/examples/navigation_pf.rs` puts a robot in a 20 × 12 m room it has a map of,
+with no idea where it is. The room has five pillars arranged symmetrically under a half turn about
+its centre, so for much of the time a pose and its half-turned twin see the same ranges. The one
+asymmetry is a block on the south wall, between $x = 11$ and 14 m. The robot drives a loop of
+radius 3 m around the central pillar at 2 m/s, with odometry and a 16-beam scan every 0.4 s.
+Halfway through, at 60 s, it is carried 150° round the loop without the filter being told.
+
+```sh
+cargo run --release -p estimate-examples --example navigation_pf -- --figure
+```
+
+| Quantity | Symbol | Value |
+|---|---|---|
+| Step | $\Delta t$ | 0.4 s, one odometry reading and one scan |
+| Speed, yaw-rate noise | $\sigma_v, \sigma_\omega$ | 0.05 m/s, 0.02 rad/s |
+| Slip | $Q_0$ | random walks of 0.11 m/√s and 0.022 rad/√s |
+| Range finder | $B, r_{\max}, \sigma_{\mathrm{hit}}, w_{\mathrm{hit}}$ | 16 beams, 4 m, 0.3 m, 0.9 |
+| Particles | $N$ | 20 000 for the first scan, then 500 |
+| Averaging rates | $\alpha_{\mathrm{slow}}, \alpha_{\mathrm{fast}}$ | 0.02, 0.5 |
+| Monte Carlo | $M$ | 50 runs of 120 s (300 epochs) |
+
+### The map and the range finder
+
+The map, the ray caster and the beam model are in the shared module. `RangeFinder` implements
+`Likelihood` and nothing else: the clutter term has no Gaussian form. Its `scan` draws a reading
+from the same mixture, so the simulated sensor and the filter's model agree:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:range_finder"
+```
+
+The filter reuses the v0.1 `Unicycle` unchanged. The particle filter needs `SampleProcess`, which
+every `GaussianProcess` gets from a blanket impl: it draws tangent noise from $Q$ and moves each
+particle with $\boxplus$.
+
+```rust
+--8<-- "estimate-examples/examples/navigation_pf.rs:models"
+```
+
+### The filter
+
+The first scan weights 20 000 poses drawn uniformly over the free space. With 16 beams at
+$\sigma_{\mathrm{hit}} = 0.3$ m the likelihood is sharp, and 500 uniform particles leave only one
+or two near the truth. The cloud is then thinned to 500 by resampling:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_pf.rs:filter"
+```
+
+Each epoch predicts with the odometry reading and updates with the scan. The update's report
+carries $\log p(z_k \mid z_{1:k-1})$, the log of the mean particle likelihood, which is what
+augmented MCL needs:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_pf.rs:update"
+```
+
+The recovery keeps the two averages of that evidence. A 16-beam likelihood varies over orders of
+magnitude from one scan to the next even when the filter is right, so the averages are of its
+per-beam geometric mean, $p(z_k \mid z_{1:k-1})^{1/B}$; averaging the raw likelihood made the
+filter inject constantly:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_pf.rs:recovery"
+```
+
+The injection happens right after the filter resamples, when the weights are equal, so replacing a
+particle with a uniform draw keeps the set an equally weighted sample:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_pf.rs:inject"
+```
+
+`ParticleFilter` owns its particles and its generator and gives no mutable access to either, so
+injection (and the thinning after the first scan) builds a new filter from the edited set, with a
+generator seeded from the experiment's own stream. That is a few lines here, but a
+`ParticleFilter::into_parts` or a `particles_mut` would make it direct.
+
+### Results
+
+With the defaults and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+PF R²×SO(2)      0.1501   3.341 [2.360, 3.716]   NaN%       -                                  666.76
+  localized for good before the kidnapping in 44 of 50 runs: median 2.8 s, slowest 60.0 s
+  kidnapped at 60.0 s; recovered for good in 46 of 50 runs: median 9.4 s after it, slowest 59.6 s
+  two modes (at least 20% of the weight on the truth and on its twin) in 19 of 50 runs; 0 localized epochs with a collapsed cloud
+  NEES is recorded only on settled, localized epochs; the % column counts the 0 epochs settled in every run
+```
+
+The filter is **localized** when 90% of the weight is within 1 m and 15° of the truth, and
+localized for good from the start of the last localized streak before (or after) the kidnapping.
+The RMSE and NEES are over those streaks only, from five epochs in, against the weighted sample
+covariance of the cloud. A global localizer's error before it converges is the distance to
+whichever mode it favours, which says nothing about its consistency. Because no epoch is settled
+in every run, the per-epoch column has nothing to count and prints NaN; the mean NEES, 3.34 against
+3, is inside the 95% bounds for a single epoch, which is the check.
+
+**Time to converge**: median 2.8 s, seven scans. In 44 of 50 runs the filter localized for good
+before the kidnapping. In the other six, and in the four that did not recover, the filter spent
+most of the time on the half-turn twin: the twin explains every scan except those that see the
+block, and by the time the block comes into view the cloud near the truth may have been resampled
+away. 19 runs showed both modes with at least
+20% of the weight each before one won.
+
+![Particles of run 0: the first scan's survivors, two modes, and localized](figures/navigation_pf_localization.svg)
+
+In run 0 the first scan leaves clusters all over the room, wherever 16 ranges look like a robot
+next to a pillar. By 2.8 s the weight is split between the truth and its twin (the orange point
+near (9.6, 10.5) is many copies of one particle), and by 3.2 s the block is in range and the twin
+is gone.
+
+**Time to recover**: median 9.4 s after the kidnapping, in 46 of 50 runs. The kidnapping drops
+the short-term average of the evidence far below the long-term one, so the injection probability
+jumps and each resampling replaces up to about half the cloud with uniform draws. Those draws find the
+truth, and its twin, within a few seconds.
+
+![Particles of run 0 before the kidnapping, while searching, and recovered](figures/navigation_pf_kidnapping.svg)
+
+![Weight near the truth and near its twin in run 0, with the injection probability](figures/navigation_pf_weights.svg)
+
+Run 0 shows both effects in turn. After the kidnapping the weight near the truth falls to zero at
+once. Injected particles find the twin first, which takes 75% of the weight at about 63 s; then
+scans the twin cannot explain move the weight to the truth by 72 s. The injection probability
+never stays at zero, even when the filter is localized: the evidence varies from scan to scan, so
+$w_{\mathrm{fast}}$ dips below $w_{\mathrm{slow}}$ often, and a few particles are replaced at most
+resamplings. That costs a little accuracy and keeps the filter able to recover.
+
+The runtime is dominated by ray casting: 500 particles × 16 beams per epoch, about 0.7 ms in
+release.
 
 ## References
 
