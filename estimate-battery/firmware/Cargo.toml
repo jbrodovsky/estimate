@@ -1,0 +1,31 @@
+[package]
+name = "estimate-battery-firmware"
+description = "The battery SoC estimator on a Cortex-M4F: replays a recording and reports over semihosting."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "estimate-battery-firmware"
+test = false
+bench = false
+
+[dependencies]
+estimate = { path = "../../estimate", default-features = false, features = ["libm"] }
+estimate-battery = { path = ".." }
+nalgebra.workspace = true
+
+# The bare-metal runtime, for `thumbv7em-none-eabihf` only. On the host the binary replays the same
+# recording with std, which is what CI compares the QEMU run against.
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+panic-semihosting = { version = "0.6", features = ["exit"] }
+
+[lints]
+workspace = true

@@ -43,6 +43,8 @@ markdown_extensions:
   - pymdownx.snippets:
       base_path: ["."]
       check_paths: true
+      # Snippets cut from inside a function start indented; show them flush left.
+      dedent_subsections: true
   - pymdownx.tabbed:
       alternate_style: true
   # Equations: $...$ inline, $$...$$ display, rendered by KaTeX.

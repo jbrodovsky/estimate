@@ -33,6 +33,9 @@ For security vulnerabilities, follow [SECURITY.md](SECURITY.md) and don't open a
   it with `uvx --with-requirements docs/requirements.txt mkdocs serve`.
 - **[cargo-tarpaulin](https://github.com/xd009642/tarpaulin)** measures coverage
   (`just coverage`): `cargo install cargo-tarpaulin`.
+- **[QEMU](https://www.qemu.org)**'s `qemu-system-arm` runs the battery example's firmware on an
+  emulated Cortex-M4F (`just qemu`), for example `apt install qemu-system-arm`. GNU `size`, from
+  binutils, prints the firmware's footprint (`just bare-metal`).
 
 ## Before you open a pull request
 
@@ -54,7 +57,8 @@ just ci
 | `rustdoc`    | `cargo doc` with every rustdoc lint denied                             |
 | `doc-lint`   | `cargo xtask doc-lint`: every public item follows the doc template     |
 | `user-guide` | strict MkDocs build of the user guide                                  |
-| `bare-metal` | the core builds for `thumbv7em-none-eabihf`, so any `std` use fails    |
+| `bare-metal` | the core builds for `thumbv7em-none-eabihf`, so any `std` use fails; the battery firmware is linted and built for it |
+| `qemu`       | the battery firmware runs under QEMU and matches the same code on the host |
 
 Every warning is an error, both locally and in CI. Run `just` with no arguments to list all
 recipes, so you can run one job at a time.

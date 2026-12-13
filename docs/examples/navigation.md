@@ -195,21 +195,41 @@ linear/nonlinear model of the marginalized particle filter (Schön, Gustafsson a
 
 ## Scenario
 
-!!! note "Nominal values"
-    These are starting points for the simulation and will be tuned when the example is written.
+The vehicle drives at a steady 5 m/s and weaves about due west. Its heading follows
+$\theta(t) = \pi + A \sin(2\pi t / T + \phi)$ with $A = 1.5$ rad and $T = 20$ s, so it crosses
+$\pm\pi$ every 10 s, first at 2 s: six times in each 60 s run. The truth starts from a draw of the
+filters' prior, follows the commanded speed and turn rate exactly, and picks up slip from $Q_0$.
+The odometry readings are the commanded input plus noise. The filters' model is therefore exact,
+up to linearization.
 
 | Quantity | Symbol | Value |
 |---|---|---|
 | Odometry rate | $1/\Delta t$ | 100 Hz |
 | Speed noise | $\sigma_v$ | 0.05 m/s |
 | Yaw-rate noise | $\sigma_\omega$ | 0.01 rad/s |
+| Slip, per odometry step | $Q_0$ | 1 cm and 0.3 mrad: random walks of 10 cm/√s and 3 mrad/√s, about 2% of the distance driven |
 | GNSS noise / rate | $\sigma_g$ | 2 m at 10 Hz |
-| Compass noise | $\sigma_c$ | 3° |
-| Landmark range / bearing noise | $\sigma_r, \sigma_b$ | 0.3 m, 2° |
-| Range finder | $B, r_{\max}, \sigma_{\mathrm{hit}}$ | 36 beams, 10 m, 0.1 m |
-| Grid | $\Delta_{xy}, N_\theta$ | 0.25 m, 36 bins |
-| GNSS delay | $\tau$ | 150–300 ms |
-| True scale factor, gyro bias (RBPF) | $s, b$ | 1.03, 0.5 °/s |
+| Compass noise / rate | $\sigma_c$ | 3° at 10 Hz |
+| Speed | $v$ | 5 m/s |
+| Heading weave | $A, T$ | 1.5 rad, 20 s |
+| Prior standard deviation | | 2 m in position, 5° in heading |
+| Monte Carlo | $M$ | 100 runs of 60 s (600 epochs of 10 odometry steps) |
+
+The first draft of this page left $Q_0$ open. A smaller slip, 1 mm per step, made the filter average GNSS
+over nearly a minute, so the errors of one run were correlated over the whole run. 1 cm per step
+is a more honest figure for wheel odometry and shortens that to a few seconds.
+
+!!! note "Nominal values for the later variants"
+    These are starting points for the v0.2 and v0.3 variants and will be tuned when they are
+    written.
+
+    | Quantity | Symbol | Value |
+    |---|---|---|
+    | Landmark range / bearing noise | $\sigma_r, \sigma_b$ | 0.3 m, 2° |
+    | Range finder | $B, r_{\max}, \sigma_{\mathrm{hit}}$ | 36 beams, 10 m, 0.1 m |
+    | Grid | $\Delta_{xy}, N_\theta$ | 0.25 m, 36 bins |
+    | GNSS delay | $\tau$ | 150–300 ms |
+    | True scale factor, gyro bias (RBPF) | $s, b$ | 1.03, 0.5 °/s |
 
 ## Metrics
 
@@ -233,26 +253,153 @@ linear/nonlinear model of the marginalized particle filter (Schön, Gustafsson a
 
 ## Building blocks
 
-How the model above maps onto the crate. The example code is written in
-[#24](https://github.com/jbrodovsky/estimate/issues/24).
+How the model above maps onto the crate.
 
 | Math | In `estimate` |
 |---|---|
-| State $(p, \theta) \in \mathbb{R}^2 \times SO(2)$ | a `Pose` struct (a `Vector2<f64>` and a `manifold::so2::So2<f64>`) with a hand-written `Manifold` impl: `Dim = U3`, $\boxplus$ and $\boxminus$ componentwise as above. `#[derive(Manifold)]` is not in v0.1, so this example is also the walkthrough for writing a `Manifold`; test it with `manifold::axioms::check` |
-| Odometry $f(x, \tilde u)$, $Q$ | a type implementing `ProcessModel` (`Input` = measured speed and turn rate, and $\Delta t$), `GaussianProcess` (`transition`, `process_noise`) and `LinearizeProcess` |
-| GNSS | `GaussianMeasurement` with `Z = Vector2<f64>` |
-| Compass | `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
+| State $(p, \theta) \in \mathbb{R}^2 \times SO(2)$ | `estimate_examples::navigation::Pose` (a `Vector2<f64>` and a `manifold::so2::So2<f64>`) with a hand-written `Manifold` impl: `Dim = U3`, $\boxplus$ and $\boxminus$ componentwise as above. `#[derive(Manifold)]` is not in v0.1, so this is also the walkthrough for writing a `Manifold`; it is tested with `manifold::axioms::check` |
+| Odometry $f(x, \tilde u)$, $Q$, $F$ | `estimate_examples::navigation::Unicycle`, implementing `ProcessModel` (`Input = Odometry`, the measured speed and turn rate), `GaussianProcess` (`transition`, `process_noise`) and `LinearizeProcess` (analytic `transition_jacobian`) |
+| GNSS | `estimate_examples::navigation::Gnss`, a `GaussianMeasurement` with `Z = Vector2<f64>` |
+| Compass | `estimate_examples::navigation::Compass`, a `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
 | Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`) |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
 
 ## Code
 
-!!! info "To come"
-    Written with [#24](https://github.com/jbrodovsky/estimate/issues/24).
+The example is `estimate-examples/examples/navigation.rs`; the state and the models are in the
+`estimate_examples::navigation` module, so the later navigation examples
+([#28](https://github.com/jbrodovsky/estimate/issues/28),
+[#29](https://github.com/jbrodovsky/estimate/issues/29),
+[#30](https://github.com/jbrodovsky/estimate/issues/30),
+[#39](https://github.com/jbrodovsky/estimate/issues/39)) import them unchanged.
+
+```sh
+cargo run --release -p estimate-examples --example navigation -- --figure
+```
+
+### Your own state
+
+A state that is not a vector needs a `Manifold` impl: its tangent dimension, $\boxplus$ and
+$\boxminus$. For a product of manifolds, each operation splits the tangent vector into its parts
+and hands each part to that component's own impl. `Vector2` and `So2` already implement
+`Manifold`, so `Pose` only delegates; the wrap-around lives in `So2`'s $\boxminus$ and is not
+written again here:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:pose"
+```
+
+`reset_jacobian` is optional. It tells the filter how the tangent space rotates when a correction
+moves the mean. Both parts here are commutative, so it is the identity, and returning it saves the
+filter a numerical derivative; the default would compute the same matrix by finite differences.
+
+Test the impl with `manifold::axioms::check`, which checks that $\boxminus$ undoes $\boxplus$ and
+the other identities a filter relies on. The module's test samples half of its headings within
+$10^{-3}$ rad of $\pm\pi$, where a hand-written $\boxminus$ is most likely to be wrong. Inside `proptest!`:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:axioms"
+```
+
+### The models
+
+The unicycle implements the three process traits. The analytic $F$ is checked against the
+central-difference default to $10^{-7}$ in the module's tests:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:unicycle"
+```
+
+The example builds the models once:
+
+```rust
+--8<-- "estimate-examples/examples/navigation.rs:models"
+```
+
+### The naive baseline
+
+The baseline is the same filter type on $\mathbb{R}^3$. It reuses the models by converting the
+state, and wraps the heading after each prediction, as a navigation engineer would. The one thing
+it does differently is the compass: its measurement is a plain number, so the innovation is
+$z - \theta$:
+
+```rust
+--8<-- "estimate-examples/examples/navigation.rs:naive"
+```
+
+### The filters
+
+Both filters start from the same prior. They differ only in their state type:
+
+```rust
+--8<-- "estimate-examples/examples/navigation.rs:filters"
+```
+
+Each 10 Hz epoch runs ten odometry predictions, a GNSS update and a compass update, timed for the
+runtime column:
+
+```rust
+--8<-- "estimate-examples/examples/navigation.rs:updates"
+```
 
 ## Results
 
-!!! info "To come"
+With the defaults (seed 7, 100 runs, 600 epochs) and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF R²×SO(2)     0.4162   2.910 [2.539, 3.499]  96.0%       -                                  1.32
+  GNSS                -  -                                   2.013 [1.627, 2.411]  95.3%       -
+  compass             -  -                                   1.007 [0.742, 1.296]  95.2%       -
+  position RMSE 0.416 m, heading RMSE 0.458°, largest heading error 7.06°, compass innovations over 90°: 0
+naive EKF R³    40.8154  96257.518 [2.539, 3.499]   2.3%    -                                  1.66
+  GNSS                -  -                                  419.520 [1.627, 2.411]   2.5%      -
+  compass             -  -                                  2460.849 [0.742, 1.296]   2.3%     -
+  position RMSE 40.775 m, heading RMSE 103.793°, largest heading error 180.00°, compass innovations over 90°: 35301
+```
+
+The RMSE column is over the whole tangent vector, metres and radians together, so read the
+position and heading lines below it. A step is one epoch: ten predictions and two updates, about
+1.3 µs.
+
+### The manifold EKF is consistent
+
+Its NEES averages 2.91 against an expected 3 ($n = 3$), and its GNSS and compass NIS average 2.01
+and 1.01 against 2 and 1, each inside its 95% bounds on 95% of epochs. Its compass innovation never
+exceeded 16°, although 534 compass readings landed on the other side of $\pm\pi$ from the
+estimate.
+
+![Run-averaged NEES of the manifold EKF against the 95% bounds](figures/navigation_nees.svg)
+
+The run-averaged NEES wanders in and out of its bounds together for seconds at a time. The
+estimation error is correlated over the filter's time constant, so neighbouring epochs are not
+independent samples; the innovations are white, so the NIS does not do this. The example therefore
+checks that the NEES's mean over every run and epoch lies inside the bounds for a single epoch,
+and that each NIS is inside its bounds on at least 80% of epochs.
+
+### The naive EKF runs away at the wrap
+
+Every one of the 100 naive runs met a compass innovation over 90°, half of them at the first
+crossing, around 2 s, and all of them ended more than 30° off in heading. Run 0 got through the first
+crossing by luck and failed at the second:
+
+![Heading error of both filters in run 0, with the crossings of ±180° marked](figures/navigation_heading.svg)
+
+At 11.7 s the true heading is $-174.9°$, and a compass reading 7.6° off (a 2.5$\sigma$ draw)
+lands at $+177.6°$. The manifold EKF's innovation is $-7.8°$, and its estimate barely moves. The
+naive EKF's is $+352.2°$, so its update turns the estimate 6.5° the wrong way, to $-168.1°$. The
+true heading crosses 0.2 s later, and from then on every reading is on the positive side while the
+naive estimate is on the negative side. Each innovation is about $+350°$, each update pushes the
+estimate further from the cut, and it never crosses back:
+
+![Headings around the naive EKF's first compass spike in run 0](figures/navigation_wrap.svg)
+
+The kick is the Kalman gain times a $2\pi$ error. Here the gain is about 0.02, so one bad
+innovation turns the heading by 6–7°. Odometry turns the estimate toward the cut by only 2–3° per
+epoch near the crossing, so the kicks win. Once the heading is wrong, the odometry drives the
+position the wrong way and the GNSS innovations grow too, which is why the position RMSE reaches
+41 m. Nothing about this is specific to the EKF: any filter that subtracts angles as numbers fails
+the same way, and $\boxminus$ on `So2` is the fix.
 
 ## References
 

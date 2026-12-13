@@ -7,10 +7,12 @@ what problem they are solving. States live on manifolds ($\boxplus$ / $\boxminus
 filter code handles vectors, rotations and poses. One API runs from a desktop research notebook to
 a microcontroller.
 
-!!! warning "Status: v0.1 in progress"
-    Not yet published. Manifolds ($\mathbb{R}^n$, SO(2), SO(3)), the model and filter traits and
-    the Kalman filter (KF/EKF/ESKF) are implemented, and the code on these pages compiles. The
-    worked examples are being written; their pages describe the models until then.
+!!! warning "Status: v0.1 complete, not yet published"
+    Manifolds ($\mathbb{R}^n$, SO(2), SO(3)), the model and filter traits and the Kalman filter
+    (KF/EKF/ESKF) are implemented, and the code on these pages compiles. Four
+    [worked examples](examples/index.md) have code and results: 2-D tracking, 2-D navigation,
+    attitude on SO(3), and battery state of charge on a Cortex-M4F. The other example pages
+    describe their models until their filters land.
 
 ## The two equations
 

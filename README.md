@@ -2,8 +2,9 @@
 
 Recursive Bayesian estimation in Rust, written the way the math is written.
 
-> **Status:** v0.1 in progress, not yet published. Manifolds (ℝⁿ, SO(2), SO(3)), the model and
-> filter traits, and the Kalman filter (KF/EKF/ESKF) are implemented; examples are in progress.
+> **Status:** v0.1 complete, not yet published. Manifolds (ℝⁿ, SO(2), SO(3)), the model and
+> filter traits, and the Kalman filter (KF/EKF/ESKF) are implemented, with four worked examples:
+> 2-D tracking, 2-D navigation, attitude on SO(3), and battery state of charge on a Cortex-M4F.
 
 ## Thesis
 
@@ -111,6 +112,7 @@ impl<X, P: SampleProcess<X>>                             Predict<P> for Particle
 estimate/            core: manifold, model, filter traits + all filters (no_std)
 estimate-derive/     #[derive(Manifold)] (planned)
 estimate-examples/   worked examples and their simulation harness (unpublished)
+estimate-battery/    no_std battery SoC model and filter, and its bare-metal firmware (unpublished)
 estimate-py/         PyO3 bindings (later)
 ```
 
@@ -180,6 +182,7 @@ The code alone won't make it the go-to library; FilterPy owes its position large
 estimate/          core crate (no_std): manifold, model, covariance, filter, filter families
 estimate-derive/   #[derive(Manifold)] for composite states (planned)
 estimate-examples/ worked examples and the shared simulation harness (unpublished)
+estimate-battery/  the battery example's no_std model and filter; firmware/ runs it on a Cortex-M4F
 xtask/             repository tooling (`cargo xtask doc-lint`)
 docs/              user guide (MkDocs); docs/design.md records design decisions
 mkdocs.yml         docs site config
@@ -197,7 +200,7 @@ Preview the docs with `uvx --with-requirements docs/requirements.txt mkdocs serv
 
 ## Roadmap
 
-- **v0.1** — traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF/EKF/ESKF, examples harness *(implemented; examples and docs in progress)*
+- **v0.1** — traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF/EKF/ESKF, examples harness, and the tracking, navigation, attitude and battery examples *(complete, not yet published)*
 - **v0.2** — UKF, information filter, particle filter, histogram filter, delayed fusion
 - **v0.3** — EnKF, RBPF
 

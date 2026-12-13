@@ -12,7 +12,7 @@ default:
     @just --list
 
 # Every CI job, in order.
-ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal
+ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu
 
 # rustfmt: check formatting.
 fmt:
@@ -66,6 +66,17 @@ doc-lint:
 user-guide:
     uvx --with-requirements docs/requirements.txt mkdocs build --strict
 
-# bare metal (thumbv7em-none-eabihf): any std use in the core fails to link.
+# bare metal (thumbv7em-none-eabihf): any std use in the core fails to link. Then the battery
+# firmware: clippy for the target (the workspace clippy only sees its host build), build, footprint.
 bare-metal:
     cargo build -p estimate --no-default-features --features libm --target thumbv7em-none-eabihf
+    cargo clippy -p estimate-battery -p estimate-battery-firmware --target thumbv7em-none-eabihf
+    cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
+    size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
+
+# The battery firmware under QEMU (Cortex-M4F, `-icount` so its cycle report counts instructions),
+# compared with the same code on the host. Needs `qemu-system-arm`.
+qemu: bare-metal
+    timeout 300 qemu-system-arm -machine mps2-an386 -nographic -semihosting-config enable=on,target=native -icount shift=0 -kernel target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware > target/battery-qemu.txt
+    cat target/battery-qemu.txt
+    cargo run --release -p estimate-battery-firmware -- --compare target/battery-qemu.txt

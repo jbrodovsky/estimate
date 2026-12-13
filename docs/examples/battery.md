@@ -41,17 +41,21 @@ $$
 The process is linear. Current-sensor noise $\sigma_I$ enters through $B$:
 $Q_k = \sigma_I^2 B B^\top + Q_0$, where $Q_0$ covers model error. Integrating the SoC alone is
 coulomb counting, which drifts with any current bias. The voltage measurement is what corrects
-that drift.
+that drift. The truth here has one model error, a current bias the filter does not know about,
+and [the results](#the-bias-and-q0) show how $Q_0$ has to be sized for it.
 
 ## What is observed
 
 The terminal voltage:
 
 $$
-z_k = \operatorname{OCV}(\text{SoC}_k) - V_{1,k} - R_0 \tilde I_k + v_k, \qquad v_k \sim \mathcal{N}(0, \sigma_V^2),
-\qquad
-H = \begin{bmatrix} \operatorname{OCV}'(\text{SoC}_k) & -1 \end{bmatrix}.
+z_k = \operatorname{OCV}(\text{SoC}_k) - V_{1,k} - R_0 \tilde I_k + v_k, \qquad
+H = \begin{bmatrix} \operatorname{OCV}'(\text{SoC}_k) & -1 \end{bmatrix}, \qquad
+R = \sigma_V^2 + R_0^2 \sigma_I^2.
 $$
+
+The model uses the measured current $\tilde I_k$, so the current sensor's noise reaches the voltage
+through $R_0$, and $R$ carries it along with the voltage sensor's $\sigma_V$.
 
 The only nonlinearity is the OCV curve. It is tabulated (a monotone piecewise-cubic fit through
 measured points) with its derivative available analytically, so the Jacobian is exact. Outside
@@ -85,20 +89,18 @@ and gains 50 % in $R_0$ over the run.
 
 ## The embedded target
 
-- `no_std`, `f32`, `Const<2>` (or `Const<4>` augmented) dimensions, no allocation
-- The model and filter live in one `no_std` module, compiled into both the desktop example and a
-  bare-metal binary
-- The binary runs under QEMU (an `lm3s6965evb` Cortex-M board with semihosting) so that CI can
-  check its estimates against the desktop run on the same input file
-- Reported: flash and RAM size, and cycles per filter step
+- `no_std`, `f32`, `Const<2>` dimensions, no allocation; every step returns a `Result`
+- The model and filter live in one `no_std` crate, `estimate-battery`, compiled into both the
+  desktop example and a bare-metal binary, `estimate-battery/firmware`
+- The binary runs under QEMU on an Arm MPS2 AN386 board, a Cortex-M4 with an FPU, with
+  semihosting, so that CI can check its estimates against the same code on the host, on the same
+  recording. (The `lm3s6965evb` first planned is a Cortex-M3 without an FPU, which cannot run a
+  `thumbv7em-none-eabihf` binary.)
+- Reported: flash and RAM size, and instructions per filter step
 
 The `f32` desktop run is compared against an `f64` run to quantify the precision loss.
 
 ## Scenario
-
-!!! note "Nominal values"
-    Representative of a ~3 Ah cylindrical cell. Starting points, to be tuned when the example is
-    written.
 
 | Quantity | Symbol | Value |
 |---|---|---|
@@ -107,18 +109,25 @@ The `f32` desktop run is compared against an `f64` run to quantify the precision
 | Series resistance | $R_0$ | 30 mΩ |
 | RC pair | $R_1, C_1$ | 15 mΩ, 2000 F ($\tau = 30$ s) |
 | Coulombic efficiency | $\eta$ | 1.0 |
-| Current noise, bias | $\sigma_I$ | 10 mA, plus a 20 mA uncompensated bias |
+| OCV | | 11 points, 3.00 V empty to 4.18 V full; flattest between 30% and 50%, at 0.4 V per unit SoC |
+| Current noise, bias | $\sigma_I$ | 10 mA, plus a 20 mA bias the filter does not model |
 | Voltage noise | $\sigma_V$ | 5 mV |
-| Current profile | | HPPC-style pulse discharge, then a dynamic drive-cycle profile |
-| Initial SoC | | true 0.90, filter starts at 0.60 with $\sigma_{\text{SoC}} = 0.3$ |
+| Model error | $Q_0$ | $\operatorname{diag}(3 \times 10^{-8}, 10^{-8})$ per step |
+| Current profile | | 40 min of HPPC-style pulses, then 80 min of a drive cycle; SoC falls from 0.90 to 0.19 |
+| Initial state | | true $(0.90, 0)$; filter $(0.60, 0)$ with deviations $(0.30, 2\ \text{mV})$ |
+| Monte Carlo | | seed 26, 100 runs of 7200 samples (2 h) |
+
+The pulse phase has four 600 s blocks: a 10 s 1C (3 A) discharge pulse, 40 s of rest, a 10 s 0.75C
+charge pulse, 40 s of rest, 6 minutes at 1C (10% of the charge), and rest. The drive cycle is
+three sinusoids on a 0.7 A mean, from 3.1 A of regeneration to 4.5 A of discharge.
 
 ## Metrics
 
 - SoC error and $\pm 3\sigma$ envelope over time, compared with coulomb counting
 - Convergence time from the wrong initial SoC
 - NEES
-- $f32$ vs. $f64$ difference
-- On target: flash, RAM, cycles per step
+- `f32` vs. `f64` difference
+- On target: flash, RAM, instructions per step
 
 ## Variants
 
@@ -130,25 +139,229 @@ The `f32` desktop run is compared against an `f64` run to quantify the precision
 
 ## Building blocks
 
-How the model above maps onto the crate. The example code is written in
-[#26](https://github.com/jbrodovsky/estimate/issues/26).
+How the model above maps onto the crate.
 
 | Math | In `estimate` |
 |---|---|
-| State $(\text{SoC}, V_1) \in \mathbb{R}^2$ | `nalgebra::Vector2<f32>` (and `f64` for the precision comparison) |
-| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess` with a one-column input matrix for $\tilde I_k$, or a custom `GaussianProcess` if $Q_k$ should depend on the current |
-| Terminal voltage $h(x)$ | a type implementing `GaussianMeasurement` (`Z = Vector1<f32>`) and `LinearizeMeasurement` with the analytic $H$ from the OCV table |
-| Filter | `gaussian::Ekf<Vector2<f32>>` |
-| `no_std` build | `estimate = { git = "https://github.com/jbrodovsky/estimate", default-features = false, features = ["libm"] }` (until it is published); `Const` dimensions only, no allocation, every step returns `Result` and never panics. CI already builds the core for `thumbv7em-none-eabihf` |
+| State $(\text{SoC}, V_1) \in \mathbb{R}^2$ | `nalgebra::Vector2<T>`, with `T` = `f32` on the microcontroller and `f64` for the comparison |
+| $\operatorname{OCV}$ and $\operatorname{OCV}'$ | `estimate_battery::Ocv`: a monotone piecewise cubic through the table, with its exact derivative, linear outside it |
+| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess<T, U2, U1>`, built by `estimate_battery::process`, with the measured current as its one-element input |
+| Terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::TerminalVoltage`, implementing `GaussianMeasurement` (`Z = Vector1<T>`) and `LinearizeMeasurement` with the analytic $H$ |
+| Filter | `gaussian::Ekf<Vector2<T>>`, inside `estimate_battery::SocEstimator<T>` |
+| `no_std` build | `estimate = { default-features = false, features = ["libm"] }`, `Const` dimensions only, no allocation, every step returns `Result` and never panics |
 
 ## Code
 
-!!! info "To come"
-    Written with [#26](https://github.com/jbrodovsky/estimate/issues/26).
+### The model
+
+The process is the exact discretization above. `LinearProcess` already implements
+`GaussianProcess` and its linearization, so there is no Jacobian to write:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:process"
+```
+
+The terminal voltage depends on the current at the same instant, so the measurement model holds
+it. The Jacobian comes straight from the OCV curve's derivative:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:terminal_voltage"
+```
+
+`SocEstimator` wraps the filter: per sample, update on the voltage, then predict to the next
+sample with the current held. The update works on a copy, so a failed step leaves the filter as it
+was. This is the code that runs on the microcontroller:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:estimator"
+```
+
+The OCV curve is a monotone piecewise cubic with Fritsch–Butland slopes (PCHIP). Its source, in
+`estimate-battery/src/lib.rs`, has the details.
+
+### The desktop example
+
+The simulated sensors read the truth, with the bias on the current:
+
+```rust
+--8<-- "estimate-examples/examples/battery.rs:sensors"
+```
+
+Three estimators run on every simulated drive: the `f64` filter, its `f32` twin, and the `f64`
+filter with no allowance for model error in $Q_0$:
+
+```rust
+--8<-- "estimate-examples/examples/battery.rs:estimators"
+```
+
+```rust
+--8<-- "estimate-examples/examples/battery.rs:step"
+```
+
+Coulomb counting, the baseline, integrates the measured current:
+
+```rust
+--8<-- "estimate-examples/examples/battery.rs:counting"
+```
+
+`--figure` also writes run 0's measured current, measured voltage and true SoC, in `f32`, to
+`estimate-battery/data/drive.bin`. That is the firmware's input.
+
+### The firmware
+
+The firmware embeds the recording with `include_bytes!` and replays it through the same
+`SocEstimator<f32>`, timing each step:
+
+```rust
+--8<-- "estimate-battery/firmware/src/main.rs:replay"
+```
+
+On the target, `main` sets up SysTick, runs the replay, and converts the time spent into an
+instruction count:
+
+```rust
+--8<-- "estimate-battery/firmware/src/main.rs:target"
+```
+
+Built for the host, the same binary replays the recording with std, and `--compare FILE` checks a
+target run's rows against its own. Locally, `just qemu` runs both and compares them; it needs
+`qemu-system-arm`.
 
 ## Results
 
-!!! info "To come"
+### On the desktop
+
+With the defaults (seed 26, 100 runs, 7200 samples) and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF f64          0.0021   2.164 [1.627, 2.411]  51.2%        1.000 [0.742, 1.296]  94.7%       0.10
+EKF f32          0.0021   2.164 [1.627, 2.411]  51.2%        1.000 [0.742, 1.296]  94.7%       0.08
+  no bias in Q0   0.0040  1372.781 [1.627, 2.411]   0.1%      1.389 [0.742, 1.296]  57.6%       -
+after 30 s:
+  EKF f64          NEES  2.109 (51.4% in), NIS 0.985 (94.8% in), SoC RMSE 0.183%, largest 0.644%
+  EKF f32          NEES  2.109 (51.4% in), NIS 0.985 (94.8% in), SoC RMSE 0.183%, largest 0.644%
+    no bias in Q0  NEES 1378.451 ( 0.1% in), NIS 1.375 (57.6% in), SoC RMSE 0.385%, largest 0.611%
+within 1% of the true SoC for good after 2 s (median over runs), 4 s at worst; coulomb counting from the true SoC drifts 1.358% at most
+f32 and f64 SoC estimates differ by at most 7.00e-7 (5.76e-7 after 30 s)
+```
+
+The harness's RMSE column mixes SoC with $V_1$ in volts; the lines below it give the SoC error
+alone, from 30 s on.
+
+#### Convergence from a wrong guess
+
+![Run 0: the true SoC, the EKF and coulomb counting from the guess](figures/battery_soc.svg)
+
+The filter starts at 0.60, 0.30 below the truth, and is within 1% of it for good after 4 s in every
+run. The first update moves it almost all the way, to about 0.97: it is linearized at 0.60, where
+the OCV curve is flatter than at 0.90, so it overshoots. The next updates bring it back. The
+$V_1$ prior is what makes this quick. A rested cell has $V_1 \approx 0$, and its 2 mV deviation
+leaves the first update's linearization error nowhere to go but SoC, which every update observes.
+With a 10 mV prior, part of the error lands in $V_1$ instead and decays with $R_1 C_1 = 30$ s, and
+convergence takes up to 43 s.
+
+Coulomb counting from the same guess never corrects its 30% error, and by the end it reads a
+negative state of charge.
+
+#### Against coulomb counting
+
+![Run 0: SoC error of the EKF with its 3σ envelope, and of coulomb counting from the true SoC](figures/battery_error.svg)
+
+Even started from the true SoC, coulomb counting drifts with the 20 mA bias: 1.36% in two hours,
+and it keeps going. The EKF's error stays inside its $\pm 3\sigma$ envelope. The envelope is
+widest in the flat part of the OCV curve, from 40 to 90 minutes, where the voltage says least
+about SoC.
+
+#### The bias and $Q_0$
+
+The filter's model has no bias. It shows up twice: as a SoC drift through $B$, and as a voltage
+offset of $(R_0 + R_1) b \approx 0.9$ mV through the measurement model. That is small next to the
+5 mV voltage noise, but the noise averages out over many updates and the offset does not. So the
+filter needs a $Q_0$ large enough that its covariance covers what the bias does.
+
+![Run-averaged NEES, with and without an allowance for the bias in Q0](figures/battery_nees.svg)
+
+With $Q_0 = 0$, the filter believes its coulomb counting to within the current noise alone. Its SoC
+variance collapses, it stops listening to the voltage, and it drifts with the bias, more slowly
+than coulomb counting but without bound: NEES 1378 and a SoC RMSE of 0.39%. With
+$Q_0 = \operatorname{diag}(3 \times 10^{-8}, 10^{-8})$ the mean NEES after settling is 2.11, inside
+its bounds, and the RMSE is 0.18%. Sizing $Q_0$ for the model error makes the filter both honest
+and more accurate.
+
+Only about half of the steps have their run-averaged NEES inside the bounds. The bias is the same
+in every run, so its effect does not average out over runs. The NEES sits above the band in the
+flat region and below it elsewhere, and only its mean is right. The example checks the mean. The
+voltage NIS stays white and right-sized, at 0.985 with 95% of steps inside: the bias hides in
+the state, where the innovations cannot see it. A better fix than inflating $Q_0$ is to estimate
+the bias, by augmenting the state as the parameter-tracking variant does with $R_0$ and the
+capacity ([#34](https://github.com/jbrodovsky/estimate/issues/34)).
+
+#### `f32` against `f64`
+
+Over 100 runs of 7200 samples, the `f32` and `f64` estimates never differ by more than
+$7 \times 10^{-7}$ in SoC, a thousandth of the filter's own standard deviation, and their NEES
+agree to three decimals. Single precision costs this filter nothing measurable. The state is two
+numbers near 1 and a covariance near $10^{-6}$, all well inside `f32`'s range, and the Joseph-form
+covariance update keeps $P$ symmetric and positive.
+
+### On the microcontroller
+
+The firmware, built with `--profile firmware` (`opt-level = "s"`, fat LTO), on QEMU's MPS2 AN386
+in CI:
+
+```text
+estimate-battery firmware: SoC EKF in f32 on a Cortex-M4F
+row 0 0.9745041 0.007221371
+row 60 0.89950776 0.0009969762
+...
+row 7140 0.18428928 0.0011029842
+samples 7200
+settled from sample 30: SoC RMSE 0.1724%, largest error 0.4359%
+final SoC 0.1869 +/- 0.0011, true 0.1861
+estimator state 248 bytes
+SysTick: 244465 ticks for 7200 steps, 500000 for the delay loop
+instructions per step (QEMU -icount): 679
+```
+
+and the host's replay of the same recording, compared row by row:
+
+```text
+target matches host on 120 rows: SoC within 0.0e0, deviation within 0.0e0 (tolerance 1e-5)
+```
+
+The Cortex-M4F and the desktop agree exactly. Both do IEEE single-precision arithmetic, Rust does
+not fuse or reorder floating-point operations, and with `estimate` built without std both use the
+same `libm` for `exp` and `sqrt`. The CI job's tolerance of $10^{-5}$ leaves room for a different
+math library, but none is used here. The RMSE is a little lower than the Monte Carlo's 0.18%,
+because this is one run, run 0, rather than an average over 100.
+
+#### Footprint
+
+| | Bytes | |
+|---|---|---|
+| Flash | 120,236 | `.vector_table` 1,024 + `.text` 27,944 + `.rodata` 91,268 |
+| of which the recording | 86,400 | 7200 samples of three `f32` |
+| RAM, static | 4 | `.bss`: no `.data`, no heap |
+| Estimator state | 248 | on the stack: the cell and its OCV table, the process matrices and the filter's mean and covariance |
+
+Without the recording, the binary is 34 KB of flash. Most of the code is the report rather than the
+filter. Float-to-decimal formatting is about 14 KB, other formatting 3.5 KB, and software `f64` for
+the summary statistics 4 KB. The filter, the replay loop and their math, `libm`'s `exp` and `sqrt`
+among it, are about 6 KB. A product would log the estimate as a fixed-point integer, not print it
+with `{}`, and would lose most of the rest.
+
+#### Cost per step
+
+QEMU does not model the Cortex-M4's pipeline, so it cannot count cycles. With `-icount shift=0`,
+though, its clock advances by a fixed amount per instruction executed. The firmware times the
+whole replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of known length.
+The ratio gives **679 instructions per filter step**: one update, one prediction, and the copy of
+the filter that makes a failed step leave it unchanged. Most Cortex-M4 instructions take one or two
+cycles, so on hardware that is on the order of a thousand cycles. At typical clock rates that is a
+few microseconds per step, against a one-second sample period. On hardware the same SysTick
+measurement counts cycles, but the delay loop no longer runs at one instruction per cycle, so its
+calibration would need replacing.
 
 ## References
 

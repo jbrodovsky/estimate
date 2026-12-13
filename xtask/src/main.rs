@@ -22,8 +22,9 @@ use syn::{
 };
 
 /// Library crates whose public API `doc-lint` checks: (crate name, root file under the workspace).
-const CRATES: [(&str, &str); 3] = [
+const CRATES: [(&str, &str); 4] = [
     ("estimate", "estimate/src/lib.rs"),
+    ("estimate_battery", "estimate-battery/src/lib.rs"),
     ("estimate_derive", "estimate-derive/src/lib.rs"),
     ("estimate_examples", "estimate-examples/src/lib.rs"),
 ];
