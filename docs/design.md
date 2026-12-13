@@ -190,6 +190,29 @@ decisions that shape the code.
     error is the caller's); buffered ones that the filter rejects are dropped and counted in
     `StepReport`. New error `BufferFull`. `Rollback` and `DelayedHorizon` share a private
     `Ring<E, N>`.
+27. **EnKF:** `ensemble::EnsembleKalmanFilter<X, S, R>` in its own `ensemble` module. Members
+    are `S: AsRef<[X]> + AsMut<[X]> + Clone` (the particle filter's storage axis without
+    weights: `EnsembleArray`, `EnsembleVec`); the filter owns its RNG. `Predict` needs only
+    `SampleProcess`, `Update` only `GaussianMeasurement`, and the report is `GaussianReport`
+    from $\mathcal{N}(\bar z, S)$. `#[non_exhaustive] enum Analysis { PerturbedObservations,
+    Adjustment }` shares predict and storage; the EAKF is serial after whitening by
+    $R = L L^\top$, so a correlated $R$ is fine. $P_{xz}$ and $S$ are built by rank-one updates
+    and $h$ is re-evaluated instead of cached, so nothing allocates and no $n \times n$ matrix
+    is formed (`covariance()` exists for diagnostics only). Multiplicative inflation
+    $\gamma \ge 1$ is applied after each predict. Localization is left for later.
+28. **RBPF:** `rao_blackwell::RaoBlackwellizedParticleFilter<T, N, F, S, R>`, particles of
+    `Conditional { nonlinear: N, linear: F }`. Composition, not reimplementation: each
+    particle's `F` is updated with the coupled increment as a `LinearMeasurement`
+    ($\delta = A^n x^l + w^n$), predicted with a `LinearProcess` ($A^l$, $f^l$, $Q^l$), and
+    updated with $z \boxminus h(x^n) = C x^l + e$; its `UpdateReport` log-likelihood is the
+    particle's weight increment, and resampling is `particle::resample`. Models are two traits
+    on the pair $(x^n, x^l)$: `ConditionallyLinearProcess` (`nonlinear_step` draws $b$ and gives
+    $A^n$, $Q^n$; `couple` applies $b \oplus \delta$; `linear_step` gives the linear dynamics
+    from the old and new $x^n$) and `ConditionallyLinearMeasurement` ($h$, $C$, $R$). The
+    coupling dimension is an associated type, so a discrete mode uses `U0` and the same code is
+    a jump Markov linear filter. `N` needs no `Manifold` bound except for `Estimate`. The
+    process noises $w^n$, $w^l$ are independent ($Q^{nl} = 0$); a correlated model can be
+    decorrelated by the usual Gram-Schmidt step before it reaches the filter.
 
 ## Constraints
 

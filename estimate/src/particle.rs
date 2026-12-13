@@ -217,9 +217,9 @@ pub enum Resampling {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParticleReport<T> {
-    log_likelihood: T,
-    effective_sample_size: T,
-    resampled: bool,
+    pub(crate) log_likelihood: T,
+    pub(crate) effective_sample_size: T,
+    pub(crate) resampled: bool,
 }
 
 impl<T: RealField> ParticleReport<T> {
@@ -908,7 +908,7 @@ fn residual<X: Clone, T: RealField, R: Rng + ?Sized>(
 }
 
 /// Normalizes log weights in place with log-sum-exp and returns $\log \sum_i w^i$.
-fn normalize<X, T: RealField>(particles: &mut [Particle<X, T>]) -> Result<T, FilterError> {
+pub(crate) fn normalize<X, T: RealField>(particles: &mut [Particle<X, T>]) -> Result<T, FilterError> {
     let mut largest: Option<T> = None;
     for particle in particles.iter() {
         let log_weight = &particle.log_weight;
@@ -939,7 +939,7 @@ fn normalize<X, T: RealField>(particles: &mut [Particle<X, T>]) -> Result<T, Fil
 }
 
 /// $N_{\text{eff}} = 1 / \sum_i (w^i)^2$, for normalized weights.
-fn effective_sample_size<X, T: RealField>(particles: &[Particle<X, T>]) -> T {
+pub(crate) fn effective_sample_size<X, T: RealField>(particles: &[Particle<X, T>]) -> T {
     let two: T = nalgebra::convert(2.0);
     let sum_of_squares = particles.iter().fold(T::zero(), |sum, particle| {
         sum + (particle.log_weight.clone() * two.clone()).exp()
@@ -947,7 +947,7 @@ fn effective_sample_size<X, T: RealField>(particles: &[Particle<X, T>]) -> T {
     T::one() / sum_of_squares
 }
 
-fn highest_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> Result<&Particle<X, T>, FilterError> {
+pub(crate) fn highest_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> Result<&Particle<X, T>, FilterError> {
     let mut iter = particles.iter();
     let first = iter.next().ok_or(FilterError::Degenerate)?;
     Ok(iter.fold(first, |best, particle| {
@@ -960,12 +960,12 @@ fn highest_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> Result<&Part
 }
 
 /// NaN or $+\infty$: not a usable log weight ($-\infty$ is, as weight zero).
-fn is_nan_or_positive_infinity<T: RealField>(log_weight: &T) -> bool {
+pub(crate) fn is_nan_or_positive_infinity<T: RealField>(log_weight: &T) -> bool {
     // NaN compares false with everything, so it fails `< 0` as well as `is_finite`.
     !log_weight.is_finite() && log_weight.partial_cmp(&T::zero()) != Some(core::cmp::Ordering::Less)
 }
 
-fn count_as_scalar<T: RealField>(count: usize) -> Result<T, FilterError> {
+pub(crate) fn count_as_scalar<T: RealField>(count: usize) -> Result<T, FilterError> {
     T::from_usize(count).ok_or(FilterError::NonFinite)
 }
 

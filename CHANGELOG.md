@@ -90,6 +90,18 @@ minor version bump (0.x) may contain breaking changes.
   fixed number of steps behind the present, with an output predictor (`fusion::PropagateEstimate`)
   and a complementary correction, in fixed memory and constant time per step.
 - `FilterError::OutsideHorizon`, `FilterError::UnalignedTime` and `FilterError::BufferFull`.
+- `ensemble::EnsembleKalmanFilter`: the ensemble Kalman filter on any manifold, with the
+  stochastic (perturbed-observation) and serial adjustment (EAKF) analyses, multiplicative
+  inflation, and fixed-size or `Vec` member storage. It never forms an $n \times n$ covariance.
+- `rao_blackwell::RaoBlackwellizedParticleFilter`: the Rao-Blackwellized (marginalized)
+  particle filter, composed from particles over the nonlinear part and one Gaussian filter per
+  particle over the conditionally linear part. Models implement
+  `rao_blackwell::ConditionallyLinearProcess` and `rao_blackwell::ConditionallyLinearMeasurement`.
+  It covers continuous nonlinear parts on any manifold and discrete modes (jump Markov linear
+  systems).
+- Example `tracking_rbpf` (#41): a maneuvering target (constant velocity and ±3°/s coordinated
+  turns on a Markov chain) tracked by the RBPF over the mode, against constant-velocity KFs and a
+  KF given the true mode, reusing the v0.1 tracking models.
 
 ### Changed
 
