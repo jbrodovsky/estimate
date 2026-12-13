@@ -62,6 +62,19 @@ minor version bump (0.x) may contain breaking changes.
   crates.io release (skipped until a crate is published), and checks weekly for a
   semver-incompatible nalgebra release. Policy: a breaking nalgebra update is a breaking
   `estimate` release (minor while 0.x). See "Versioning" in CONTRIBUTING.md.
+- Sampling and density capabilities: `model::SampleProcess` ($x' \sim p(\cdot \mid x, u)$),
+  `model::TransitionDensity` ($\log p(x' \mid x, u)$) and `model::Likelihood`
+  ($\log p(z \mid x)$), with blanket impls from `GaussianProcess` and `GaussianMeasurement`.
+  Sampling takes the caller's `rand_core::Rng` (re-exported as `estimate::rand_core`).
+- `particle::ParticleFilter`: a bootstrap / SIR particle filter on any manifold, with
+  fixed-capacity (`ParticleArray`) or `Vec` (`ParticleVec`) storage, log weights, and
+  systematic, stratified, multinomial and residual resampling (`particle::resample`).
+- `manifold::weighted_mean`, the iterated weighted mean on a manifold, and
+  `FilterError::NotConverged` for when it does not converge.
+- `filter::Estimate`, a point estimate from any filter's belief.
+- `discrete::HistogramFilter`: the exact discrete Bayes filter over cell indices, in log space,
+  with dense (`TransitionMatrix`) or stencil (`Neighbourhood`) transitions, MAP, marginals and
+  $\log p(z_k \mid z_{1:k-1})$.
 
 ### Changed
 

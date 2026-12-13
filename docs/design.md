@@ -119,6 +119,33 @@ decisions that shape the code.
     entry. Its input is run 0 of the desktop example, committed as
     `estimate-battery/data/drive.bin` (86 KB) and embedded with `include_bytes!`. Cost per step
     is an instruction count under QEMU's `-icount`, since QEMU does not model cycles.
+20. **Sampling and density capabilities:** `SampleProcess<X: Manifold>`, and
+    `TransitionDensity<X>` / `Likelihood<X>` with an associated `type Scalar` (histogram states are
+    cell indices, not manifolds). Densities are log densities. Randomness is `rand_core` 0.10
+    (`default-features = false`; the trait is `rand_core::Rng`): models take
+    `R: Rng + ?Sized` per call and never construct one, and filters that need randomness own
+    their RNG as a type parameter. Blanket impls exist only where exact:
+    `GaussianProcess → SampleProcess` ($f(x, u) \boxplus L\xi$, with an in-house Box–Muller draw
+    and a Cholesky factor that tolerates a positive semi-definite $Q$) and
+    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
+    `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
+    blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
+21. **Particle filter:** `particle::ParticleFilter<X, S, R>`. Storage `S` is any
+    `AsRef<[Particle<X, T>]> + AsMut<…> + Clone` (`ParticleArray<X, N>` without alloc,
+    `ParticleVec<X>` with it); a `Particle` is a public `(state, log_weight)` pair, reusable by the
+    EnKF and RBPF. The filter **owns** its RNG `R: rand_core::Rng`, since `Predict`/`Update` take
+    none; on `Err` the particles are unchanged but the RNG has advanced. Log weights stay
+    normalized (log-sum-exp). Resampling is a `#[non_exhaustive]` enum, all $O(N)$ (multinomial
+    via descending order statistics), and `resample` is public for reuse. Shared pieces:
+    `manifold::weighted_mean` (bounded iteration, new `FilterError::NotConverged`) and the
+    `filter::Estimate` trait (a point estimate from any belief: mean, weighted manifold mean, MAP).
+22. **Histogram filter:** `discrete::HistogramFilter<T, S>` with state `usize` (a cell index;
+    the model owns what a cell means) and belief `S: AsRef<[T]> + AsMut<[T]> + Clone` of
+    normalized $\log p(j)$. Predict needs `TransitionDensity<usize> + Neighbourhood`, where
+    `Neighbourhood::sources(cell, cell_count, input)` names the cells a target can be reached
+    from and defaults to all of them (dense); a stencil makes predict $O(n \cdot \text{stencil})$.
+    `TransitionMatrix<T, N>` covers small dense HMMs (input `()`). Marginals take a cell-to-bin
+    map and a caller buffer, so nothing allocates.
 
 ## Constraints
 

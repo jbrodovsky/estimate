@@ -70,6 +70,9 @@
 // CI build check that.
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod covariance;
 pub mod discrete;
 pub mod error;
@@ -82,6 +85,9 @@ pub mod particle;
 
 /// Re-export of the linear algebra crate that appears in this crate's public API.
 pub use nalgebra;
+
+/// Re-export of the random number generator traits that sampling filters and models take.
+pub use rand_core;
 
 /// Re-export of the error types used in this crate.
 pub use error::FilterError;

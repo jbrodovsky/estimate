@@ -28,10 +28,27 @@ linearization returns `Result`, so a model that breaks at the evaluation points 
 | `GaussianProcess`      | $f(x, u)$, $Q(x, u)$              | KF, EKF, UKF, IF     |
 | `SampleProcess`        | $x' \sim p(\cdot \mid x, u)$      | PF, RBPF, EnKF       |
 | `TransitionDensity`    | $\log p(x' \mid x, u)$            | Histogram            |
-| `GaussianMeasurement`  | $h(x)$, $R(x)$                    | KF, EKF, UKF, IF     |
+| `GaussianMeasurement`  | $h(x)$, $R(x)$                    | KF, EKF, UKF, IF, EnKF |
 | `Likelihood`           | $\log p(z \mid x)$                | PF, Histogram, RBPF  |
 | `LinearizeProcess`     | $F = \partial f / \partial\delta$ | EKF, IF              |
 | `LinearizeMeasurement` | $H = \partial h / \partial\delta$ | EKF, IF              |
+
+Gaussian models get the sampling and likelihood capabilities for free, so a model written for the
+EKF runs unchanged in a particle filter:
+
+- every `GaussianProcess` is a `SampleProcess`: $x' = f(x, u) \boxplus L \xi$ with
+  $L L^\top = Q$ and $\xi \sim \mathcal{N}(0, I)$ ($Q$ may be rank-deficient);
+- every `GaussianMeasurement` is a `Likelihood`, through the residual $r = z \boxminus h(x)$:
+  $\log p(z \mid x) = -\tfrac{1}{2}\left(r^\top R^{-1} r + \log \lvert 2\pi R \rvert\right)$.
+
+There is no blanket `TransitionDensity`: on a manifold, the tangent Gaussian at
+$x' \boxminus f(x, u)$ ignores the Jacobian of $\boxplus$, so it is only an approximation of the
+density. A non-Gaussian model (counts, discrete modes, heavy tails) implements `SampleProcess`,
+`TransitionDensity` and `Likelihood` directly. Densities are always in log space.
+
+Sampling takes the caller's random number generator (`rand_core::Rng`, re-exported as
+`estimate::rand_core`); the core never constructs one, so it stays `no_std` and runs are
+reproducible from a seed.
 
 ## Jacobians
 
