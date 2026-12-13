@@ -1,0 +1,125 @@
+name: Semver
+
+# Two checks that keep `estimate`'s version honest:
+#
+# - On every pull request, cargo-semver-checks compares each publishable crate against its latest
+#   release on crates.io. A crate that has never been published has no baseline and is skipped.
+#   Crates with `publish = false` (xtask, the examples crate) are never checked.
+# - Every week, look for a nalgebra release that the workspace requirement does not accept. nalgebra
+#   is part of the public API, so moving to it is a breaking change for `estimate` (see "Versioning"
+#   in CONTRIBUTING.md). Opens an issue, or updates the open one.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 9 * * 1" # Mondays, 09:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  semver-checks:
+    name: cargo-semver-checks
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      # Replaces the KaTeX header in .cargo/config.toml: its path is relative to the workspace
+      # root, and cargo-semver-checks runs rustdoc from elsewhere. Math rendering is irrelevant here.
+      RUSTDOCFLAGS: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - name: Find published crates
+        id: crates
+        run: |
+          # `publish` is null when publishing is allowed, [] when `publish = false`.
+          packages=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.publish == null) | .name')
+          published=""
+          for package in $packages; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' \
+              -A "${{ github.repository }} semver CI" \
+              "https://crates.io/api/v1/crates/$package")
+            if [ "$status" = "200" ]; then
+              published="$published -p $package"
+            elif [ "$status" = "404" ]; then
+              echo "::notice::$package is not on crates.io yet; no baseline, skipped."
+            else
+              echo "::error::crates.io returned HTTP $status for $package."
+              exit 1
+            fi
+          done
+          echo "args=$published" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        if: steps.crates.outputs.args != ''
+        with:
+          tool: cargo-semver-checks
+      - name: Check against the latest crates.io release
+        if: steps.crates.outputs.args != ''
+        run: cargo semver-checks ${{ steps.crates.outputs.args }}
+
+  nalgebra-release:
+    name: new nalgebra release
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - name: Compare the requirement with the latest release
+        id: compare
+        run: |
+          # The requirement `estimate` declares, e.g. "^0.35".
+          requirement=$(cargo metadata --no-deps --format-version 1 | jq -r '
+            .packages[] | select(.name == "estimate")
+            | .dependencies[] | select(.name == "nalgebra") | .req')
+          latest=$(curl -sf -A "${{ github.repository }} semver CI" \
+            https://crates.io/api/v1/crates/nalgebra | jq -r '.crate.max_stable_version')
+          current=${requirement#^}
+          # Cargo's compatibility rule: the leftmost non-zero component must match.
+          compatibility_key() {
+            IFS=. read -r major minor _ <<< "$1"
+            if [ "$major" = "0" ]; then echo "0.$minor"; else echo "$major"; fi
+          }
+          echo "requirement $requirement, latest $latest"
+          if [ "$(compatibility_key "$current")" = "$(compatibility_key "$latest")" ]; then
+            echo "::notice::nalgebra $latest is accepted by $requirement."
+          else
+            echo "breaking=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "requirement=$requirement" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+      - name: Open or update the issue
+        if: steps.compare.outputs.breaking == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUIREMENT: ${{ steps.compare.outputs.requirement }}
+          LATEST: ${{ steps.compare.outputs.latest }}
+        run: |
+          label=nalgebra-update
+          gh label create "$label" --color 1d76db --force \
+            --description "A semver-incompatible nalgebra release is out"
+          title="Update nalgebra to $LATEST (breaking release for estimate)"
+          body="nalgebra $LATEST is out, and the workspace requires \`nalgebra = \"$REQUIREMENT\"\`, which does not accept it.
+
+          nalgebra types are part of \`estimate\`'s public API and \`estimate::nalgebra\` re-exports the crate, so moving to it is a breaking change for \`estimate\`: a minor bump while 0.x, a major bump after 1.0. See \"Versioning\" in CONTRIBUTING.md.
+
+          Opened by the \`Semver\` workflow; it updates this issue when a newer nalgebra comes out."
+          existing=$(gh issue list --label "$label" --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --title "$title" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body" --label "$label"
+          fi
