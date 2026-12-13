@@ -102,6 +102,10 @@ minor version bump (0.x) may contain breaking changes.
 - Example `tracking_rbpf` (#41): a maneuvering target (constant velocity and ±3°/s coordinated
   turns on a Markov chain) tracked by the RBPF over the mode, against constant-velocity KFs and a
   KF given the true mode, reusing the v0.1 tracking models.
+- Examples `machine_health` (#36) and `machine_health_rbpf` (#40): a three-mode hidden Markov
+  model filtered exactly by the histogram filter with no allocation, then a switching linear
+  vibration trend under the RBPF, compared with the histogram model on the same data. Detection
+  delay against false alarms per 1000 hours, and the calibration of the mode probabilities.
 
 ### Changed
 
