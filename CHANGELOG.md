@@ -99,6 +99,9 @@ minor version bump (0.x) may contain breaking changes.
   `rao_blackwell::ConditionallyLinearProcess` and `rao_blackwell::ConditionallyLinearMeasurement`.
   It covers continuous nonlinear parts on any manifold and discrete modes (jump Markov linear
   systems).
+- Example `tracking_rbpf` (#41): a maneuvering target (constant velocity and ±3°/s coordinated
+  turns on a Markov chain) tracked by the RBPF over the mode, against constant-velocity KFs and a
+  KF given the true mode, reusing the v0.1 tracking models.
 
 ### Changed
 
