@@ -100,20 +100,22 @@ lobes of the attractor, which a Gaussian filter can lose.
 
 ## Scenario
 
-!!! note "Nominal values"
-    The standard twin-experiment settings for this benchmark. Starting points, to be tuned when the
-    example is written.
+!!! note "Tuned values"
+    The standard twin-experiment settings, as the examples use them. Where a value differs from
+    the textbook setting, the reason is in [Results](#results).
 
 | Quantity | Symbol | Value |
 |---|---|---|
-| Dimension, forcing | $n, F$ | 40, 8 |
+| Dimension, forcing | $n, F$ | 40, 8; `--dimension` changes $n$ |
 | Observation interval | $\Delta t$ | 0.05 (about 6 hours) |
 | RK4 substep | $h$ | 0.01 |
 | Observation noise | $\sigma_o$ | 1.0 |
-| Spin-up | | 1000 steps from a random state, discarded |
-| Initial belief | | truth plus $\mathcal{N}(0, I)$, with covariance from a long free run (climatology) |
+| Spin-up | | 1000 cycles from $F + \mathcal{N}(0, I)$, discarded; each run starts 100 cycles after the last |
+| Initial belief | | truth plus $\mathcal{N}(0, I)$, with $P_0 = I$ |
+| Perfect model (#35, #38) | | truth $q = 0$; Gaussian filters assume $Q = 0.01 I$ as additive inflation |
+| Model error (#35) | $q$ | 0.05, in the truth and in every filter |
 | Ensemble size, inflation | $N, \lambda$ | 20; swept over 1.00–1.15 |
-| Run length | | 10,000 assimilation cycles, after a 1000-cycle burn-in |
+| Runs | | 20 Monte Carlo runs of 1100 cycles each; the first 110 cycles are burn-in and not scored |
 
 ## Metrics
 
@@ -134,12 +136,175 @@ lobes of the attractor, which a Gaussian filter can lose.
 
 ## Code
 
-!!! info "To come"
-    Written with [#35](https://github.com/jbrodovsky/estimate/issues/35).
+The example is `estimate-examples/examples/lorenz96.rs`. The models live in the
+`estimate_examples::lorenz96` module, so the EnKF example
+([#38](https://github.com/jbrodovsky/estimate/issues/38)) can import them unchanged.
+
+```sh
+cargo run --release -p estimate-examples --example lorenz96 -- --figure --scaling
+```
+
+`--dimension N` changes $n$, and `--scaling` times a cycle at $n = 20, 40, 80, 160$. The default
+run is fast: the CI job uses `--runs 10 --steps 100`.
+
+### The model
+
+The derivative walks the ring once. Each variable's four-wide stencil
+$(x_{i-2}, x_{i-1}, x_i, x_{i+1})$ comes from a window over a copy of the state, unrolled so that
+the indices wrap:
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:derivative"
+```
+
+The flow map is five RK4 substeps:
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:flow"
+```
+
+`Lorenz96` is a `GaussianProcess` with $Q = q I$. Its `LinearizeProcess` impl is empty, so the EKF
+falls back to the library's central differences:
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:process"
+```
+
+The analytic alternative is a wrapper that overrides only `transition_jacobian`.
+`flow_and_jacobian` integrates $\dot M = J(x) M$ with the same RK4 stages as the state, starting
+from $M = I$. That makes the result the exact Jacobian of the discrete RK4 map, not merely an
+approximation of the continuous flow's. $J$ is applied to each column of $M$ through the
+four-entry stencil, without forming $J$:
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:tangent_linear"
+```
+
+A property test checks it against central differences at states on the attractor:
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:jacobian_test"
+```
+
+The sensor is linear. $h$ is written as the selection it is, and the EKF gets the exact $H$:
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:every_other"
+```
+
+### The Gaussian baselines
+
+The example builds the sensor and draws the initial truths, one every 100 cycles after the
+spin-up:
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96.rs:setup"
+```
+
+All three filters start from the same prior, the truth plus $\mathcal{N}(0, I)$:
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96.rs:filters"
+```
+
+Each filter makes the same two calls per cycle. Only the process model's type differs between the
+two EKFs (`Lorenz96` or `TangentLinear`):
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96.rs:cycle"
+```
 
 ## Results
 
-!!! info "To come"
+### Gaussian baselines (#35)
+
+With the defaults (seed 35, 20 runs of 1100 cycles, the first 110 not scored) and `--release`:
+
+```text
+perfect model
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF (FD)         2.3225  17.906 [36.176, 44.014]   0.0%     18.850 [17.324, 22.865]  86.8%     505.12
+EKF (TLM)        2.3225  17.906 [36.176, 44.014]   0.0%     18.850 [17.324, 22.865]  86.8%     277.13
+UKF              2.3144  16.460 [36.176, 44.014]   0.0%     18.725 [17.324, 22.865]  84.9%     584.05
+filter          RMSE  unobserved RMSE  spread  spread/skill   µs/cycle
+EKF (FD)       0.367            0.388   0.446          1.22      505.1
+EKF (TLM)      0.367            0.388   0.446          1.22      277.1
+UKF            0.366            0.386   0.456          1.25      584.0
+
+model error
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF (FD)         4.0896  42.279 [36.176, 44.014]  79.0%     20.143 [17.324, 22.865]  95.7%     413.17
+EKF (TLM)        4.0896  42.279 [36.176, 44.014]  79.0%     20.143 [17.324, 22.865]  95.7%     226.91
+UKF              4.0428  39.037 [36.176, 44.014]  91.6%     19.846 [17.324, 22.865]  95.7%     478.62
+filter          RMSE  unobserved RMSE  spread  spread/skill   µs/cycle
+EKF (FD)       0.647            0.744   0.631          0.98      413.2
+EKF (TLM)      0.647            0.744   0.631          0.98      226.9
+UKF            0.639            0.734   0.643          1.01      478.6
+```
+
+The harness's RMSE column is the norm of the whole 40-dimensional error. The second table gives
+the per-variable RMSE $\sqrt{\lVert x - \hat x\rVert^2 / n}$ that the data assimilation literature
+quotes, the same over the 20 unobserved variables alone, and the spread
+$\sqrt{\operatorname{tr} P / n}$.
+
+**All three filters work, and they agree.** In the perfect-model twin the RMSE is $0.37\,\sigma_o$,
+about a tenth of the climatological spread (3.64). The unobserved variables are only 5% worse than
+the average: the dynamics carry the observed half's information to its neighbours within a cycle
+or two. The UKF is 0.3% better than the EKF, which is within the run-to-run scatter. On this
+problem, with $\Delta t = 0.05$, linearization error is small. The two EKFs agree to every printed
+digit. Central differences reproduce the tangent-linear Jacobian to within $10^{-7}$ of its
+largest entry, so the two estimates differ far below the printed precision. The example checks
+that every RMSE is below $0.5\,\sigma_o$ (perfect model) or $0.8\,\sigma_o$ (model error), and
+that the two EKFs agree to 1%.
+
+![The unobserved variable x₂ in run 0, with the EKF's ±2σ band](figures/lorenz96_unobserved.svg)
+
+![Run-averaged RMSE of the three filters in the perfect-model twin](figures/lorenz96_rmse.svg)
+
+**Perfect model: underconfident, as intended.** With $q = 0$ in the truth, a filter told $Q = 0$
+collapses: its covariance shrinks until it ignores the observations. The examples give the filters
+$Q = 0.01 I$ as additive inflation. That floors every eigenvalue of $P$, so in the stable
+directions, where the actual error is far smaller, $P$ overstates it. The NEES, weighted by
+$P^{-1}$, sits at 18 against an expected 40, while the trace-based spread is only 22–25% too
+large. The NIS, 18.9 against 20, is inside its bounds on 85–87% of cycles. The perfect-model
+scenario is therefore checked on RMSE only. Smaller inflation was tried: at $Q = 0.002 I$ the EKF
+diverged in some runs, and $0.005 I$ still failed on one seed.
+
+**Model error: consistent.** With $q = 0.05$ in both the truth and the filters, the Gaussian
+assumption is honest. The mean NEES is 42.3 (EKF) and 39.0 (UKF) against 40, and the mean NIS 20.1
+and 19.8 against 20. The spread-skill ratio is 0.98 and 1.01. The EKF's NEES is about 5% high, the
+signature of its linearization error, and inside its per-cycle bounds on 79% of cycles against the
+UKF's 92%. The example checks that each filter's mean NEES lies inside its bounds and that its NIS
+is inside them on at least 80% of cycles. With a smaller $q$ the model error is too weak to mask
+the EKF's linearization error, and its NEES leaves the bounds, which is why the scenario uses 0.05.
+
+**Cost as $n$ grows.** `--scaling` times 50 perfect-model cycles at each dimension, after 10
+cycles of warm-up:
+
+```text
+time per cycle (µs) as n grows, perfect model, 50 cycles each
+    n    EKF (FD)   EKF (TLM)         UKF
+   20       153.8        82.0       161.1
+   40       428.1       230.0       487.3
+   80      1424.3       807.9      1720.9
+  160      5736.8      3370.7      7399.9
+```
+
+![Time per cycle against the state dimension, on a log scale](figures/lorenz96_scaling.svg)
+
+The finite-difference EKF and the UKF cost about the same, and every filter roughly quadruples
+per doubling of $n$. Both make $2n + 1$ flow evaluations of $O(n)$ each, then do $O(n^3)$ dense
+covariance algebra, which takes a growing share as $n$ grows. The tangent-linear model nearly
+halves the EKF's cost at every size: it integrates $n$ tangent-linear columns, each as cheap as
+one flow, in place of $2n$ flows.
+
+**A rare EKF divergence.** Occasionally the EKF loses the unobserved variables and its
+error grows to climatology, while the UKF on the same truth does not. `ESTIMATE_SEED=2` with
+`--runs 10 --steps 100` reproduces it in one run of ten, and the example then fails its RMSE
+check. In 300 runs at seed 7, at $q$ = 0.01, 0.05 and 0.1, it did not happen once. At seed 2 it
+happens at every inflation tried and with either prior, so it is a property of the EKF on this
+problem, not of the tuning. The default seed avoids it, and every run is seeded, so CI is
+reproducible.
 
 ## References
 

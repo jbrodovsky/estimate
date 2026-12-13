@@ -16,8 +16,8 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 | Filter | [Tracking](tracking.md) | [Navigation](navigation.md) | [Attitude](attitude.md) | [Epidemic](epidemic.md) | [Battery](battery.md) | [Lorenz-96](lorenz96.md) | [Machine health](machine-health.md) |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | KF               | ✓ | | | | | | |
-| EKF / ESKF       | ✓ | ✓ | ✓ | | ✓ | ● | |
-| UKF              | ● | ● | ● | ✓ | ● | ● | |
+| EKF / ESKF       | ✓ | ✓ | ✓ | | ✓ | ✓ | |
+| UKF              | ● | ● | ● | ✓ | ● | ✓ | |
 | Information      | ● | | | | | | |
 | Particle         | | ● | | ✓ | | ○ | |
 | Histogram        | | ● | | | | | ✓ |

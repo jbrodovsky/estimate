@@ -110,6 +110,9 @@ minor version bump (0.x) may contain breaking changes.
   a chain-binomial model with an exact negative-binomial likelihood, a UKF on a positive-reals
   manifold, and SIR against SEIR by marginal likelihood; and `epidemic_enkf`, stochastic EnKF and
   EAKF forecasting against a particle filter of equal size. Models in `estimate_examples::epidemic`.
+- Example `lorenz96` (#35), the first on `Dyn` dimensions: EKF (finite differences and an analytic
+  tangent-linear Jacobian) and UKF baselines, in a perfect-model twin and with model error, and the
+  time per cycle as $n$ grows. Models in `estimate_examples::lorenz96`.
 
 ### Changed
 
