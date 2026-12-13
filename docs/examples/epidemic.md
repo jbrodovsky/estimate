@@ -171,6 +171,13 @@ ensemble mean. Both the stochastic EnKF and the EAKF (serial, deterministic, one
 time) are run. After the last observation, the ensemble is propagated without updates to give
 forecast intervals for incidence and peak timing, scored against the truth.
 
+Two choices follow common practice. A 50-member ensemble underestimates its own spread, so the
+filters inflate it by 1% after each predict while assimilating
+($x^i \leftarrow \bar x \boxplus 1.01\,(x^i \boxminus \bar x)$), and not while forecasting, where
+inflation would compound. And the forecast holds each member's $\beta$: the random walk on
+$\log\beta$ is how a filter learns $\beta$ from data, and with no data there is nothing to learn, as
+in Shaman and Karspeck (2012). Both are parameters of the same model code (`with_inflation`,
+`transmission_walk`).
 
 ## Scenario
 
@@ -186,7 +193,7 @@ forecast intervals for incidence and peak timing, scored against the truth.
 | Initial state (medians) | $E_0, I_0, R_0$ | 20, 10, 5, log-normal with $\sigma = 0.3$ |
 | Initial transmission rate | $\beta_0$ | $2.5\,\gamma$, log-normal with $\sigma = 0.05$ |
 | Reporting delay (#33) | $\pi_d$ | discretized gamma, mean 4 days, $D = 14$ |
-| Particles / ensemble | | 2000 particles; 50 members |
+| Particles / ensemble | | 2000 particles; 50 members (and 50 particles to compare) |
 | Runs, days | | 20 runs of 180 days |
 
 Each run's truth is a draw from the prior, run through the chain binomial with $\beta$ constant
@@ -220,13 +227,14 @@ already removed keeps every compartment of the truth inside $\mathbb{R}_{>0}$ fr
 
 ## Code
 
-The example is `estimate-examples/examples/epidemic.rs`. The models are in the
-`estimate_examples::epidemic` module, so the delayed-reports and ensemble variants
-([#33](https://github.com/jbrodovsky/estimate/issues/33),
-[#37](https://github.com/jbrodovsky/estimate/issues/37)) can import them unchanged.
+The examples are `estimate-examples/examples/epidemic.rs` (#32) and
+`estimate-examples/examples/epidemic_enkf.rs` (#37). The models are in the
+`estimate_examples::epidemic` module, so the delayed-reports variant
+([#33](https://github.com/jbrodovsky/estimate/issues/33)) can import them unchanged.
 
 ```sh
 cargo run -p estimate-examples --example epidemic -- --figure
+cargo run -p estimate-examples --example epidemic_enkf -- --figure
 ```
 
 ### The positive reals
@@ -288,6 +296,33 @@ The model comparison is a sum over the reports every update returns:
 ```rust
 --8<-- "estimate-examples/examples/epidemic.rs:evidence"
 ```
+
+### Ensemble forecasting (#37)
+
+The ensemble filters take the same models, and start from the same 50 prior draws as the particle
+filter they are compared with. They differ only in the analysis:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_enkf.rs:ensembles"
+```
+
+The predict goes through `SampleProcess`'s blanket impl for `GaussianProcess`: each member moves to
+$\Phi(x^i) \boxplus L\xi$ with $L L^\top = Q(x^i)$, and its anomaly about the mean,
+$x^i \boxminus \bar x$, is a vector of log-ratios. Assimilation is the UKF's loop with the filter
+swapped:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_enkf.rs:assimilate"
+```
+
+After day 100 nothing is updated. Each member is propagated and its expected cases recorded:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_enkf.rs:forecast"
+```
+
+The forecast intervals add the negative binomial's noise to each member's expected cases, by
+drawing 20 counts per member and day.
 
 ## Results
 
@@ -385,6 +420,62 @@ The data favor the true model, SEIR, in every run, by a log Bayes factor of abou
 the latent delay, which shows when the intervention bends the curve. The UKF gives the same
 verdict from Gaussian densities. The example fails if the particle filter's mean log Bayes factor
 is not positive.
+
+### Ensemble forecasting (#37)
+
+The ensemble filters assimilate days 1 to 100 with 50 members each, the particle filter with 50
+particles, from the same 50 prior draws:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EnKF             0.3168   5.693 [3.711, 6.478]  34.0%        1.004 [0.480, 1.708]  90.0%       7.42
+EAKF             0.3171   4.851 [3.711, 6.478]  28.0%        1.001 [0.480, 1.708]  92.0%       8.86
+PF               0.3626  647.487 [3.711, 6.478]  24.0%      -                                  18.11
+
+Assimilation (days 1-100): R_t 95% interval coverage and RMS error of log R_t
+  EnKF  coverage  91.5%   log error 0.164
+  EAKF  coverage  92.5%   log error 0.162
+  PF    coverage  87.6%   log error 0.184
+```
+
+Both ensemble filters are consistent: mean NEES inside the bounds, NIS at 1, and $\mathcal{R}_t$
+coverage near 92%. The particle filter with 50 particles is not. Its NEES of 650 means the cloud
+has collapsed to a few distinct states in five dimensions, though its median still tracks
+$\mathcal{R}_t$. At equal ensemble size, the EnKF's Gaussian update beats importance sampling. The
+particle filter needs its 2000 particles.
+
+After day 100, a month after the intervention, each filter forecasts the remaining 80 days with no
+updates. Run 0:
+
+![Reported cases, true expected cases, and the EAKF's 90% forecast interval with each filter's forecast median](figures/epidemic_forecast.svg)
+
+```text
+Forecast (days 101-180, no updates): reported cases, 90% intervals with negative-binomial noise
+  filter  coverage  log error   runs with peak in window   peak day error   peak height log error   peak intervals cover (day, height)
+  EnKF      95.1%      0.400                         20        -7.2 ± 7.9          -0.070 ± 0.213       85%, 100%
+  EAKF      95.7%      0.380                         20        -5.4 ± 6.2          -0.048 ± 0.190       90%, 100%
+  PF        86.5%      0.515                         20       -12.9 ± 13.0         -0.100 ± 0.271       45%,  90%
+  (peak errors: mean signed error ± mean absolute error, over runs whose true peak is inside the window)
+```
+
+The ensemble filters' 90% forecast intervals cover 95–96% of the future daily counts, slightly
+conservative. Their median forecast of the peak is within a week of the truth on average, though
+mostly early, and the peak-day interval covers the true peak in 85–90% of runs. The deterministic
+EAKF is a little better than the stochastic EnKF on every forecast measure. That fits why it is
+the variant used in influenza forecasting: with only 50 members, the perturbed observations add
+sampling noise. The 50-particle filter's forecast is overconfident: its peak-day interval covers
+the truth in only 45% of runs.
+
+The forecast peaks are early for all three filters, the particle filter on the exact model
+included. So the bias is in the information, not in the ensemble approximation. A month after the
+intervention, $\mathcal{R}_t$ is known to only about 16% (log error 0.16), because the
+overdispersed counts ($\phi = 10$) carry little information each. Small errors in $\mathcal{R}_t$
+near 1 move a flat peak by days.
+
+The example fails if either ensemble filter's mean NEES leaves its bounds, or its $\mathcal{R}_t$
+intervals cover fewer than 80% of assimilated days, or its forecast intervals cover fewer than 70%
+of forecast days. CI runs 100 days, so it moves the forecast origin to day 86 to keep a 14-day
+forecast.
 
 ## References
 

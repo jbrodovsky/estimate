@@ -23,7 +23,7 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 | Histogram        | | ● | | | | | ✓ |
 | Rollback fusion  | | ● | | ● | | | |
 | Delayed horizon  | | ● | | | | | |
-| EnKF             | | | | ● | | ● | |
+| EnKF             | | | | ✓ | | ● | |
 | RBPF             | ✓ | ● | | | | | ✓ |
 
 ✓ implemented  ● planned  ○ optional
