@@ -270,7 +270,143 @@ EKF would read as a wildly wrong measurement. On the manifold the innovation is 
 round, a few degrees. Across all runs, the largest bearing innovation within $5°$ of $\pm\pi$ was
 $9.7°$, and the example fails if it ever exceeds $90°$.
 
+## Maneuvering target with the RBPF
+
+Issue: [#41](https://github.com/jbrodovsky/estimate/issues/41). The target now switches between
+constant velocity and coordinated turns at $\pm\omega_0$, as in
+[the model above](#maneuvering-target-rbpf-stretch). The RBPF samples the mode and runs one KF
+per particle on $x \in \mathbb{R}^4$. The constant-velocity model and the position sensor are the
+ones above, unchanged; only the turn matrix $F_{\mathrm{CT}}$ and the mode chain are new.
+
+```sh
+cargo run --release -p estimate-examples --example tracking_rbpf -- --figure
+```
+
+### Scenario
+
+The radar plays no part here. Two things differ from the scenario above. The target starts at the
+origin flying east, and within a mode it is much steadier: $\tilde q = 0.01$ m²/s³ in place of
+0.5. A real maneuvering target holds its course and then turns, so the mode switches carry the
+maneuvers and the noise carries only small deviations from them.
+
+| Quantity | Symbol | Value |
+|---|---|---|
+| Acceleration noise PSD within a mode | $\tilde q$ | 0.01 m²/s³ |
+| Turn rate | $\omega_0$ | 3°/s |
+| Stay straight, per step | $\Pi_{\mathrm{CV},\mathrm{CV}}$ | 0.95 (mean straight stretch 20 s) |
+| Keep turning, per step | $\Pi_{\mathrm{CT},\mathrm{CT}}$ | 0.92 (mean turn 12.5 s, about 37°) |
+| Particles | $N$ | 200 |
+| Monte Carlo | $M$ | 200 runs of 100 steps |
+
+Leaving constant velocity, the target turns either way with equal probability; a turn always ends
+in constant velocity. The true mode follows this chain, and the truth is driven by each mode's
+own linear model and noise, so the RBPF's model is exact. At 20 m/s, a 3°/s turn is a lateral
+acceleration of about 1 m/s².
+
+Four filters run on the same data:
+
+- **RBPF**: modes sampled from $\Pi$ (the prior proposal), one KF per particle.
+- **KF, constant velocity**: the v0.1 model at the target's $\tilde q$. It cannot represent a turn.
+- **KF, inflated noise**: the same model at $\tilde q = 1$ m²/s³, enough to absorb a turn's
+  acceleration as noise. This is the usual engineering fix.
+- **KF, true mode**: given the true mode at every step, so its error is the lower bound for any
+  filter here.
+
+### Code
+
+The mode is the RBPF's sampled part $x^n$ and the kinematic state its linear part $x^l$. The mode
+never depends on $x$, so the coupling has dimension zero, and `linear_step` hands each particle's
+KF the transition for the mode it just drew:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:maneuvering"
+```
+
+The v0.1 position sensor becomes a conditionally linear measurement by reading its $H$ and $R$
+through the linearization traits, with $h(x^n) = 0$:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:sensor"
+```
+
+The models, and the filters, all starting from the same prior:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:models"
+```
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:filters"
+```
+
+Each step, the RBPF predicts and updates like any other filter. Its point estimate is the
+moment-matched mixture of the particles' KFs, and the mode probabilities are the particles'
+weights summed by mode:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:step"
+```
+
+### Results
+
+With the defaults (seed 42, 200 runs, 100 steps), in a release build:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+RBPF             7.6934   4.204 [3.618, 4.401]  83.0%       -                                  59.70
+KF CV           34.8112  303.629 [3.618, 4.401]   4.0%      15.052 [1.732, 2.287]   8.0%       0.20
+KF CV inflated   9.3129   3.621 [3.618, 4.401]  51.0%        2.043 [1.732, 2.287]  93.0%       0.20
+KF true mode     5.9168   3.982 [3.618, 4.401]  90.0%        1.967 [1.732, 2.287]  96.0%       0.20
+
+position error (m)    RMSE straight   RMSE turning   largest in a turn
+  RBPF                        7.11           7.89      27.6
+  KF CV                      29.47          42.24     108.3
+  KF CV inflated              8.18          10.11      30.1
+  KF true mode                6.02           5.48      24.7
+
+RBPF mode: mean probability of the true mode 0.615; most probable mode correct on 73.6% of steps (87.9% straight, 45.3% turning)
+RBPF turns: 261 of 262 turns lasting at least 10 s detected (99.6%); median delay 6 s after onset
+```
+
+The RBPF's NEES is computed from the mixture's mean and covariance; it has no single innovation,
+so it has no NIS. The example exits with an error if the RBPF's or the mode-matched KF's NEES is
+inside its 95% bounds on fewer than 80% of steps, if the RBPF is not more accurate than the
+constant-velocity KF in the turns, if its most probable mode is right on fewer than 70% of steps,
+or if it detects fewer than 80% of the turns lasting at least 10 s.
+
+**The constant-velocity KF loses the target in every turn.** Its NEES averages 300 against an
+expected 4. After each turn it is off by tens of metres, up to 108 m, and only recovers slowly,
+because at the target's own $\tilde q$ it trusts its prediction far more than a 10 m sensor.
+
+**Inflating the noise fixes the divergence at a price.** At $\tilde q = 1$ m²/s³ the KF is safe in
+turns (10.1 m RMSE) but needlessly loose on the straight stretches, where its NEES sits at the
+bottom of its bounds: its covariance is too large most of the time.
+
+**The RBPF gets close to the filter that knows the mode.** It is more accurate than the inflated
+KF both straight (7.1 against 8.2 m) and turning (7.9 against 10.1 m), and it is consistent: its
+mixture NEES averages 4.2 against 4. It cannot match the mode-matched KF (5.9 m), because it has to
+learn the mode from the data, and that takes a few seconds:
+
+![RBPF mode probabilities in run 0, with the true turns shaded](figures/tracking_rbpf_modes.svg)
+
+A 3°/s turn moves the target off a straight line by only about $\tfrac12 a t^2 \approx t^2/2$
+metres after $t$ seconds, against a 10 m sensor. So the posterior probability of the turn passes
+0.5 a median of 6 s after the turn begins, and the most probable mode is right on only 45% of
+turning steps. Short turns are often over before they are seen; of the turns that last at least
+10 s, the RBPF detects all but one. While the mode is uncertain, the mixture covers both
+hypotheses, so the error stays bounded:
+
+![Position error in run 0 for the four filters, with turns shaded](figures/tracking_rbpf_error.svg)
+
+Each particle's KF is cheap, so the RBPF costs about 60 µs per step with 200 particles, against
+0.2 µs for one KF. The mode-conditioned KF bank is also what an interacting multiple model (IMM)
+filter runs, with three KFs merged deterministically instead of 200 sampled; IMM is not in the
+library.
+
 ## References
 
 - Y. Bar-Shalom, X. R. Li, T. Kirubarajan. *Estimation with Applications to Tracking and
   Navigation.* Wiley, 2001. (Kinematic models, NEES/NIS consistency tests.)
+- A. Doucet, N. J. Gordon, V. Krishnamurthy. Particle filters for state estimation of jump Markov
+  linear systems. *IEEE Transactions on Signal Processing* 49(3), 2001. (The RBPF for switching
+  linear models.)

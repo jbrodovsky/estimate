@@ -24,7 +24,7 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 | Rollback fusion  | | ● | | ● | | | |
 | Delayed horizon  | | ● | | | | | |
 | EnKF             | | | | ● | | ● | |
-| RBPF             | ○ | ● | | | | | ✓ |
+| RBPF             | ✓ | ● | | | | | ✓ |
 
 ✓ implemented  ● planned  ○ optional
 
