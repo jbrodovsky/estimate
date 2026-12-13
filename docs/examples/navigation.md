@@ -188,10 +188,9 @@ $$
 acts as a linear measurement of $x^l_k$ in that particle's KF. This is the mixed
 linear/nonlinear model of the marginalized particle filter (Schön, Gustafsson and Nordlund, 2005).
 
-!!! warning "Design implication for the RBPF"
-    This variant needs the RBPF ([#21](https://github.com/jbrodovsky/estimate/issues/21)) to
-    support $x^l$ entering the nonlinear state's dynamics, not only the triangular case where
-    $x^l$ is observed through $z_k$.
+The RBPF ([#21](https://github.com/jbrodovsky/estimate/issues/21)) supports this case through
+`ConditionallyLinearProcess`. The example and its findings are in
+[Map matching with odometry biases](#map-matching-with-odometry-biases-rbpf) below.
 
 ## Scenario
 
@@ -227,7 +226,6 @@ is a more honest figure for wheel odometry and shortens that to a few seconds.
     |---|---|---|
     | Grid | $\Delta_{xy}, N_\theta$ | 0.25 m, 36 bins |
     | GNSS delay | $\tau$ | 150–300 ms |
-    | True scale factor, gyro bias (RBPF) | $s, b$ | 1.03, 0.5 °/s |
 
 ## Metrics
 
@@ -261,7 +259,7 @@ How the model above maps onto the crate.
 | Compass | `estimate_examples::navigation::Compass`, a `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
 | Landmark range and bearing | `estimate_examples::navigation::Landmark`, a `GaussianMeasurement` with `Z = RangeBearing`, an $\mathbb{R} \times SO(2)$ manifold, and the default (central-difference) `LinearizeMeasurement` |
 | Map and range finder | `estimate_examples::navigation::Map` (walls and rectangular obstacles, with a ray caster) and `RangeFinder<B>`, a `Likelihood` only, with `expected_ranges` and a matching `scan` |
-| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization |
+| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
 
 ## Code
@@ -617,6 +615,156 @@ resamplings. That costs a little accuracy and keeps the filter able to recover.
 
 The runtime is dominated by ray casting: 500 particles × 16 beams per epoch, about 0.7 ms in
 release.
+
+## Map matching with odometry biases (RBPF)
+
+`estimate-examples/examples/navigation_rbpf.rs` drives the loop of the localization example, in
+the same room, from a known start (0.1 m and 2°). Its odometry is biased: the wheels read the
+speed short by a scale factor $s = 1.03$, and the gyro adds $b = 0.5$ °/s. The filters start from
+$s \sim \mathcal{N}(1, 0.05^2)$ and $b \sim \mathcal{N}(0, (1\ \text{°/s})^2)$. The RBPF samples the
+pose and runs a Kalman filter over $(s, b)$ in each particle; the baseline is a bootstrap particle
+filter over the full state $(p, \theta, s, b)$. Both have 120 particles and the same models.
+
+```sh
+cargo run --release -p estimate-examples --example navigation_rbpf -- --figure
+```
+
+| Quantity | Symbol | Value |
+|---|---|---|
+| Step | $\Delta t$ | 0.4 s, one odometry reading and one scan |
+| Speed, yaw-rate noise | $\sigma_v, \sigma_\omega$ | 0.05 m/s, 0.02 rad/s |
+| Slip | $Q_0$ | random walks of 0.05 m/√s and 0.01 rad/√s |
+| Range finder | $B, r_{\max}, \sigma_{\mathrm{hit}}$ | 6 beams, 6 m, 0.2 m, no clutter |
+| Bias drift in the filters | $Q^l$ | random walks of $3 \times 10^{-4}$/√s and 0.02 °/s/√s |
+| Particles | $N$ | 120 for each filter |
+| Monte Carlo | $M$ | 50 runs of 120 s (300 epochs) |
+
+### The models
+
+The process model implements `ConditionallyLinearProcess`. Given the pose, the step is
+$f^n \boxplus (A^n x^l + w^n)$ with $f^n$ the turn by the raw gyro reading and
+$A^n = G \operatorname{diag}(\tilde v, -1)$, where $G$ is the unicycle's input Jacobian from the
+shared module. The same type implements `GaussianProcess` on the full state for the bootstrap
+filter, so both filters move their particles with the same distribution:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:odometry"
+```
+
+The bootstrap filter's state is a hand-written product manifold, `Pose` and $\mathbb{R}^2$:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:biased_pose"
+```
+
+The scan depends on the pose only, so for the RBPF it is a `ConditionallyLinearMeasurement` with
+$C = 0$: the update reweights the particles and leaves their bias filters as they are. For the
+bootstrap filter it is the same Gaussian, as a `GaussianMeasurement`:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:map_matching"
+```
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:models"
+```
+
+The truth moves with the commanded input. The readings carry the biases:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:readings"
+```
+
+### The filters
+
+Both filters start from the same poses. Each RBPF particle starts with the prior over the biases
+as its Kalman filter; each bootstrap particle draws its biases from that prior:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:filters"
+```
+
+From there the two filters are used identically:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_rbpf.rs:updates"
+```
+
+The RBPF's estimate of the biases is the mixture mean of its particles' filters, and its covariance
+is the mixture covariance, both from `linear_mixture`. The bootstrap filter's are the weighted
+mean and covariance of its particles' biases.
+
+### Results
+
+With the defaults and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+RBPF (s, b)      0.0088   2.202 [1.484, 2.591]  64.3%       -                                  146.81
+bootstrap PF (s, b)   0.0241  3653788619210847744.000 [1.484, 2.591]   0.5% -                                  105.53
+  120 particles each; true scale factor 1.03, gyro bias 0.5 °/s
+  at 120 s, over 50 runs:   mean        spread (std)  RMS error
+  RBPF          scale       1.0304      0.0034        0.0034
+                gyro bias    0.502°/s    0.076°/s       0.075°/s
+  bootstrap PF  scale       1.0299      0.0222        0.0220
+                gyro bias    0.329°/s    0.500°/s       0.524°/s
+  RBPF          position RMSE 0.092 m, heading RMSE 0.986°; epochs with a singular bias covariance: 0
+  bootstrap PF  position RMSE 0.638 m, heading RMSE 14.339°; epochs with a singular bias covariance: 138
+```
+
+The harness summary is over the biases $(s, b)$, with $b$ in rad/s, so the NEES has 2 degrees of
+freedom. The pose is scored by its RMSE alone. After a resampling, a cloud whose weight sat on a
+few particles is a few distinct poses, so its sample covariance is near singular, and a pose NEES
+measures the resampling more than the filter.
+
+**The RBPF learns both biases.** After 120 s its scale factor is $1.0304 \pm 0.0034$ over the runs
+and its gyro bias $0.502 \pm 0.076$ °/s, against 1.03 and 0.5. Its bias NEES averages 2.20
+against 2. The run-averaged NEES leaves its bounds on a third of the epochs, because a bias
+estimate changes slowly, so its error is correlated over most of a run, as with the v0.1 NEES.
+
+**The bootstrap filter's estimates spread 6.5 times wider** in the scale factor (0.022) and
+6.6 times wider in the gyro bias (0.50 °/s), at the same particle count. Its particles' biases are
+fixed at their prior draws, up to the small drift. Resampling keeps the draws whose odometry
+matched the first scans and discards the rest, so after about 10 s every particle holds one of a
+few bias values, and the estimate stops moving wherever that left it. Its sample covariance of
+the biases then collapses, which is why its NEES is astronomical. The RBPF keeps a Gaussian over
+the biases in every particle, so resampling copies a distribution rather than a point, and each
+step's sampled increment keeps updating it.
+
+![Scale-factor estimates, mean and ±1σ over 50 runs, for both filters](figures/navigation_rbpf_scale.svg)
+
+![Gyro-bias estimates, mean and ±1σ over 50 runs, for both filters](figures/navigation_rbpf_gyro_bias.svg)
+
+The RBPF's band narrows steadily, the scale factor within about 10 s and the gyro bias over the
+first 40 s. The bootstrap filter's band freezes after about 10 s, and its mean gyro bias settles at
+0.33 °/s. A wrong gyro bias turns every particle the same wrong way between scans, so over the
+full 120 s its heading RMSE grows to 14°, against 1.2° over the first 40 s (the CI horizon). In
+some runs it loses the pose.
+
+The RBPF costs 40% more per step, 147 µs against 106 µs, though it moves the same number of
+particles. Each update also runs a 6-dimensional Kalman update in every particle that changes
+nothing ($C = 0$).
+
+### Findings for the RBPF
+
+The mixed model, where $x^l$ enters the nonlinear state's dynamics, fits
+`ConditionallyLinearProcess` directly: $f^n$, $A^n$ and $Q^n$ come from the shared unicycle, and
+the example contains no filter logic. The measurement side is narrower:
+
+- **The update takes only a Gaussian, conditionally linear measurement.** The range finder's
+  clutter mixture is a `Likelihood`, so the example drops the clutter term and uses
+  $\mathcal{N}(\hat r(x^n), \sigma^2 I)$ with $C = 0$. Without clutter, a beam that grazes a
+  pillar can put a residual of metres on most particles, and the cloud occasionally collapses to a
+  handful of them (it recovers, because the bias filters keep their covariance). The smallest fix
+  is an update that takes a `Likelihood` of $x^n$ alone, adds $\log p(z \mid x^{n,i})$ to each
+  weight and leaves the particles' filters untouched: for example an `Update<H>` impl for a
+  wrapper type such as `rao_blackwell::NonlinearOnly<H>`, where `H: Likelihood<N>`. It would also
+  skip the wasted $B$-dimensional Kalman update per particle.
+- **Path degeneracy shows as overconfidence at small $N$.** With a bias drift of $10^{-4}$/√s and
+  0.005 °/s/√s and 120 particles, the bias NEES was 3 to 4 against 2: resampling leaves few
+  distinct trajectories, and their filters agree with each other more than the truth warrants.
+  The larger $Q^l$ in the table fixes it here. With 200 particles and eight beams the smaller
+  drift gave a NEES of 2.15, but the example then took 27 s in an unoptimized CI build.
 
 ## References
 
