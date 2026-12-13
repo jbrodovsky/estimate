@@ -37,7 +37,15 @@ which is what you need for gating outliers, tuning noise and comparing models.
 The filter math is discrete-time; time enters only through a model's `Input`. Delayed and
 out-of-sequence measurements are handled by wrappers in `fusion` that work around any filter:
 
-- **Rollback:** a fixed-capacity history of (time, belief, input). On a late measurement, restore
-  the snapshot before it, update, and re-predict forward. Exact and general.
-- **Delayed horizon:** run the filter a fixed delay behind real time and propagate an output
-  predictor to the present (the PX4 EKF2 approach). Cheaper; suits embedded targets.
+- **Rollback** (`fusion::Rollback`): a fixed-capacity history of (time, step, filter snapshot).
+  On a late measurement, restore the snapshot before it, update, and replay every later predict
+  and update. Exact and general. You describe how to replay once, by implementing
+  `fusion::Models` for your filter, with an `Input` type and a `Measurement` type (usually an
+  enum over your sensors). Time is your own type (integer ticks or `f64` seconds), and a late
+  measurement must carry a time the filter actually stepped to.
+- **Delayed horizon** (`fusion::DelayedHorizon`): run the filter a fixed `D` steps behind real
+  time and propagate an output predictor to the present (the PX4 EKF2 approach), pulled toward
+  the delayed estimate by a complementary correction. No snapshots and a fixed cost per step,
+  so it suits embedded targets, but the present estimate is approximate and there is one fixed
+  delay. The output predictor needs `fusion::PropagateEstimate`, the process model's mean
+  $f(\hat x, u)$.

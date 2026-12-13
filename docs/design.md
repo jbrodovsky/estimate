@@ -13,7 +13,7 @@ decisions that shape the code.
 3. **Time / delayed fusion:** the filter math stays discrete-time; time enters via the model's
    `Input`. Delayed and out-of-sequence measurements are handled in `fusion` as wrappers over
    any filter. Rollback (snapshot history + re-predict) first; delayed-horizon (EKF2-style) as an
-   embedded-friendly alternative. Target v0.2.
+   embedded-friendly alternative. Target v0.2. See 20.
 4. **Square-root / UD forms:** a covariance-representation type parameter on Gaussian filters.
 5. **Lie groups:** built in-house. `sophus_lie` 0.15 is marked `#![no_std]` but enables default
    (std) features on `sophus_autodiff`, nalgebra, rand and snafu, and pins nalgebra 0.33.
@@ -38,8 +38,10 @@ decisions that shape the code.
     ($S$, $K$ by Cholesky solve, never $S^{-1}$) and update (Joseph form in `Dense`); filters
     never read or write $P$ except through it, and `dense()` is for reports only. `Gain` keeps
     the Cholesky factor of $S$ so NIS and $\log p(z_k \mid z_{1:k-1})$ need no second
-    factorization. Square-root and UD forms fit without forming $P$. The UKF's
-    $P \leftarrow P - K S K^\top$ will be a second update method on the trait, added in v0.2.
+    factorization. Square-root and UD forms fit without forming $P$. For sigma-point filters
+    (v0.2) the trait also has `from_dense`, `square_root` ($L L^\top = P$) and
+    `update_from_gain` ($P \leftarrow P - K S K^\top$), and `Gain::from_cross_covariance`
+    builds $K = P_{xz} S^{-1}$ by Cholesky solve.
     `Dyn` shapes are checked and returned as `DimensionMismatch`, since the
     `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
 
@@ -146,6 +148,48 @@ decisions that shape the code.
     from and defaults to all of them (dense); a stencil makes predict $O(n \cdot \text{stencil})$.
     `TransitionMatrix<T, N>` covers small dense HMMs (input `()`). Marginals take a cell-to-bin
     map and a caller buffer, so nothing allocates.
+23. **UKF:** `gaussian::UnscentedKalmanFilter<X, C>` (alias `Ukf<X>` with `Dense`), needing only
+    `GaussianProcess`/`GaussianMeasurement`. Sigma points are $x \boxplus \pm L_i$; their images
+    are stored as $g(\mathcal{X}_0)$ plus two $m \times n$ offset matrices, so `Const` states need
+    no allocator and no type-level $2n + 1$. Means use `manifold::weighted_mean`
+    (`NotConverged` when the bound is hit). `UnscentedParameters { spread α, distribution_correction
+    β, secondary_scaling κ }`, default $\alpha = 1$, $\beta = 2$, $\kappa = 0$ (a tiny $\alpha$
+    makes $w_0$ large and negative). No covariance transport after the update (second order).
+24. **Information filter:** `gaussian::InformationFilter<T, N>` on `OVector` states only
+    ($y = Y x$ needs a vector space), needing `Gaussian` + `Linearize` models like the EKF.
+    Belief `Information { vector, matrix }`, where $Y = 0$ is valid; `mean()`/`covariance()`
+    return `NotPositiveDefinite` until every Cholesky pivot of $Y$ clears $16 n \varepsilon \max
+    Y_{ii}$, so rounding cannot invent a mean for an unobserved direction. Models are linearized
+    at the mean, or at the origin while there is none (exact for linear models). Predict uses
+    $Y^- = (I + MQ)^{-1} M$, $M = F^{-\top} Y F^{-1}$, with $(I + MQ)^{-1}$ by Woodbury on
+    $Q = L L^\top$ (a Cholesky solve; any $Y$, any rank of $Q$); with $F$ singular it falls back
+    to covariance form, which needs $Y$ positive definite. An update is
+    `fuse(contribution(model, z))`; `InformationContribution`s add with `combined`, for
+    decentralized fusion in any order. `InformationReport::log_likelihood()` is `Option<T>`:
+    `None` under an improper prior, where `log_marginal_likelihood()` returns $0$.
+25. **Rollback:** `fusion::Rollback<F, M, Time, const N: usize>` wraps any `F: Clone` with a
+    ring of `N` entries `(time, step, filter before the step)`, so it builds without `alloc`.
+    **Time** is a user type `Time: PartialOrd + Copy`. A late measurement must be stamped with a
+    time the filter was at (a stored step or the horizon); splitting a predict interval is left
+    to the model. **Models** are not stored: the user implements `fusion::Models<F>` once, with
+    `Input` and `Measurement` types (an enum over sensors) and `predict`/`update` that match on
+    them, so replay is static dispatch. Updates' reports are dropped. A late measurement
+    restores the snapshot, updates, replays later steps and inserts itself; if the ring is full
+    and it would be the oldest entry, it is folded into the snapshots and not kept. On a failed
+    replay the overwritten snapshots are recomputed from the original, so `Models` must be
+    deterministic (a filter's RNG is part of its snapshot). New errors: `OutsideHorizon`,
+    `UnalignedTime`.
+26. **Delayed horizon:** `fusion::DelayedHorizon<F, M, Time, const D: usize, const K: usize>`
+    runs `F` (an `Estimate` with a `Manifold` state) `D` steps behind: a `D`-slot ring of
+    `(time, input, output state)` and `K` unordered measurement slots (arrival-ordered), no
+    snapshots and no `alloc`. The output predictor needs the narrow capability
+    `fusion::PropagateEstimate<F>: Models<F>`, $f(\hat x, u)$ on a point estimate. Whenever the
+    delayed filter changes, $e = \hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d)$
+    and every stored output state (and the present one) moves by $\boxplus\, \tau e$,
+    $\tau \in (0, 1]$, default 1. A measurement at the delayed time is fused on arrival (its
+    error is the caller's); buffered ones that the filter rejects are dropped and counted in
+    `StepReport`. New error `BufferFull`. `Rollback` and `DelayedHorizon` share a private
+    `Ring<E, N>`.
 
 ## Constraints
 
