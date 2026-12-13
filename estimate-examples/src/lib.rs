@@ -13,8 +13,9 @@
 //! - [`figure::Figure`] — an SVG chart of one run for the example's page, written with `--figure`
 //!
 //! The models of each example family live in a module of their own, so later examples reuse them:
-//! [`tracking`], [`navigation`], [`attitude`] and [`epidemic`]. The battery example's model and filter live in
-//! the `no_std` crate `estimate-battery` instead, because its firmware compiles them too.
+//! [`tracking`], [`navigation`], [`attitude`], [`epidemic`] and [`lorenz96`]. The battery example's
+//! model and filter live in the `no_std` crate `estimate-battery` instead, because its firmware
+//! compiles them too.
 //!
 //! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
 //! (where its covariance lives), so manifold states work unchanged:
@@ -84,6 +85,7 @@ use rand_distr::{Distribution, StandardNormal};
 pub mod attitude;
 pub mod epidemic;
 pub mod figure;
+pub mod lorenz96;
 pub mod machine_health;
 pub mod navigation;
 pub mod tracking;

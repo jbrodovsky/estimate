@@ -134,6 +134,13 @@ unused_workspace_dependencies = "deny"
 [profile.test]
 opt-level = 2
 
+# The examples run in the dev profile (`just examples`, the CI `examples` job), and at opt-level 0
+# the Lorenz-96 ones take over a minute each. Optimizing only this crate keeps the core and its
+# dependencies quick to build, while the nalgebra code the examples monomorphize is compiled here and
+# so gets optimized too. Debug assertions and overflow checks stay on.
+[profile.dev.package.estimate-examples]
+opt-level = 2
+
 # The battery firmware (`--profile firmware`, see estimate-battery/firmware): optimized for size, as
 # microcontroller builds usually are. Fat LTO and one codegen unit let the linker drop what the
 # binary does not reach.

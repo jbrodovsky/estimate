@@ -115,6 +115,12 @@ minor version bump (0.x) may contain breaking changes.
   learns odometry scale factor and gyro bias against a bootstrap particle filter
   (`navigation_rbpf`). The shared `navigation` module gains landmarks, a map with a ray caster and
   a range-finder `Likelihood`.
+- Example `lorenz96` (#35), the first on `Dyn` dimensions: EKF (finite differences and an analytic
+  tangent-linear Jacobian) and UKF baselines, in a perfect-model twin and with model error, and the
+  time per cycle as $n$ grows. Models in `estimate_examples::lorenz96`.
+- Example `lorenz96_enkf` (#38): the EnKF with fewer members than state dimensions ($N = 20 < n$)
+  and multiplicative inflation, an $N \times \lambda$ sweep that shows it diverging without
+  inflation, and its error and cost against the #35 baselines as $n$ grows.
 
 ### Changed
 
