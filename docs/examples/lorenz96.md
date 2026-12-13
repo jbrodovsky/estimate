@@ -73,18 +73,20 @@ half of the state, which is recovered only through the dynamics' coupling.
 
 ## Variant: EnKF with fewer members than state dimensions (v0.3)
 
-With $N = 20$ members the sample covariance has rank at most $N - 1 = 19 < 40$. Two things keep the
-filter working:
+With $N$ members the sample covariance has rank at most $N - 1 < n$. Two things keep the filter
+working:
 
-- **Multiplicative inflation:** each forecast anomaly is scaled about the ensemble mean before the
-  update, $x^{(i)} \leftarrow \bar x + \lambda\,(x^{(i)} - \bar x)$, with $\lambda \approx 1.02$–$1.10$,
-  to counter the underestimated spread caused by sampling error and an imperfect model.
+- **Multiplicative inflation:** after each forecast, every anomaly is scaled about the ensemble
+  mean, $x^{(i)} \leftarrow \bar x + \lambda\,(x^{(i)} - \bar x)$. This counters the spread that
+  sampling error and an imperfect model leave out. Here $\lambda \approx 1.05$–$1.10$.
 - **Enough members to span the unstable directions:** error growth in this system is confined to
-  roughly 13–14 unstable and neutral directions. An ensemble larger than that can work without
-  localization, and $N = 20$ is chosen to sit above it. Below it, localization is needed. That is
-  out of scope for v0.3 and noted as future work.
+  roughly 13–14 unstable and neutral directions. With every variable observed, an ensemble a little
+  larger than that works without localization. With only half the variables observed, the sweep
+  in [Results](#results) puts the threshold higher: $N = 20$ works only with strong inflation and
+  stays at about $0.7\,\sigma_o$, while $N = 25$ reaches the Gaussian filters' accuracy. Smaller
+  ensembles need localization, which is out of scope for v0.3 and left as future work.
 
-The example sweeps $N$ and $\lambda$ and shows filter divergence without inflation.
+The example sweeps $N$ and $\lambda$ and shows the filter diverging without inflation.
 
 ## Variant: Lorenz-63 with a particle filter (optional)
 
@@ -114,7 +116,7 @@ lobes of the attractor, which a Gaussian filter can lose.
 | Initial belief | | truth plus $\mathcal{N}(0, I)$, with $P_0 = I$ |
 | Perfect model (#35, #38) | | truth $q = 0$; Gaussian filters assume $Q = 0.01 I$ as additive inflation |
 | Model error (#35) | $q$ | 0.05, in the truth and in every filter |
-| Ensemble size, inflation | $N, \lambda$ | 20; swept over 1.00–1.15 |
+| Ensemble size, inflation | $N, \lambda$ | 20 with $\lambda = 1.1$, 20 with $\lambda = 1$, 25 with $\lambda = 1.05$; `--sweep` covers $N$ 15–40 and $\lambda$ 1.00–1.15 |
 | Runs | | 20 Monte Carlo runs of 1100 cycles each; the first 110 cycles are burn-in and not scored |
 
 ## Metrics
@@ -136,16 +138,19 @@ lobes of the attractor, which a Gaussian filter can lose.
 
 ## Code
 
-The example is `estimate-examples/examples/lorenz96.rs`. The models live in the
-`estimate_examples::lorenz96` module, so the EnKF example
-([#38](https://github.com/jbrodovsky/estimate/issues/38)) can import them unchanged.
+There are two examples. `estimate-examples/examples/lorenz96.rs` holds the Gaussian baselines
+([#35](https://github.com/jbrodovsky/estimate/issues/35)), and
+`estimate-examples/examples/lorenz96_enkf.rs` holds the EnKF
+([#38](https://github.com/jbrodovsky/estimate/issues/38)). The models live in the
+`estimate_examples::lorenz96` module, which both examples import.
 
 ```sh
 cargo run --release -p estimate-examples --example lorenz96 -- --figure --scaling
+cargo run --release -p estimate-examples --example lorenz96_enkf -- --figure --sweep --scaling
 ```
 
-`--dimension N` changes $n$, and `--scaling` times a cycle at $n = 20, 40, 80, 160$. The default
-run is fast: the CI job uses `--runs 10 --steps 100`.
+`--dimension N` changes $n$. `--scaling` times a cycle at $n = 20, 40, 80, 160$, and `--sweep`
+runs the $N \times \lambda$ grid. The default run is fast: the CI job uses `--runs 10 --steps 100`.
 
 ### The model
 
@@ -212,6 +217,42 @@ two EKFs (`Lorenz96` or `TangentLinear`):
 
 ```rust
 --8<-- "estimate-examples/examples/lorenz96.rs:cycle"
+```
+
+### The EnKF
+
+The EnKF needs a `SampleProcess`. Every `GaussianProcess` already is one, but that blanket impl
+factors $Q$ on every draw. With $Q = q I$ no factor is needed, so a small wrapper samples the
+model error one variable at a time (see [library gaps](#library-gaps)):
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:sampled"
+```
+
+Every filter in the comparison assumes the same process:
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96_enkf.rs:models"
+```
+
+The members are drawn from the same prior the Gaussian filters are given. The analysis is the
+serial ensemble adjustment Kalman filter, with multiplicative inflation:
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96_enkf.rs:ensemble"
+```
+
+The three ensembles share their first members, so their differences come from $N$ and $\lambda$
+alone:
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96_enkf.rs:filters"
+```
+
+The cycle is the same two calls as for the Gaussian filters:
+
+```rust
+--8<-- "estimate-examples/examples/lorenz96_enkf.rs:cycle"
 ```
 
 ## Results
@@ -305,6 +346,143 @@ check. In 300 runs at seed 7, at $q$ = 0.01, 0.05 and 0.1, it did not happen onc
 happens at every inflation tried and with either prior, so it is a property of the EKF on this
 problem, not of the tuning. The default seed avoids it, and every run is seeded, so CI is
 reproducible.
+
+### EnKF with $N < n$ (#38)
+
+With the defaults (seed 38, 20 runs of 1100 perfect-model cycles, the first 110 not scored) and
+`--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EnKF 20 λ=1.1    4.3556  -                                  21.456 [17.324, 22.865]  73.1%     434.62
+EnKF 20 λ=1     19.8227  -                                  150.373 [17.324, 22.865]   0.0%    427.19
+EnKF 25 λ=1.05   2.9236  -                                  19.563 [17.324, 22.865]  95.1%     532.30
+EKF (TLM)        2.3441  17.901 [36.176, 44.014]   0.0%     18.919 [17.324, 22.865]  90.1%     248.63
+UKF              2.3358  16.462 [36.176, 44.014]   0.0%     18.777 [17.324, 22.865]  87.5%     514.03
+filter          RMSE  unobserved RMSE  spread  spread/skill   µs/cycle
+EnKF 20 λ=1.1  0.689            0.810   0.534          0.78      434.6
+EnKF 20 λ=1    3.134            3.690   0.384          0.12      427.2
+EnKF 25 λ=1.05  0.462            0.508   0.479          1.04      532.3
+EKF (TLM)      0.371            0.392   0.451          1.22      248.6
+UKF            0.369            0.390   0.462          1.25      514.0
+```
+
+Every filter assumes the same process, the flow map plus $\mathcal{N}(0, 0.01 I)$, and starts from
+the same prior. The EnKF has no NEES: its sample covariance has rank $N - 1 < n$, so $P^{-1}$ does
+not exist. Its NIS is defined, because $H P H^\top + R$ is full rank.
+
+**$N = 20$ works, but only just.** With $\lambda = 1.1$ the RMSE is $0.69\,\sigma_o$, against the
+Gaussian filters' $0.37\,\sigma_o$. It is under-dispersed even with that much inflation
+(spread-skill 0.78), and its NIS is inside its bounds on 73% of cycles. Five more members change
+the picture. With $N = 25$ and $\lambda = 1.05$ the RMSE is $0.46\,\sigma_o$, the spread-skill
+ratio is 1.04, and the NIS is inside its bounds on 95% of cycles, better than the Gaussian filters
+manage with their additive inflation.
+
+The Gaussian filters settle within about 20 cycles and the $N = 25$ ensemble within about 100.
+Most $N = 20$ runs settle too, but its average is set by the few that do not. In one of the 20
+runs it stays lost for about 400 cycles before locking on, in another for about 140, and a third
+loses track in its last 30 cycles, the spike at the end below. The $N = 25$ ensemble's error never exceeds $1.2\,\sigma_o$ in any run after the
+burn-in:
+
+![Run-averaged RMSE of the EnKF and the Gaussian filters](figures/lorenz96_enkf_rmse.svg)
+
+**Without inflation, the filter diverges.** With $N = 20$ and $\lambda = 1$ the spread collapses
+to an eighth of the actual error (spread-skill 0.12). The filter then trusts its forecast over the
+observations, and its RMSE climbs to $3.1\,\sigma_o$, close to the climatological spread of 3.64.
+Its NIS averages 150 against 20.
+
+**The $N \times \lambda$ sweep.** `--sweep` runs every pair on the same truths:
+
+```text
+time-averaged RMSE of the EnKF (EAKF) by ensemble size N and inflation λ; - for a run that failed
+    N  λ=1      λ=1.02   λ=1.05   λ=1.08   λ=1.1    λ=1.15 
+   15    4.159    4.182    4.217    4.255    4.409    4.608
+   20    2.890    1.943    1.171    0.933    0.799    0.717
+   25    0.520    0.530    0.462    0.482    0.499    0.560
+   30    0.434    0.427    0.441    0.470    0.493    0.565
+   40    0.397    0.407    0.433    0.468    0.496    0.579
+```
+
+![Time-averaged RMSE against inflation, one line per ensemble size](figures/lorenz96_enkf_sweep.svg)
+
+The sweep shows three regimes:
+
+- **$N = 15$ fails at every inflation.** Its error is above the climatological spread. Fifteen
+  members cannot span the growing directions when only half the state is observed, and inflation
+  cannot make up the missing rank.
+- **At $N = 20$, inflation decides.** The RMSE falls from $2.9\,\sigma_o$ at $\lambda = 1$ to
+  $0.72\,\sigma_o$ at $\lambda = 1.15$, and gets below $\sigma_o$ only from $\lambda = 1.08$ on.
+- **From $N = 25$ on, the filter works at every $\lambda$, and inflation only costs accuracy.** The
+  best $\lambda$ is 1.05 for $N = 25$ and 1 for $N = 40$.
+
+$\lambda = 1$ is not quite "no inflation". Every member still samples the $\mathcal{N}(0, 0.01 I)$
+model error that all the filters assume, which acts as additive inflation and is enough for a
+large ensemble. At $N = 20$, without multiplicative inflation, it is not enough.
+
+The sweep runs on the same truths as the table above but draws its members separately. At $N = 20$
+the draw matters: the sweep's $\lambda = 1.1$ cell is $0.80\,\sigma_o$, against $0.69\,\sigma_o$
+in the table. From $N = 25$ on, the two agree to within a few percent.
+
+The example checks that the $N = 25$ ensemble's RMSE is below $0.6\,\sigma_o$ and its NIS is inside
+its bounds on at least 80% of cycles. It also checks that the uninflated $N = 20$ ensemble's RMSE is
+above $\sigma_o$ and more than twice the inflated one's. Without inflation the error keeps
+growing for about 200 cycles, and 10 runs of 100 cycles give noisy averages, so CI's short run
+checks only that $N = 25$ beats $\sigma_o$ and that inflation helps.
+
+**Cost as $n$ grows.** `--scaling` times a cycle of each filter at each dimension, with $N = 20$,
+$\lambda = 1.1$ for both EnKF analyses:
+
+```text
+time per cycle (µs) as n grows, perfect model, 50 cycles each; EnKF N = 20
+    n  EnKF (EAKF)    EnKF (PO)    EKF (FD)   EKF (TLM)         UKF
+   20        162.3         97.5       158.4        84.9       155.8
+   40        408.6        167.8       463.2       246.2       513.2
+   80       1324.6        337.8      1439.2       832.2      1740.5
+  160       5916.5       1022.3      6292.7      3738.5      8237.2
+```
+
+![Time per cycle against the state dimension, on a log scale](figures/lorenz96_enkf_scaling.svg)
+
+At $n = 40$ the EAKF makes a quarter of the Gaussian filters' flow evaluations (20 against 81),
+yet costs about as much as the finite-difference EKF and the UKF: 409 µs against 463 and 513. Its
+serial analysis dominates and grows as fast as the Gaussian filters' covariance algebra (see
+[library gaps](#library-gaps)). The perturbed-observations analysis does one batch update instead.
+At $n = 40$ it costs 168 µs, less than the tangent-linear EKF, and it grows much more slowly: at
+$n = 160$ it takes 1.0 ms, against 3.7 ms for the tangent-linear EKF and 8.2 ms for the UKF. That
+is the scaling argument for the EnKF. Its flows are $N$ instead of $2n + 1$, and it never forms an
+$n \times n$ covariance.
+
+### Against the issues' criteria
+
+| Criterion | Met? |
+|---|---|
+| #35: runs from a fixed seed and prints the harness metrics | yes, seed 35 |
+| #35: `Dyn` dimensions, $n$ changeable at runtime | yes, `--dimension` |
+| #35: RMSE over all variables and over the unobserved ones, well below $\sigma_o$ | yes: $0.37\,\sigma_o$ and $0.39\,\sigma_o$ |
+| #35: spread-skill ratio for both filters | yes: 1.22–1.25 in the perfect-model twin, because of the additive inflation, and 0.98–1.01 with model error |
+| #35: tangent-linear Jacobian matches finite differences in a test | yes, a property test |
+| #35: time per cycle for $n$ = 20, 40, 80, 160 | yes, `--scaling` |
+| #35: (optional) Lorenz-63 particle filter | not done; left for a separate example |
+| #38: runs from a fixed seed and prints the harness metrics | yes, seed 38 |
+| #38: $N = 20$ for $n = 40$, RMSE well below $\sigma_o$ with tuned inflation | partly: $0.69\,\sigma_o$. Without localization and with half the state observed, $N = 20$ is at the edge of what works; $N = 25$ reaches $0.46\,\sigma_o$ |
+| #38: $N \times \lambda$ sweep, divergence without inflation | yes, `--sweep` |
+| #38: error and cost against the #35 baselines on the same data | yes |
+| #38: time per cycle as $n$ grows | yes, `--scaling` |
+
+### Library gaps
+
+Two things the example works around, without changing the library:
+
+- **The serial EAKF's cost.** For each observed component, `ensemble::adjust` evaluates $h$ on
+  every member three times, and each evaluation whitens the full $m$-vector with a triangular
+  solve against $R$'s factor. That is $O(N m^2)$ per component and $O(N m^3)$ per update, where
+  $O(N m (n + m))$ is possible. No API change is needed: compute each member's whitened prediction
+  once per component, or skip the solve when $R$ is diagonal.
+- **Sampling a Gaussian process.** The blanket `GaussianProcess → SampleProcess` impl factors $Q$
+  on every draw, $O(n^3)$ per member, and coherence rules prevent a model from overriding it. The
+  example's `Sampled` wrapper implements `SampleProcess` directly. The smallest fix is a provided
+  method, `GaussianProcess::process_noise_square_root`, defaulting to the semidefinite Cholesky
+  factor, which the blanket impl would use and $Q = q I$ models could override.
 
 ## References
 
