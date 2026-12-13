@@ -5,12 +5,18 @@
 //! ([`Maintenance::Repair`]) returns it to healthy. One step is one hourly inspection, which reads
 //! the log of the RMS vibration amplitude, $y_k = \log z_k$.
 //!
+//! Two model families share the mode dynamics [`Degradation`]:
+//!
 //! | Model | Kind | Filter that needs only it |
 //! |---|---|---|
 //! | [`Degradation`] | $\log \Pi_{ij}(u)$, a `TransitionDensity<usize>` | histogram |
 //! | [`VibrationLevels`] | $y_k \mid m_k \sim \mathcal{N}(\mu_{m_k}, s_{m_k}^2)$, a `Likelihood<usize>` | histogram |
+//! | [`SwitchingTrend`] | the mode, plus a trend $\xi_k$ linear given the mode | RBPF |
+//! | [`TrendSensor`] | $y_k = C \xi_k + v_k$ | RBPF |
 //!
-//! This is the discrete-only model of #36, filtered exactly by the histogram filter.
+//! The first pair is the discrete-only model of #36, filtered exactly by the histogram filter. The
+//! second is the jump Markov linear system of #40, where the vibration level drifts at a rate set
+//! by the mode, and the RBPF samples the mode and runs one Kalman filter per particle on the trend.
 //!
 //! # Examples
 //!
@@ -39,6 +45,11 @@ use std::fmt;
 use estimate::FilterError;
 use estimate::discrete::Neighbourhood;
 use estimate::model::{Likelihood, MeasurementModel, ProcessModel, TransitionDensity};
+use estimate::rand_core::Rng;
+use estimate::rao_blackwell::{
+    ConditionallyLinearMeasurement, ConditionallyLinearProcess, LinearObservation, LinearStep, NonlinearStep,
+};
+use nalgebra::{Matrix1, Matrix1x2, Matrix2, OVector, U0, U2, Vector1, Vector2};
 
 /// The healthy mode H, as a cell index.
 pub const HEALTHY: usize = 0;
@@ -53,6 +64,8 @@ pub const MODE_NAMES: [&str; MODE_COUNT] = ["H", "W", "F"];
 
 /// $\frac{1}{2} \log 2\pi$.
 const HALF_LOG_TWO_PI: f64 = 0.918_938_533_204_672_8;
+/// $2^{32}$, to turn a `u32` draw into a uniform number in $[0, 1)$.
+const TWO_TO_THE_32: f64 = 4_294_967_296.0;
 
 /// The input $u_k$: keep running, or repair the machine.
 ///
@@ -347,6 +360,206 @@ impl Likelihood<usize> for VibrationLevels {
     }
 }
 // --8<-- [end:likelihood]
+
+/// The hybrid model's process: the mode jumps by [`Degradation`], and the trend is linear given it.
+///
+/// The trend $\xi_k = (\ell_k, d_k)$ is the log vibration level and its drift rate. The drift
+/// relaxes toward the new mode's mean drift $\bar d_m$ at rate $1 - a$:
+///
+/// ```math
+/// \xi_{k+1} = A\, \xi_k + b(m_{k+1}) + w_k, \qquad
+/// w_k \sim \mathcal{N}\!\left(0, Q(m_{k+1})\right), \qquad
+/// A = \begin{bmatrix} 1 & \Delta t \\ 0 & a \end{bmatrix}, \qquad
+/// b(m) = \begin{bmatrix} 0 \\ (1 - a)\, \bar d_m \end{bmatrix}
+/// ```
+///
+/// with $Q(m) = \operatorname{diag}(q_\ell, q_{d,m})$. A repair resets the trend to a fresh draw
+/// of the new machine's prior, $\xi_{k+1} \sim \mathcal{N}(\bar\xi_0, P_0)$: $A = 0$,
+/// $b = \bar\xi_0$, $Q = P_0$. The mode does not depend on $\xi$, so the coupling has dimension
+/// zero and the RBPF runs as a jump Markov linear filter.
+///
+/// # Examples
+///
+/// ```
+/// use estimate_examples::machine_health::{Degradation, FAULTY, Maintenance, SwitchingTrend};
+/// use nalgebra::{Matrix2, Vector2};
+///
+/// let trend = SwitchingTrend {
+///     degradation: Degradation::new(1e-3, 5e-3, 1e-5)?,
+///     time_step: 1.0,
+///     relaxation: 0.95,
+///     drift_means: [0.0, 0.005, 0.05],
+///     level_noise: 1e-6,
+///     drift_noises: [1e-8; 3],
+///     reset_mean: Vector2::zeros(),
+///     reset_covariance: Matrix2::from_diagonal(&Vector2::new(0.01, 1e-6)),
+/// };
+/// let step = trend.linear_dynamics(FAULTY, Maintenance::Run)?;
+/// // The drift relaxes toward 0.05 per hour: b = (0, 0.05 · 0.05).
+/// assert!((step.offset.y - 0.0025).abs() < 1e-12);
+/// # Ok::<(), estimate::FilterError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwitchingTrend {
+    /// The mode dynamics $\Pi(u)$.
+    pub degradation: Degradation,
+    /// The step $\Delta t$, in hours.
+    pub time_step: f64,
+    /// The drift's persistence $a$ per step.
+    pub relaxation: f64,
+    /// The mean drift $\bar d_m$ by mode, in log units per hour.
+    pub drift_means: [f64; MODE_COUNT],
+    /// The level's process noise variance $q_\ell$ per step.
+    pub level_noise: f64,
+    /// The drift's process noise variance $q_{d,m}$ per step, by mode.
+    pub drift_noises: [f64; MODE_COUNT],
+    /// The trend's mean $\bar\xi_0$ for a new or repaired machine.
+    pub reset_mean: Vector2<f64>,
+    /// The trend's covariance $P_0$ for a new or repaired machine.
+    pub reset_covariance: Matrix2<f64>,
+}
+
+impl SwitchingTrend {
+    /// The trend's dynamics into a mode: $(A, b(m), Q(m))$, or the reset after a repair.
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - The new mode $m_{k+1}$.
+    /// * `maintenance` - The input $u_k$.
+    ///
+    /// # Returns
+    ///
+    /// The [`LinearStep`] for $\xi_k \to \xi_{k+1}$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if `next` is not below [`MODE_COUNT`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_examples::machine_health::{Degradation, HEALTHY, Maintenance, SwitchingTrend};
+    /// use nalgebra::{Matrix2, Vector2};
+    ///
+    /// let trend = SwitchingTrend {
+    ///     degradation: Degradation::new(1e-3, 5e-3, 1e-5)?,
+    ///     time_step: 1.0,
+    ///     relaxation: 0.95,
+    ///     drift_means: [0.0, 0.005, 0.05],
+    ///     level_noise: 1e-6,
+    ///     drift_noises: [1e-8; 3],
+    ///     reset_mean: Vector2::zeros(),
+    ///     reset_covariance: Matrix2::from_diagonal(&Vector2::new(0.01, 1e-6)),
+    /// };
+    /// let repair = trend.linear_dynamics(HEALTHY, Maintenance::Repair)?;
+    /// assert_eq!(repair.transition, Matrix2::zeros());
+    /// assert_eq!(repair.noise, trend.reset_covariance);
+    /// # Ok::<(), estimate::FilterError>(())
+    /// ```
+    pub fn linear_dynamics(&self, next: usize, maintenance: Maintenance) -> Result<LinearStep<f64, U2>, FilterError> {
+        let mismatch = FilterError::DimensionMismatch {
+            expected: MODE_COUNT,
+            found: next,
+        };
+        let drift_mean = self.drift_means.get(next).ok_or(mismatch)?;
+        let drift_noise = self.drift_noises.get(next).ok_or(mismatch)?;
+        // --8<-- [start:dynamics]
+        Ok(match maintenance {
+            Maintenance::Repair => LinearStep {
+                transition: Matrix2::zeros(),
+                offset: self.reset_mean,
+                noise: self.reset_covariance,
+            },
+            Maintenance::Run => LinearStep {
+                transition: Matrix2::new(1.0, self.time_step, 0.0, self.relaxation),
+                offset: Vector2::new(0.0, (1.0 - self.relaxation) * drift_mean),
+                noise: Matrix2::from_diagonal(&Vector2::new(self.level_noise, *drift_noise)),
+            },
+        })
+        // --8<-- [end:dynamics]
+    }
+}
+
+// --8<-- [start:trend]
+impl ProcessModel<(usize, Vector2<f64>)> for SwitchingTrend {
+    type Input = Maintenance;
+}
+
+impl ConditionallyLinearProcess<usize, f64, U2> for SwitchingTrend {
+    type Coupling = U0;
+
+    /// m_{k+1} ~ Π_{m_k ·}(u): the prior proposal.
+    fn nonlinear_step<R: Rng + ?Sized>(
+        &self,
+        mode: &usize,
+        maintenance: &Maintenance,
+        rng: &mut R,
+    ) -> Result<NonlinearStep<usize, f64, U0, U2>, FilterError> {
+        let uniform = f64::from(rng.next_u32()) / TWO_TO_THE_32;
+        Ok(NonlinearStep::uncoupled(self.degradation.sample(
+            *mode,
+            *maintenance,
+            uniform,
+        )?))
+    }
+
+    fn couple(&self, base: &usize, _increment: &OVector<f64, U0>) -> usize {
+        *base
+    }
+
+    fn linear_step(
+        &self,
+        _previous: &usize,
+        next: &usize,
+        maintenance: &Maintenance,
+    ) -> Result<LinearStep<f64, U2>, FilterError> {
+        self.linear_dynamics(*next, *maintenance)
+    }
+}
+// --8<-- [end:trend]
+
+/// The hybrid model's reading: the log level, with white noise.
+///
+/// ```math
+/// y_k = C \xi_k + v_k, \qquad C = \begin{bmatrix} 1 & 0 \end{bmatrix}, \qquad v_k \sim \mathcal{N}(0, r)
+/// ```
+///
+/// The same for every mode; the mode acts only through the trend's dynamics.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::rao_blackwell::ConditionallyLinearMeasurement;
+/// use estimate_examples::machine_health::{TrendSensor, WORN};
+/// use nalgebra::Matrix1x2;
+///
+/// let sensor = TrendSensor { noise: 0.05_f64.powi(2) };
+/// let observation = sensor.linear_observation(&WORN)?;
+/// assert_eq!(observation.matrix, Matrix1x2::new(1.0, 0.0));
+/// # Ok::<(), estimate::FilterError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrendSensor {
+    /// The measurement noise variance $r$.
+    pub noise: f64,
+}
+
+// --8<-- [start:sensor]
+impl MeasurementModel<(usize, Vector2<f64>)> for TrendSensor {
+    type Z = Vector1<f64>;
+}
+
+impl ConditionallyLinearMeasurement<usize, f64, U2> for TrendSensor {
+    /// y = 0 ⊞ (C ξ + v).
+    fn linear_observation(&self, _mode: &usize) -> Result<LinearObservation<Vector1<f64>, f64, U2>, FilterError> {
+        Ok(LinearObservation {
+            offset: Vector1::zeros(),
+            matrix: Matrix1x2::new(1.0, 0.0),
+            noise: Matrix1::new(self.noise),
+        })
+    }
+}
+// --8<-- [end:sensor]
 
 /// One point of the detection trade-off: an alarm threshold and how it performs.
 ///

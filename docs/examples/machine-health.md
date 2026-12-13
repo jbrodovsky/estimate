@@ -119,7 +119,10 @@ $$
 
 With only three modes, the optimal proposal $q(m_k \mid m_{k-1}, z_k) \propto \Pi_{m_{k-1} m_k}\, p(z_k \mid m_k, \cdot)$
 can be computed exactly, by running each particle's KF prediction for all three modes. That is a
-cheap variance reduction and worth showing against the prior proposal $q = \Pi$.
+cheap variance reduction over the prior proposal $q = \Pi$, for which the weight correction
+$\Pi / q$ is one. The library's RBPF draws the mode in its predict step, before the measurement is
+known, so for now it supports only the prior proposal; the example uses that and reports its
+variance. [Proposals](#proposals) below says what the optimal one would need.
 
 The interacting multiple model (IMM) filter is the classic deterministic alternative. It is not in
 the library, but it is mentioned for comparison.
@@ -160,18 +163,18 @@ faulty, counted per 1000 hours of not being faulty. The delay of a fault is the 
 first faulty hour to the first alarm; a fault never detected before the breakdown counts with its
 full 48 hours. The RBPF's trend $\xi = (\ell, d)$ is continuous, so it gets the harness's RMSE
 and NEES, from the mixture mean and covariance over particles. Each example fails if its
-calibration error or accuracy is out of bounds.
+calibration error or accuracy is out of bounds, and the RBPF example also if its trend NEES is.
 
 ## Variants
 
 | Variant | Filter | Model capabilities | Milestone |
 |---|---|---|---|
 | Discrete condition | Histogram (exact) | `TransitionDensity`, `Likelihood` (`machine_health`) | v0.2 |
-| Condition plus trend | RBPF | conditionally linear given $m_k$ | v0.3 |
+| Condition plus trend | RBPF | `ConditionallyLinearProcess`, `ConditionallyLinearMeasurement` (`machine_health_rbpf`) | v0.3 |
 
 ## Code
 
-The models live in `estimate_examples::machine_health`:
+The models live in `estimate_examples::machine_health`, shared by both examples:
 `estimate-examples/src/machine_health.rs`.
 
 ### Discrete state (histogram filter)
@@ -214,6 +217,56 @@ predicts with the maintenance input and updates with the reading:
 
 ```sh
 cargo run --release -p estimate-examples --example machine_health -- --figure
+```
+
+### Hybrid state (RBPF)
+
+Given the new mode, the trend's step is linear and Gaussian, and a repair resets it to a new
+machine's prior:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:dynamics"
+```
+
+The model implements `ConditionallyLinearProcess` with a mode index for $x^n$ and a coupling of
+dimension zero (`U0`), since the mode does not depend on the trend. `nonlinear_step` draws the
+next mode from $\Pi$, the prior proposal; `linear_step` hands the RBPF the trend's dynamics into
+that mode:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:trend"
+```
+
+The sensor is the same for every mode, $y_k = C \xi_k + v_k$:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:sensor"
+```
+
+The example builds both filters' models; the histogram's are the discrete example's, unchanged:
+
+```rust
+--8<-- "estimate-examples/examples/machine_health_rbpf.rs:models"
+```
+
+Each particle carries a mode and a `Kf<Vector2<f64>>` over the trend, 200 of them in a fixed-size
+array. A new machine is healthy with the reset prior on its trend:
+
+```rust
+--8<-- "estimate-examples/examples/machine_health_rbpf.rs:filter"
+```
+
+Both filters see the same readings and the same maintenance inputs:
+
+```rust
+--8<-- "estimate-examples/examples/machine_health_rbpf.rs:step"
+```
+
+`hybrid_estimate` reads $p(m_k = j)$ as `probability(|mode| *mode == j)`, the summed weight of
+the particles in mode $j$, and the trend's mean and covariance from `linear_mixture`.
+
+```sh
+cargo run --release -p estimate-examples --example machine_health_rbpf -- --figure
 ```
 
 ## Results
@@ -297,6 +350,134 @@ calibration error is 0.0003, and every bin of the reliability diagram sits on th
 within its sampling noise. Most predictions are near 0 or 1, and the 99.5% accuracy is the MAP
 mode lagging each true change by an hour or a few. That lag is not an error the filter could
 avoid: right after a change, the evidence still favours the old mode.
+
+### Hybrid state (RBPF)
+
+With the defaults (seed 40, 20 runs of 5000 hours) and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+RBPF trend       0.0136   2.585 [1.222, 2.967]  62.2%       -                                  29.37
+histogram             -  -                                  -                                  0.25
+(the RBPF's NEES is for the trend (level, drift) from its mixture moments; the histogram has no continuous state; mean effective sample size 150.2 of 200)
+
+RBPF mode probabilities over 20 runs of 5000 hours:
+  accuracy 96.11%, expected calibration error 0.0030, Brier score 0.0703
+  confusion (rows: true mode, columns: MAP mode, % of the row)
+    H     78208 steps   99.78%    0.22%    0.00%
+    W     17424 steps   15.63%   83.98%    0.39%
+    F      4368 steps    1.95%   19.37%   78.69%
+
+histogram mode probabilities over 20 runs of 5000 hours:
+  accuracy 81.06%, expected calibration error 0.1222, Brier score 0.3706
+  confusion (rows: true mode, columns: MAP mode, % of the row)
+    H     78208 steps   93.80%    6.20%    0.00%
+    W     17424 steps   31.02%   26.41%   42.57%
+    F      4368 steps    8.33%   20.83%   70.83%
+
+RBPF detection of F: 91 fault episodes, alarm when p(F) > threshold
+  threshold   false alarms / 1000 h   mean delay (h)   missed
+       0.05                   15.42              3.6     0.0%
+        0.1                    6.17              6.2     0.0%
+        0.2                    2.18              8.5     0.0%
+        0.5                    0.53             10.0     0.0%
+        0.9                    0.06             11.5     0.0%
+       0.99                    0.00             13.0     0.0%
+      0.999                    0.00             13.8     0.0%
+     0.9999                    0.00             14.3     0.0%
+    0.99999                    0.00             15.0     0.0%
+
+histogram detection of F: 91 fault episodes, alarm when p(F) > threshold
+  threshold   false alarms / 1000 h   mean delay (h)   missed
+       0.05                    0.56             12.5     0.0%
+        0.1                    0.48             13.0     0.0%
+        0.2                    0.45             13.3     0.0%
+        0.5                    0.42             14.0     0.0%
+        0.9                    0.39             14.8     0.0%
+       0.99                    0.37             15.6     0.0%
+      0.999                    0.36             16.2     0.0%
+     0.9999                    0.35             16.7     0.0%
+    0.99999                    0.33             17.3     0.0%
+
+fastest detection at <= 1 false alarm per 1000 h, same data:
+  RBPF       threshold 0.5      mean delay  10.0 h, 0.53 false alarms per 1000 h, 0.0% missed
+  histogram  threshold 0.05     mean delay  12.5 h, 0.56 false alarms per 1000 h, 0.0% missed
+
+spread of the RBPF (prior proposal) over 9 filter seeds on run 0: standard deviation of p(F) 0.0070 on average, 0.2585 at most; of the level 0.00072 on average
+```
+
+The histogram filter here is the discrete example's model, unchanged, running on data from the
+hybrid model, which it does not describe.
+
+#### The trend
+
+![Run 0 around its first fault: readings, the true level and the RBPF's level with its 2-sigma band](figures/machine_health_rbpf_trend.svg)
+
+The RBPF tracks the level to within the reading noise and its band covers the truth, through the
+slow climb while worn, the sharp one once faulty, and the reset at the repair. Its trend RMSE is
+0.014 in log level, against readings with noise 0.05.
+
+#### Detecting the fault
+
+![Run 0 around its first fault: the RBPF's p(W) and p(F), and the histogram's p(F), with the faulty period shaded](figures/machine_health_rbpf_belief.svg)
+
+This run shows the two filters' failure and success in one fault. While the machine is worn its
+level climbs past the discrete model's faulty level of 1.0, and the histogram filter, which sees
+only level, calls a fault some 60 hours early and stays there. That alarm is false: the machine
+is only worn, and it runs for another two days before the fault starts. The RBPF sees the
+level climbing at the worn rate and holds $p(\mathrm{W})$ near one. When the drift picks up, it
+moves to faulty, about 14 hours after onset in this run.
+
+![Mean detection delay against false alarms per 1000 hours, for the RBPF and the histogram filter on the same data](figures/machine_health_rbpf_tradeoff.svg)
+
+On all 91 faults, at about 0.5 false alarms per 1000 hours, the RBPF detects a fault 10.0 hours
+after onset on average, and the histogram filter 12.5 hours after. The RBPF's curve also reaches
+where the histogram's cannot: at $\tau = 0.9$ it raises 0.06 false alarms per 1000 hours and
+detects in 11.5 hours, and from $\tau = 0.99$ fewer than 0.005. The histogram's false alarms never
+drop below 0.33 per 1000 hours, whatever $\tau$, because they are not marginal calls: a worn
+machine whose level has drifted past 1.0 is faulty beyond doubt under the discrete model. Its
+mean delay of 12.5 hours also flatters it, since a fault that follows such a false alarm counts
+as detected at onset, with no delay.
+
+The RBPF's delay has a floor too. The drift relaxes toward the faulty rate with a time constant
+of $1 / (1 - a) = 20$ hours, so for the first few hours of a fault the level climbs barely faster
+than while worn, and the readings cannot tell the two apart. That part of the delay is in the data, not
+in the filter.
+
+#### Calibration and the trend NEES
+
+The RBPF's mode probabilities are calibrated (expected calibration error 0.003), and the
+histogram's are not (0.12): on these data, when it is certain of a mode, it is right only 82% of
+the time. The RBPF's accuracy is lower than the discrete example's for a good
+reason: a newly worn machine drifts so slowly that, for a day or so, it looks healthy, and the
+RBPF correctly says so.
+
+![Run-averaged trend NEES on a log scale, against its 95% bounds](figures/machine_health_rbpf_nees.svg)
+
+The trend's mean NEES is 2.59, close to $n = 2$, but only 62% of steps have their run average
+inside the bounds, against about 95% for a consistent Kalman filter. The posterior over the trend
+is a Gaussian mixture, one component per particle, so its NEES is not $\chi^2$-distributed and
+the bounds do not strictly apply. The spikes above 30 sit at fault onsets, where the prior
+proposal is at its weakest: particles move to faulty only at the rate $\Pi$ allows, so after a
+short worn period the faulty particles start hours late, their drift lags, and the level estimate
+falls several standard deviations behind a fast climb for a few hours. The example checks that
+the mean NEES lies between 0.5 and 10 and that half the steps lie inside the bounds, which catches
+a broken model without failing on these spikes.
+
+#### Proposals
+
+With the prior proposal, the RBPF's estimates vary with its own random draws. Over 9 filter seeds
+on run 0's readings, the standard deviation of $p(\mathrm{F})$ is 0.007 on average but 0.26 at
+its worst, at a fault onset; the level's is $7 \times 10^{-4}$, small next to its 0.014 RMSE. The
+mean effective sample size is 150 of 200.
+
+The optimal proposal would put faulty particles where the reading says they belong, and shrink
+both the onset spikes and that spread. With three modes it is cheap to compute exactly, but the
+library's RBPF cannot express it yet: `ConditionallyLinearProcess::nonlinear_step` draws the mode
+in the predict step, without the measurement or the particle's trend belief, and the RBPF has no
+way to add the weight correction $\log \Pi / q$. It is left as a follow-up. The interacting
+multiple model (IMM) filter, which merges the per-mode Kalman filters deterministically instead
+of sampling mode histories, is the classic alternative; it is not in the library.
 
 ## References
 

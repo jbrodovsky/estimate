@@ -99,9 +99,10 @@ minor version bump (0.x) may contain breaking changes.
   `rao_blackwell::ConditionallyLinearProcess` and `rao_blackwell::ConditionallyLinearMeasurement`.
   It covers continuous nonlinear parts on any manifold and discrete modes (jump Markov linear
   systems).
-- Machine health example: `machine_health`, the histogram filter on a three-mode hidden Markov
-  model with no allocation. Detection delay against false alarms per 1000 hours, and the
-  calibration of the mode probabilities.
+- Machine health examples: `machine_health`, the histogram filter on a three-mode hidden Markov
+  model with no allocation, and `machine_health_rbpf`, the RBPF on a switching linear vibration
+  trend, compared with the histogram model on the same data. Detection delay against false
+  alarms per 1000 hours, and the calibration of the mode probabilities.
 
 ### Changed
 
