@@ -13,6 +13,8 @@ publish = false
 [dependencies]
 estimate = { path = "../estimate" }
 nalgebra = { workspace = true, features = ["std"] }
+# f64 counts to the u64 the binomial sampler takes, without `as` (epidemic).
+num-traits.workspace = true
 plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series"] }
 rand = "0.10"
 rand_distr = "0.6"

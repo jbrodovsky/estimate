@@ -13,7 +13,7 @@
 //! - [`figure::Figure`] — an SVG chart of one run for the example's page, written with `--figure`
 //!
 //! The models of each example family live in a module of their own, so later examples reuse them:
-//! [`tracking`], [`navigation`] and [`attitude`]. The battery example's model and filter live in
+//! [`tracking`], [`navigation`], [`attitude`] and [`epidemic`]. The battery example's model and filter live in
 //! the `no_std` crate `estimate-battery` instead, because its firmware compiles them too.
 //!
 //! The metrics, with the error taken through $\boxminus$ in the tangent space at the estimate
@@ -82,6 +82,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
 pub mod attitude;
+pub mod epidemic;
 pub mod figure;
 pub mod machine_health;
 pub mod navigation;
