@@ -83,6 +83,7 @@ use rand_distr::{Distribution, StandardNormal};
 
 pub mod attitude;
 pub mod figure;
+pub mod machine_health;
 pub mod navigation;
 pub mod tracking;
 
