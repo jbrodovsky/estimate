@@ -19,3 +19,7 @@ out = ["Html", "Lcov", "Stdout"]
 output-dir = "target/coverage"
 # The gate. See CONTRIBUTING.md ("Test coverage").
 fail-under = 90.0
+# Tarpaulin stops a test binary that runs longer than this (default 60 s). Under instrumentation
+# at opt-level 0 the core's tests take about a minute, mostly the EnKF and RBPF Monte Carlo
+# tests, so the default no longer fits.
+timeout = "300s"
