@@ -886,8 +886,10 @@ where
     /// # use estimate::rao_blackwell::{Conditional, RaoBlackwellizedParticleFilter};
     /// # use rand_pcg::Pcg64Mcg;
     /// // Two equally weighted Gaussians N(−1, 1) and N(1, 1): mean 0, variance 2.
-    /// let particles = [-1.0, 1.0].map(|mean| Particle {
-    ///     state: Conditional { nonlinear: 0_usize, linear: Kf::new(Vector1::new(mean), Dense::new(Matrix1::new(1.0)).unwrap()).unwrap() },
+    /// let left = Kf::new(Vector1::new(-1.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let right = Kf::new(Vector1::new(1.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let particles = [left, right].map(|linear| Particle {
+    ///     state: Conditional { nonlinear: 0_usize, linear },
     ///     log_weight: 0.0_f64,
     /// });
     /// let filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(0))?;
