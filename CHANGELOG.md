@@ -106,6 +106,9 @@ minor version bump (0.x) may contain breaking changes.
   model filtered exactly by the histogram filter with no allocation, then a switching linear
   vibration trend under the RBPF, compared with the histogram model on the same data. Detection
   delay against false alarms per 1000 hours, and the calibration of the mode probabilities.
+- The epidemic (SEIR) example, `epidemic`, with a user-guide page and figures: a particle filter
+  on a chain-binomial model with an exact negative-binomial likelihood, a UKF on a positive-reals
+  manifold, and SIR against SEIR by marginal likelihood. Models in `estimate_examples::epidemic`.
 
 ### Changed
 

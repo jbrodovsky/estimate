@@ -275,6 +275,7 @@ dependencies = [
  "estimate",
  "estimate-battery",
  "nalgebra",
+ "num-traits",
  "plotters",
  "proptest",
  "rand",

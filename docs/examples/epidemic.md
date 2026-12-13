@@ -1,7 +1,7 @@
 # Epidemic (SEIR) with an unknown transmission rate
 
-Track an outbreak in a closed population from noisy, delayed daily case counts, while learning
-the transmission rate. Nothing here is navigation, and the measurement model is not Gaussian. The
+Track an outbreak in a closed population from noisy daily case counts, while learning the
+transmission rate. Nothing here is navigation, and the measurement model is not Gaussian. The
 same filters still apply, which is the point of the example.
 
 Issues: [#32](https://github.com/jbrodovsky/estimate/issues/32) (particle filter, UKF, model comparison),
@@ -25,43 +25,21 @@ $$
 \dot R = \gamma I,
 $$
 
-with the basic reproduction number $\mathcal{R}_0 = \beta / \gamma$. The transmission rate is
-unknown and drifts (behavior, seasonality, interventions). It is modeled as a random walk in log
-space and estimated by augmenting the state with it.
+with the basic reproduction number $\mathcal{R}_0 = \beta / \gamma$ and the effective one
+$\mathcal{R}_t = \beta S / (\gamma N)$. The transmission rate is unknown and drifts (behavior,
+seasonality, interventions). It is modeled as a random walk in log space and estimated by
+augmenting the state with it.
+
+The truth is simulated in discrete time, one day at a time, as a chain binomial (below): each
+person moves on independently with the daily probabilities of these rates.
 
 ## Two state representations
 
 The filters need different things, so the model provides two representations of the same system.
 
-### Gaussian and ensemble filters: positive reals
-
-For the UKF and EnKF the state is continuous and strictly positive:
-
-$$
-x = (S, E, I, R, \beta) \in \mathbb{R}_{>0}^5, \qquad
-x \boxplus \delta = x \odot e^{\delta}, \qquad
-y \boxminus x = \log(y \oslash x),
-$$
-
-with elementwise operations. A Gaussian in the tangent space is a log-normal belief on the state.
-No update can produce a negative compartment, so no clamping is needed. This is a manifold that
-has nothing to do with rotations. It is written in the example first, and promoted into the
-library if it proves generally useful.
-
-Process: integrate the ODE over one day, $\Delta t = 1$, with RK4, plus a log-space random walk
-on $\beta$:
-
-$$
-x_{k+1} = \Phi_{\Delta t}(x_k) \boxplus w_k, \qquad
-w_k \sim \mathcal{N}\!\left(0, \operatorname{diag}(q_S, q_E, q_I, q_R, \sigma_\beta^2)\right).
-$$
-
-The filter does not enforce $S + E + I + R = N$. The dynamics conserve it exactly, updates perturb
-it slightly, and its drift is reported as a diagnostic.
-
 ### Particle filter: chain binomial
 
-For the particle filter the model is the stochastic, integer-valued version. Over day $k$:
+For the particle filter the model is the stochastic, integer-valued one. Over day $k$:
 
 $$
 \begin{aligned}
@@ -77,9 +55,52 @@ R_{k+1} &= R_k + n^{IR}_k, \\
 \end{aligned}
 $$
 
-Each particle also carries the day's symptom onsets, $C_k = n^{EI}_k$, which the measurement
+Each particle also carries the day's symptom onsets, $C_{k+1} = n^{EI}_k$, which the measurement
 depends on. Sampling keeps every count non-negative, so the particle state lives on plain
 $\mathbb{R}^6$ (`SampleProcess`).
+
+### Gaussian and ensemble filters: positive reals
+
+For the UKF and EnKF the state is continuous and strictly positive:
+
+$$
+x = (S, E, I, R, \beta) \in \mathbb{R}_{>0}^5, \qquad
+x \boxplus \delta = x \odot e^{\delta}, \qquad
+y \boxminus x = \log(y \oslash x),
+$$
+
+with elementwise operations. A Gaussian in the tangent space is a log-normal belief on the state,
+and a tangent step of $0.1$ is a 10.5% change whether the compartment holds $10^6$ people or 20.
+No update can produce a negative compartment, so no clamping is needed. This is a manifold that
+has nothing to do with rotations. It is written in the example first (`Positive<N>`), and
+promoted into the library if it proves generally useful.
+
+Process: the compartments $c = (S, E, I, R)$ move by the chain binomial's mean over one day, and
+$\log\beta$ takes the same random-walk step:
+
+$$
+x_{k+1} = \Phi(x_k) \boxplus w_k, \qquad
+\Phi(x) = \left(c + B \bar n,\ \beta\right), \qquad
+w_k \sim \mathcal{N}\!\left(0,\ \begin{bmatrix} D^{-1} B \operatorname{diag}(v) B^\top D^{-1} & 0 \\
+  0 & \sigma_\beta^2 \end{bmatrix}\right).
+$$
+
+The flows $S \to E$, $E \to I$, $I \to R$ have means $\bar n = (S p_{SE},\ E p_{EI},\ I p_{IR})$
+and variances $v_j = \bar n_j (1 - p_j)$, the stoichiometry $B$ says how each flow changes each
+compartment, and $D = \operatorname{diag}(c + B \bar n)$ carries the variance into log space at the
+predicted compartments. So the Gaussian model is the chain binomial to second order (the linear
+noise approximation). Its noise is large in relative terms when a compartment is small, early in
+the outbreak, and small when it is large, which no constant log-space variance can be.
+
+!!! note "Why not RK4 on the ODE"
+    The first version integrated the continuous ODE over each day with RK4. Its mean differs from
+    the chain binomial's by 3.5% a day at high incidence (the chain binomial's daily probabilities
+    use the start-of-day $E$ and $I$; the ODE lets them grow during the day), a bias the UKF would
+    have absorbed into its estimate of $E$. A unit test now checks that the flow model and the
+    chain binomial agree on the mean to 0.2%.
+
+$\Phi$ conserves $S + E + I + R$ and keeps every compartment positive. The filter does not enforce
+$S + E + I + R = N$: updates perturb it slightly, and its drift is reported as a diagnostic.
 
 ## What is observed
 
@@ -95,10 +116,13 @@ $$
 p(z_k) = \frac{\Gamma(z_k + \phi)}{\Gamma(\phi)\, z_k!} \left(\frac{\phi}{\phi + \mu_k}\right)^{\phi} \left(\frac{\mu_k}{\phi + \mu_k}\right)^{z_k}.
 $$
 
-- **Particle filter:** $\mu_k = \rho\, C_k$, using the exact count likelihood (`Likelihood`).
-- **UKF and EnKF:** expected onsets $\mu_k = \rho\, \sigma E_k \Delta t$, moment-matched to a
-  Gaussian with state-dependent variance: $h(x) = \mu_k$, $R(x) = \mu_k + \mu_k^2 / \phi$
-  (`GaussianMeasurement`). This approximation is poor at small counts, early in the outbreak,
+- **Particle filter:** $\mu_k = \rho\, C_k$, using the exact count likelihood (`Likelihood`), with
+  $\log\Gamma$ from a Lanczos approximation.
+- **UKF and EnKF:** the expected count, moment-matched to a Gaussian with state-dependent
+  variance: $h(x) = \mu = \rho\, p_{EI}\, E$ with $p_{EI} = 1 - e^{-\sigma}$, and
+  $R(x) = \mu + \mu^2 / \phi$ (`GaussianMeasurement`). Day $k$'s onsets are the flow out of $E$
+  during day $k$, so they measure the state at the *start* of the day: these filters update with
+  $z_k$ and then predict. The approximation is poor at small counts, early in the outbreak,
   which is the comparison the example makes.
 
 ## Variant: delayed and backfilled reports
@@ -135,6 +159,11 @@ so running an SIR model (no $E$) and the SEIR model on the same data yields a lo
 $\log p(z_{1:K} \mid \mathrm{SEIR}) - \log p(z_{1:K} \mid \mathrm{SIR})$. For the particle filter
 this is the standard unbiased likelihood estimator.
 
+The SIR models are the same constructions without the latent compartment: $(S, I, R, \beta)$ on
+$\mathbb{R}_{>0}^4$ for the UKF, and $(S, I, R, \beta, C)$ on $\mathbb{R}^5$ for the particle filter,
+where the day's new infections are its onsets. They share the prior, with the exposed counted as
+infectious, and the measurement model.
+
 ## Variant: ensemble forecasting (EnKF, v0.3)
 
 The ensemble lives in the positive-reals tangent space, so anomalies are log-ratios about the
@@ -142,31 +171,42 @@ ensemble mean. Both the stochastic EnKF and the EAKF (serial, deterministic, one
 time) are run. After the last observation, the ensemble is propagated without updates to give
 forecast intervals for incidence and peak timing, scored against the truth.
 
-## Scenario
 
-!!! note "Nominal values"
-    These are starting points for the simulation and will be tuned when the example is written.
+## Scenario
 
 | Quantity | Symbol | Value |
 |---|---|---|
 | Population | $N$ | $10^6$ |
 | Latent period | $1/\sigma$ | 5 days |
 | Infectious period | $1/\gamma$ | 7 days |
-| Initial reproduction number | $\mathcal{R}_0 = \beta_0/\gamma$ | 2.5, dropping to 1.2 on day 40 (an intervention) |
-| Log-$\beta$ random walk | $\sigma_\beta$ | 0.05 per day |
+| Reproduction number | $\mathcal{R}_0 = \beta_0/\gamma$ | 2.5, dropping to 1.4 on day 70 (an intervention) |
+| Log-$\beta$ random walk (filters) | $\sigma_\beta$ | 0.05 per day |
 | Reporting fraction | $\rho$ | 0.3 |
 | Overdispersion | $\phi$ | 10 |
-| Reporting delay | $\pi_d$ | discretized gamma, mean 4 days, $D = 14$ |
-| Initial state | $E_0, I_0$ | 20, 10 |
+| Initial state (medians) | $E_0, I_0, R_0$ | 20, 10, 5, log-normal with $\sigma = 0.3$ |
+| Initial transmission rate | $\beta_0$ | $2.5\,\gamma$, log-normal with $\sigma = 0.05$ |
+| Reporting delay (#33) | $\pi_d$ | discretized gamma, mean 4 days, $D = 14$ |
 | Particles / ensemble | | 2000 particles; 50 members |
+| Runs, days | | 20 runs of 180 days |
+
+Each run's truth is a draw from the prior, run through the chain binomial with $\beta$ constant
+except for the intervention, which the filters are not told about. The first plan was an
+intervention on day 40 down to $\mathcal{R}_0 = 1.2$. That leaves the outbreak on a flat plateau
+with no peak for months, so the forecasting variant would have nothing to forecast. A later,
+milder intervention gives a peak between about days 100 and 160, depending on the run. $R_0 = 5$
+already removed keeps every compartment of the truth inside $\mathbb{R}_{>0}$ from day 0.
 
 ## Metrics
 
-- Error in $\beta_k$ (equivalently $\mathcal{R}_t = \beta_k S_k / (\gamma N)$) and in incidence, with
-  interval coverage
+- Error in $\mathcal{R}_t = \beta_k S_k / (\gamma N)$, with 95% interval coverage, by phase of the
+  outbreak
+- NEES of the full state in log space (the particle filter's cloud is summarized by its geometric
+  mean and log-space covariance), and the UKF's NIS
+- The one-step-ahead log predictive score, $\log p(z_k \mid z_{1:k-1})$, by phase
 - Log marginal likelihood for the model comparison
 - Nowcast error over the last $D$ days in the delay variant
-- Forecast: peak timing and peak height error, and interval coverage
+- Forecast: interval coverage and error of the reported cases, peak timing and peak height error,
+  and peak interval coverage
 
 ## Variants
 
@@ -176,16 +216,175 @@ forecast intervals for incidence and peak timing, scored against the truth.
 | Gaussian approximation | UKF | `GaussianProcess`, `GaussianMeasurement` | v0.2 |
 | SIR vs. SEIR | any, via `UpdateReport` | | v0.2 |
 | Delayed reports | Rollback over the particle filter | as the particle filter | v0.2 |
-| Forecasting | EnKF, EAKF | `SampleProcess`, `GaussianMeasurement` | v0.3 |
+| Forecasting | EnKF, EAKF | `SampleProcess` (blanket impl), `GaussianMeasurement` | v0.3 |
 
 ## Code
 
-!!! info "To come"
-    Written with [#32](https://github.com/jbrodovsky/estimate/issues/32).
+The example is `estimate-examples/examples/epidemic.rs`. The models are in the
+`estimate_examples::epidemic` module, so the delayed-reports and ensemble variants
+([#33](https://github.com/jbrodovsky/estimate/issues/33),
+[#37](https://github.com/jbrodovsky/estimate/issues/37)) can import them unchanged.
+
+```sh
+cargo run -p estimate-examples --example epidemic -- --figure
+```
+
+### The positive reals
+
+The manifold is a few lines. The tangent space is in log-ratios, and the covariance-reset Jacobian
+is exactly $I$:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:positive"
+```
+
+It passes the library's axiom harness in a property test, for values from $10^{-2}$ to past $10^6$:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:axioms"
+```
+
+### Two models of one system
+
+The chain binomial implements `SampleProcess` directly, and the exact count likelihood implements
+`Likelihood`. These two are all the particle filter needs:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:chain"
+```
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:counts"
+```
+
+The positive-reals model implements `GaussianProcess` and `GaussianMeasurement`, for the UKF and
+the ensemble filters:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:flow"
+```
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:expected"
+```
+
+### Particle filter, UKF and model comparison (#32)
+
+Every model is a small struct over the shared parameters:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic.rs:models"
+```
+
+Each day, the particle filter predicts and then weighs by the count; the UKF, whose measurement is
+of the start-of-day state, updates and then predicts (its predict comes at the end of the loop):
+
+```rust
+--8<-- "estimate-examples/examples/epidemic.rs:filters"
+```
+
+The model comparison is a sum over the reports every update returns:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic.rs:evidence"
+```
 
 ## Results
 
-!!! info "To come"
+All numbers are from the defaults (seed 42, 20 runs of 180 days) and reproduce exactly. Timings
+are from a `--release` build.
+
+### Particle filter and UKF (#32)
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+PF SEIR          0.2609   4.638 [3.711, 6.478]  32.8%       -                                  660.13
+UKF SEIR         0.2555   5.613 [3.711, 6.478]  22.8%        0.973 [0.480, 1.708]  92.2%       0.44
+```
+
+Both filters are scored on the same footing: in log space, where the UKF's covariance lives, with
+the particle cloud summarized by its geometric mean and log-space covariance. The RMSE is in
+log-ratios, so 0.26 is about a 26% typical error, dominated by the small, poorly observed
+compartments early on. Both mean NEES values are inside their bounds ($n = 5$), and the UKF's NIS
+is right at 1. The share of steps inside the per-step bounds is low because the error is
+correlated over weeks and every run shares the intervention, so, as for navigation and the
+battery, the check is on the mean NEES (decision 16 in `docs/design.md`). The UKF is 1500 times
+cheaper.
+
+$\mathcal{R}_t$ in run 0:
+
+![R_t: the truth, and the PF's and UKF's medians and 95% intervals, through the day-70 intervention](figures/epidemic_rt.svg)
+
+Both filters track $\mathcal{R}_t$ through the intervention without being told about it, by
+learning $\beta$ through the random walk. They take about two weeks to follow the drop:
+
+```text
+R_t by phase: 95% interval coverage (95% if calibrated) and RMS error of log R_t; mean NEES (5 if consistent) and NIS (1)
+  phase                   days  PF cover  PF err  UKF cover  UKF err   PF NEES  UKF NEES  UKF NIS
+  early (days 1-30)        600    100.0%   0.081      99.8%    0.086      3.97      3.37     1.06
+  growth (31-69)           780    100.0%   0.087     100.0%    0.090      3.58      3.06     0.94
+  intervention (70-90)     420     60.5%   0.327      61.0%    0.306     13.72     16.02     1.06
+  late (91+)              1800    100.0%   0.083     100.0%    0.085      3.20      5.04     0.94
+  all days                3600     95.4%   0.137      95.4%    0.132      4.64      5.61     0.97
+```
+
+Outside the intervention the intervals are too wide (coverage near 100%, NEES below 5): the
+filters' $\beta$ random walks, while the true $\beta$ is constant. In the three weeks after the
+intervention they are too narrow: the truth jumped, which a random walk with $\sigma_\beta = 0.05$
+per day does not describe. Overall both cover 95.4% of days. The example fails if the particle
+filter's coverage drops below 85%.
+
+### Where the Gaussian approximation degrades
+
+On $\mathcal{R}_t$ the UKF is as good as the particle filter. The difference is in how well each
+predicts the next count. The particle filter's $\log p(z_k \mid z_{1:k-1})$ is the exact
+probability of the integer count. The UKF's is its Gaussian density at the count, which is the
+probability of a unit-width bin around it:
+
+```text
+  phase                   PF score  UKF score  UKF - PF
+  early (days 1-30)         -2.216     -2.343    -0.128
+  growth (31-69)            -4.862     -4.922    -0.061
+  intervention (70-90)      -6.968     -7.060    -0.092
+  late (91+)                -7.471     -7.515    -0.044
+  all days                  -5.971     -6.038    -0.067
+```
+
+The UKF loses most in the first month, when the daily count is a handful of cases (0 to 24 in
+run 0), and a symmetric Gaussian puts mass on negative counts and too little on the long right
+tail. By the late phase, at hundreds of cases a day, the negative binomial is close to Gaussian and
+the gap is a third as large. Averaged over runs, day by day:
+
+![The UKF's log predictive score minus the PF's, averaged over runs: most negative in the first weeks](figures/epidemic_score.svg)
+
+The expected cases each filter predicted in run 0:
+
+![Reported cases with each filter's expected cases](figures/epidemic_cases.svg)
+
+### Positivity without clamping
+
+```text
+UKF on the positive reals: smallest compartment estimate 5.000 (never clamped); largest |S + E + I + R - N| / N = 6.67e-3
+```
+
+The smallest compartment the UKF ever estimates is $R$ on day 0, 5 people with a log-normal
+spread, and nothing goes negative over any step of any run, because $\boxplus$ multiplies. The total
+$S + E + I + R$ drifts from $N$ by at most 0.67%, all of it from updates: $\Phi$ conserves it.
+
+### SIR against SEIR
+
+```text
+Model comparison: log p(z_1:K | model), summed from each update's log_marginal_likelihood()
+  filter   log p(z | SEIR)   log p(z | SIR)   log Bayes factor (mean ± sd)   runs favoring SEIR
+  PF              -1074.8          -1085.5           10.7 ± 1.9            20 of 20
+  UKF             -1086.9          -1102.2           15.3 ± 3.8            20 of 20
+```
+
+The data favor the true model, SEIR, in every run, by a log Bayes factor of about 11 (odds of
+40000 to 1). The SIR model can match the early growth rate by choosing a smaller $\beta$, but not
+the latent delay, which shows when the intervention bends the curve. The UKF gives the same
+verdict from Gaussian densities. The example fails if the particle filter's mean log Bayes factor
+is not positive.
 
 ## References
 
@@ -196,3 +395,5 @@ forecast intervals for incidence and peak timing, scored against the truth.
   Review* 129(12), 2001.
 - A. A. King, D. Nguyen, E. L. Ionides. "Statistical inference for partially observed Markov
   processes via the R package pomp." *Journal of Statistical Software* 69(12), 2016.
+- C. Lanczos. "A precision approximation of the gamma function." *SIAM Journal on Numerical
+  Analysis* B1, 1964.
