@@ -1,17 +1,21 @@
-//! The battery SoC estimator on a Cortex-M4F: replays a recorded drive and reports over
+//! The battery SoC estimators on a Cortex-M4F: replays a recorded drive and reports over
 //! semihosting.
 //!
 //! The recording is run 0 of the desktop example (`cargo run -p estimate-examples --example
 //! battery -- --figure` rewrites it): one sample per second of measured current, measured voltage
-//! and true SoC, in `f32`, embedded with `include_bytes!`. The binary steps
-//! [`SocEstimator<f32>`](estimate_battery::SocEstimator) through it and prints a `row` line every
-//! minute of recording, then the error against the true SoC, the estimator's size and, on the
-//! target, its cost per step.
+//! and true SoC, in `f32`, embedded with `include_bytes!`. The binary steps four estimators through
+//! it, all in `f32`: [`SocEstimator`] under the EKF (`ekf`) and the UKF (`ukf`), and the augmented
+//! [`AgingEstimator`], which also tracks $R_0$ and the capacity, under both (`aging-ekf`,
+//! `aging-ukf`). For each it prints a `row` line every minute of recording, then the error against
+//! the true SoC, the estimator's size and, on the target, its cost per step.
 //!
 //! Built for `thumbv7em-none-eabihf` it is `no_std` and `no_main`, with cortex-m-rt and
 //! semihosting, and runs under `qemu-system-arm -machine mps2-an386`. Built for the host it replays
 //! the same recording with std and prints the same rows. `--compare FILE` then checks a target run's
 //! output against them, which is what CI does.
+//!
+//! Built with `ESTIMATE_BATTERY_FILTER` set to one estimator's name, the binary runs that one alone,
+//! so that each estimator's flash footprint can be measured (`just firmware-footprint`).
 
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -19,8 +23,14 @@
 use core::fmt::{self, Write};
 
 use estimate::FilterError;
-use estimate_battery::{Cell, Estimate, OcvError, Sensors, SocEstimator, samples};
-use nalgebra::ComplexField;
+use estimate::filter::{Predict, Update};
+use estimate::gaussian::{GaussianReport, Ukf};
+use estimate::model::LinearProcess;
+use estimate_battery::{
+    Aging, AgingEstimator, AgingProcess, AgingVoltage, Cell, GaussianFilter, OcvError, Sensors, SocEstimator,
+    TerminalVoltage, samples,
+};
+use nalgebra::{ComplexField, U1, U2, Vector2, Vector4};
 
 /// The recording: run 0 of the desktop example, [`estimate_battery::SAMPLE_BYTES`] per second.
 static RECORDING: &[u8] = include_bytes!("../../data/drive.bin");
@@ -31,10 +41,32 @@ const GUESS: (f32, f32) = (0.6, 0.3);
 const ROW_EVERY: usize = 60;
 /// The error counts toward the settled statistics from this sample on, as in the desktop example.
 const SETTLED_AFTER: usize = 30;
-/// The largest difference allowed between a target run's rows and the host's, in SoC and in its
-/// standard deviation.
+/// The largest difference allowed between a target run's rows and the host's, relative to the
+/// value where it exceeds 1.
 #[cfg(not(target_os = "none"))]
 const TOLERANCE: f32 = 1e-5;
+
+/// The one estimator to build, if `ESTIMATE_BATTERY_FILTER` names one at build time.
+const SELECTED: Option<&str> = option_env!("ESTIMATE_BATTERY_FILTER");
+/// The estimators' names, in the order they run.
+const NAMES: [&str; 4] = ["ekf", "ukf", "aging-ekf", "aging-ukf"];
+
+/// Whether two byte strings are equal, in a `const` context.
+const fn equal(first: &[u8], second: &[u8]) -> bool {
+    match (first.split_first(), second.split_first()) {
+        (None, None) => true,
+        (Some((head, rest)), Some((other_head, other_rest))) => *head == *other_head && equal(rest, other_rest),
+        _ => false,
+    }
+}
+
+/// Whether the estimator called `name` is built: every one, unless one is selected.
+const fn built(name: &str) -> bool {
+    match SELECTED {
+        None => true,
+        Some(selected) => equal(selected.as_bytes(), name.as_bytes()),
+    }
+}
 
 /// Why a replay stopped.
 #[derive(Debug)]
@@ -47,6 +79,8 @@ enum Failure {
     Output,
     /// The recording holds no samples.
     Empty,
+    /// `ESTIMATE_BATTERY_FILTER` names no estimator.
+    UnknownFilter,
 }
 
 impl From<OcvError> for Failure {
@@ -68,6 +102,9 @@ impl fmt::Display for Failure {
             Self::Filter(index, error) => write!(formatter, "sample {index}: {error}"),
             Self::Output => formatter.write_str("could not write the report"),
             Self::Empty => formatter.write_str("the recording is empty"),
+            Self::UnknownFilter => {
+                formatter.write_str("ESTIMATE_BATTERY_FILTER must be ekf, ukf, aging-ekf or aging-ukf")
+            }
         }
     }
 }
@@ -80,28 +117,99 @@ trait Clock {
     fn ticks(&self, start: u32, end: u32) -> u32;
 }
 
+/// What one step of an estimator reports.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// The state of charge.
+    soc: f32,
+    /// Its standard deviation.
+    soc_deviation: f32,
+    /// $R_0$ in ohms and the capacity in ampere-hours, from an estimator that tracks them.
+    parameters: Option<(f32, f32)>,
+}
+
+/// An estimator the firmware replays the recording through.
+trait Replayed: Sized {
+    /// Starts it from the guess.
+    fn start() -> Result<Self, Failure>;
+    /// Takes one sample.
+    fn step(&mut self, current: f32, voltage: f32) -> Result<Reading, FilterError>;
+}
+
+impl<F> Replayed for SocEstimator<f32, F>
+where
+    F: GaussianFilter<Vector2<f32>>
+        + Predict<LinearProcess<f32, U2, U1>>
+        + for<'a> Update<TerminalVoltage<'a, f32>, Report = GaussianReport<f32, U1>>,
+{
+    fn start() -> Result<Self, Failure> {
+        Self::new(Cell::nmc_3ah()?, &Sensors::nominal(), GUESS.0, GUESS.1).map_err(|error| Failure::Filter(0, error))
+    }
+
+    fn step(&mut self, current: f32, voltage: f32) -> Result<Reading, FilterError> {
+        let estimate = Self::step(self, current, voltage)?;
+        Ok(Reading {
+            soc: estimate.soc,
+            soc_deviation: estimate.soc_deviation(),
+            parameters: None,
+        })
+    }
+}
+
+impl<F> Replayed for AgingEstimator<f32, F>
+where
+    F: GaussianFilter<Vector4<f32>>
+        + Predict<AgingProcess<f32>>
+        + for<'a> Update<AgingVoltage<'a, f32>, Report = GaussianReport<f32, U1>>,
+{
+    fn start() -> Result<Self, Failure> {
+        Self::new(
+            Cell::nmc_3ah()?,
+            &Sensors::nominal(),
+            &Aging::nominal(),
+            GUESS.0,
+            GUESS.1,
+        )
+        .map_err(|error| Failure::Filter(0, error))
+    }
+
+    fn step(&mut self, current: f32, voltage: f32) -> Result<Reading, FilterError> {
+        let estimate = Self::step(self, current, voltage)?;
+        Ok(Reading {
+            soc: estimate.soc,
+            soc_deviation: estimate.soc_deviation(),
+            parameters: Some((estimate.series_resistance, estimate.capacity() / 3600.0)),
+        })
+    }
+}
+
 /// What a replay accumulates.
 #[derive(Clone, Copy, Debug)]
 struct Totals {
+    /// The estimator's name.
+    name: &'static str,
+    /// Its size in bytes.
+    state_bytes: usize,
     /// Samples replayed.
     samples: u32,
     /// The settled SoC errors: sum of squares and count, in `f64` so the sum does not lose them.
     settled: (f64, f64),
     /// The largest settled error magnitude.
     largest: f32,
-    /// The last estimate and the true SoC there.
-    last: Option<(Estimate<f32>, f32)>,
-    /// Clock ticks spent in [`SocEstimator::step`], summed in `f64`: exact below $2^{53}$.
+    /// The last reading and the true SoC there.
+    last: Option<(Reading, f32)>,
+    /// Clock ticks spent in the estimator's step, summed in `f64`: exact below $2^{53}$.
     ticks: f64,
 }
 
 // --8<-- [start:replay]
-/// Replays the recording through the estimator, writing a `row` line (sample, SoC, its standard
-/// deviation) every [`ROW_EVERY`] samples.
-fn replay(out: &mut impl Write, clock: &mut impl Clock) -> Result<Totals, Failure> {
-    let mut estimator = SocEstimator::<f32>::new(Cell::nmc_3ah()?, &Sensors::nominal(), GUESS.0, GUESS.1)
-        .map_err(|error| Failure::Filter(0, error))?;
+/// Replays the recording through one estimator, writing a `row` line (name, sample, SoC, its
+/// standard deviation, and $R_0$ and the capacity if it tracks them) every [`ROW_EVERY`] samples.
+fn replay<E: Replayed>(name: &'static str, out: &mut impl Write, clock: &mut impl Clock) -> Result<Totals, Failure> {
+    let mut estimator = E::start()?;
     let mut totals = Totals {
+        name,
+        state_bytes: core::mem::size_of::<E>(),
         samples: 0,
         settled: (0.0, 0.0),
         largest: 0.0,
@@ -110,50 +218,97 @@ fn replay(out: &mut impl Write, clock: &mut impl Clock) -> Result<Totals, Failur
     };
     for (index, sample) in samples(RECORDING).enumerate() {
         let start = clock.now();
-        let estimate = estimator.step(sample.current, sample.voltage);
+        let reading = estimator.step(sample.current, sample.voltage);
         let end = clock.now();
-        let estimate = estimate.map_err(|error| Failure::Filter(index, error))?;
+        let reading = reading.map_err(|error| Failure::Filter(index, error))?;
         totals.samples = totals.samples.saturating_add(1);
         totals.ticks += f64::from(clock.ticks(start, end));
-        totals.last = Some((estimate, sample.true_soc));
+        totals.last = Some((reading, sample.true_soc));
         if index >= SETTLED_AFTER {
-            let error = estimate.soc - sample.true_soc;
+            let error = reading.soc - sample.true_soc;
             totals.settled.0 += f64::from(error) * f64::from(error);
             totals.settled.1 += 1.0;
             totals.largest = totals.largest.max(error.abs());
         }
         if index.is_multiple_of(ROW_EVERY) {
-            writeln!(out, "row {index} {} {}", estimate.soc, estimate.soc_deviation())?;
+            write!(out, "row {name} {index} {} {}", reading.soc, reading.soc_deviation)?;
+            if let Some((series_resistance, capacity)) = reading.parameters {
+                write!(out, " {series_resistance} {capacity}")?;
+            }
+            writeln!(out)?;
         }
     }
     Ok(totals)
 }
 // --8<-- [end:replay]
 
-/// Writes the summary after the rows.
+/// Writes one estimator's summary after its rows.
 fn summarize(out: &mut impl Write, totals: &Totals) -> Result<(), Failure> {
-    let (estimate, true_soc) = totals.last.ok_or(Failure::Empty)?;
+    let name = totals.name;
+    let (reading, true_soc) = totals.last.ok_or(Failure::Empty)?;
     let (squares, count) = totals.settled;
-    writeln!(out, "samples {}", totals.samples)?;
+    writeln!(out, "{name}: samples {}", totals.samples)?;
     writeln!(
         out,
-        "settled from sample {SETTLED_AFTER}: SoC RMSE {:.4}%, largest error {:.4}%",
+        "{name}: settled from sample {SETTLED_AFTER}: SoC RMSE {:.4}%, largest error {:.4}%",
         100.0 * ComplexField::sqrt(squares / count),
         100.0 * totals.largest,
     )?;
-    writeln!(
+    write!(
         out,
-        "final SoC {:.4} +/- {:.4}, true {true_soc:.4}",
-        estimate.soc,
-        estimate.soc_deviation()
+        "{name}: final SoC {:.4} +/- {:.4}, true {true_soc:.4}",
+        reading.soc, reading.soc_deviation
     )?;
-    writeln!(
-        out,
-        "estimator state {} bytes",
-        core::mem::size_of::<SocEstimator<f32>>()
-    )?;
+    if let Some((series_resistance, capacity)) = reading.parameters {
+        write!(
+            out,
+            "; R0 {:.2} mOhm, capacity {capacity:.3} Ah",
+            1000.0 * series_resistance
+        )?;
+    }
+    writeln!(out)?;
+    writeln!(out, "{name}: estimator state {} bytes", totals.state_bytes)?;
     Ok(())
 }
+
+/// Replays and summarizes one estimator.
+fn report<E: Replayed>(name: &'static str, out: &mut impl Write, clock: &mut impl Clock) -> Result<Totals, Failure> {
+    let totals = replay::<E>(name, out, clock)?;
+    summarize(out, &totals)?;
+    Ok(totals)
+}
+
+// --8<-- [start:estimators]
+/// Replays the recording through every estimator built, one after another.
+fn replay_all(out: &mut impl Write, clock: &mut impl Clock) -> Result<[Option<Totals>; 4], Failure> {
+    let [ekf, ukf, aging_ekf, aging_ukf] = NAMES;
+    let extended = if built(ekf) {
+        Some(report::<SocEstimator<f32>>(ekf, out, clock)?)
+    } else {
+        None
+    };
+    let unscented = if built(ukf) {
+        Some(report::<SocEstimator<f32, Ukf<Vector2<f32>>>>(ukf, out, clock)?)
+    } else {
+        None
+    };
+    let aging_extended = if built(aging_ekf) {
+        Some(report::<AgingEstimator<f32>>(aging_ekf, out, clock)?)
+    } else {
+        None
+    };
+    let aging_unscented = if built(aging_ukf) {
+        Some(report::<AgingEstimator<f32, Ukf<Vector4<f32>>>>(aging_ukf, out, clock)?)
+    } else {
+        None
+    };
+    let totals = [extended, unscented, aging_extended, aging_unscented];
+    if totals.iter().all(Option::is_none) {
+        return Err(Failure::UnknownFilter);
+    }
+    Ok(totals)
+}
+// --8<-- [end:estimators]
 
 /// The bare-metal entry point, timer and output.
 #[cfg(target_os = "none")]
@@ -166,7 +321,7 @@ mod target {
     use cortex_m_semihosting::{debug, hio};
     use panic_semihosting as _;
 
-    use super::{Clock, Failure, replay, summarize};
+    use super::{Clock, Failure, replay_all};
 
     /// The SysTick reload: its counter is 24 bits wide.
     const RELOAD: u32 = 0x00FF_FFFF;
@@ -204,8 +359,8 @@ mod target {
     }
 
     // --8<-- [start:target]
-    /// Replays the recording, then measures the cost per step against a delay loop of known
-    /// length.
+    /// Replays the recording through each estimator, then measures their cost per step against a
+    /// delay loop of known length.
     fn run() -> Result<(), Failure> {
         let mut out = hio::hstdout().map_err(|()| Failure::Output)?;
         let peripherals = cortex_m::Peripherals::take().ok_or(Failure::Output)?;
@@ -214,10 +369,9 @@ mod target {
         systick.set_reload(RELOAD);
         systick.clear_current();
         systick.enable_counter();
-        writeln!(out, "estimate-battery firmware: SoC EKF in f32 on a Cortex-M4F")?;
+        writeln!(out, "estimate-battery firmware: SoC estimators in f32 on a Cortex-M4F")?;
         let mut clock = SysTick;
-        let totals = replay(&mut out, &mut clock)?;
-        summarize(&mut out, &totals)?;
+        let reports = replay_all(&mut out, &mut clock)?;
         // `delay(n)` runs n / 2 iterations of a two-instruction loop. Under QEMU's `-icount`,
         // SysTick advances in proportion to instructions executed, so the ratio of tick counts
         // is a ratio of instruction counts. On hardware it would be a ratio of cycles to the
@@ -226,13 +380,15 @@ mod target {
         cortex_m::asm::delay(CALIBRATION);
         let end = clock.now();
         let calibration = clock.ticks(start, end);
-        let per_step = f64::from(CALIBRATION) * totals.ticks / (f64::from(calibration) * f64::from(totals.samples));
-        writeln!(
-            out,
-            "SysTick: {:.0} ticks for {} steps, {calibration} for the delay loop",
-            totals.ticks, totals.samples
-        )?;
-        writeln!(out, "instructions per step (QEMU -icount): {per_step:.0}")?;
+        writeln!(out, "SysTick: {calibration} ticks for the delay loop")?;
+        for totals in reports.iter().flatten() {
+            let per_step = f64::from(CALIBRATION) * totals.ticks / (f64::from(calibration) * f64::from(totals.samples));
+            writeln!(
+                out,
+                "{}: {:.0} ticks for {} steps, instructions per step (QEMU -icount): {per_step:.0}",
+                totals.name, totals.ticks, totals.samples
+            )?;
+        }
         Ok(())
     }
     // --8<-- [end:target]
@@ -241,7 +397,7 @@ mod target {
 /// The host build: replays the recording with std and optionally compares a target run's rows.
 #[cfg(not(target_os = "none"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// No timer on the host; the desktop example reports runtime.
+    /// No timer on the host; the desktop examples report runtime.
     struct NoClock;
 
     impl Clock for NoClock {
@@ -255,8 +411,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut report = String::new();
-    let totals = replay(&mut report, &mut NoClock).map_err(|failure| failure.to_string())?;
-    summarize(&mut report, &totals).map_err(|failure| failure.to_string())?;
+    replay_all(&mut report, &mut NoClock).map_err(|failure| failure.to_string())?;
     print!("{report}");
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, path] = arguments.as_slice()
@@ -270,9 +425,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A `row` line: sample, SoC and its standard deviation.
+/// A `row` line: estimator, sample, then SoC, its standard deviation and any parameters.
 #[cfg(not(target_os = "none"))]
-type Row = (usize, f32, f32);
+type Row = (String, usize, Vec<f32>);
 
 /// The `row` lines of a report.
 #[cfg(not(target_os = "none"))]
@@ -283,37 +438,42 @@ fn rows(report: &str) -> Result<Vec<Row>, Box<dyn std::error::Error>> {
         .map(|row| {
             let fields: Vec<&str> = row.split_whitespace().collect();
             match fields.as_slice() {
-                [index, soc, deviation] => Ok((index.parse()?, soc.parse()?, deviation.parse()?)),
+                [name, index, values @ ..] if !values.is_empty() => Ok((
+                    (*name).to_owned(),
+                    index.parse()?,
+                    values.iter().map(|value| value.parse()).collect::<Result<_, _>>()?,
+                )),
                 _ => Err(format!("malformed row: {row}").into()),
             }
         })
         .collect()
 }
 
-/// Fails unless the target's rows match the host's to [`TOLERANCE`].
+/// Fails unless the target's rows match the host's to [`TOLERANCE`], relative to values above 1.
 #[cfg(not(target_os = "none"))]
 fn compare(host: &str, target: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (host, target) = (rows(host)?, rows(target)?);
     if host.len() != target.len() {
         return Err(format!("{} rows on the host, {} from the target", host.len(), target.len()).into());
     }
-    let mut largest = (0.0_f32, 0.0_f32);
-    for (&(index, soc, deviation), &(target_index, target_soc, target_deviation)) in host.iter().zip(&target) {
-        if index != target_index {
-            return Err(format!("row for sample {index} on the host, {target_index} from the target").into());
+    let mut largest = 0.0_f32;
+    for ((name, index, values), (target_name, target_index, target_values)) in host.iter().zip(&target) {
+        let same_row = name == target_name && index == target_index;
+        if !same_row || values.len() != target_values.len() {
+            return Err(format!(
+                "{name} row for sample {index} on the host, {target_name} {target_index} from the target"
+            )
+            .into());
         }
-        largest = (
-            largest.0.max((soc - target_soc).abs()),
-            largest.1.max((deviation - target_deviation).abs()),
-        );
+        for (value, target_value) in values.iter().zip(target_values) {
+            largest = largest.max((value - target_value).abs() / value.abs().max(1.0));
+        }
     }
     println!(
-        "target matches host on {} rows: SoC within {:.1e}, deviation within {:.1e} (tolerance {TOLERANCE:.0e})",
+        "target matches host on {} rows: largest difference {largest:.1e} (tolerance {TOLERANCE:.0e})",
         host.len(),
-        largest.0,
-        largest.1,
     );
-    if largest.0 > TOLERANCE || largest.1 > TOLERANCE {
+    if largest > TOLERANCE {
         return Err("the target's estimates differ from the host's".into());
     }
     Ok(())

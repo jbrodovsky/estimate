@@ -830,10 +830,10 @@ where
 /// The prior standard deviation of $V_1$ for a rested cell, in volts.
 const RESTED_POLARIZATION_DEVIATION: f64 = 0.002;
 
-/// What the augmented filter assumes about aging: how well $R_0$ and $c = 1/C_{\mathrm{cap}}$ are
-/// known at the start, and how fast they may wander.
+/// What the augmented filter assumes about how the cell ages.
 ///
-/// $R_0$ and $c$ are random walks, $R_{0,k+1} = R_{0,k} + w^R_k$ and $c_{k+1} = c_k + w^c_k$, with
+/// How well $R_0$ and $c = 1/C_{\mathrm{cap}}$ are known at the start, and how fast they may
+/// wander. $R_0$ and $c$ are random walks, $R_{0,k+1} = R_{0,k} + w^R_k$ and $c_{k+1} = c_k + w^c_k$, with
 /// $w^R_k \sim \mathcal{N}(0, \sigma_R^2)$ and $w^c_k \sim \mathcal{N}(0, \sigma_c^2)$ per sample.
 /// The prior is centred on the cell's datasheet values, [`Cell::series_resistance`] and
 /// $1 / $[`Cell::capacity`].
@@ -862,11 +862,11 @@ pub struct Aging<T> {
 impl<T: RealField + Copy> Aging<T> {
     /// The aging assumptions for [`Cell::nmc_3ah`] in the battery example.
     ///
-    /// A prior of $R_0 \pm 5$ mΩ and $c \pm 5\%$; random walks of
+    /// A prior of $R_0 \pm 5$ mΩ and $c$ within 5%; random walks of
     /// $\sigma_R = 10\ \mu\Omega$ and $\sigma_c = 2 \times 10^{-8}\ (\text{A·s})^{-1}$ per 1 s
     /// sample. Over an hour those let $R_0$ move by 0.6 mΩ and the capacity by about 1.3%, one
     /// standard deviation: enough to follow a cell that loses 20% of its capacity and gains 50% in
-    /// $R_0$ over a day of cycling.
+    /// $R_0$ over 17 hours of cycling.
     ///
     /// # Returns
     ///
@@ -890,8 +890,9 @@ impl<T: RealField + Copy> Aging<T> {
 }
 
 // --8<-- [start:aging_process]
-/// The augmented cell's dynamics: the cell's, with $R_0$ and $c = 1/C_{\mathrm{cap}}$ in the
-/// state as slow random walks.
+/// The augmented cell's dynamics, with $R_0$ and $c = 1/C_{\mathrm{cap}}$ as slow random walks.
+///
+/// The cell's dynamics, with the two parameters moved into the state:
 ///
 /// ```math
 /// \begin{aligned}
@@ -938,7 +939,7 @@ impl<T: RealField + Copy> Aging<T> {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgingProcess<T: RealField> {
-    /// $\eta\, \Delta t$, in seconds.
+    /// $\eta \Delta t$, in seconds.
     charge_time: T,
     /// $a = e^{-\Delta t / (R_1 C_1)}$.
     decay: T,
@@ -1012,7 +1013,7 @@ impl<T: RealField + Copy> ProcessModel<Vector4<T>> for AgingProcess<T> {
 }
 
 impl<T: RealField + Copy> GaussianProcess<Vector4<T>> for AgingProcess<T> {
-    /// $f(x, \tilde I) = (\text{SoC} - \eta\, \Delta t\, c\, \tilde I,\ a V_1 + R_1 (1 - a) \tilde I,\ R_0,\ c)$.
+    /// $f(x, \tilde I) = (\text{SoC} - \eta \Delta t c \tilde I,\ a V_1 + R_1 (1 - a) \tilde I,\ R_0,\ c)$.
     fn transition(&self, state: &Vector4<T>, current: &Vector1<T>) -> Vector4<T> {
         let (soc, polarization, series_resistance, inverse_capacity) = (state.x, state.y, state.z, state.w);
         Vector4::new(
@@ -1023,7 +1024,7 @@ impl<T: RealField + Copy> GaussianProcess<Vector4<T>> for AgingProcess<T> {
         )
     }
 
-    /// $Q = \sigma_I^2\, b b^\top + \operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2)$, with $b$ at
+    /// $Q = \sigma_I^2 b b^\top + \operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2)$, with $b$ at
     /// the state's $c$.
     fn process_noise(&self, state: &Vector4<T>, _current: &Vector1<T>) -> Matrix4<T> {
         let input = Vector4::new(
@@ -1037,7 +1038,7 @@ impl<T: RealField + Copy> GaussianProcess<Vector4<T>> for AgingProcess<T> {
 }
 
 impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
-    /// $F$: the identity, with $a$ for $V_1$ and $-\eta\, \Delta t\, \tilde I$ coupling $c$ into
+    /// $F$: the identity, with $a$ for $V_1$ and $-\eta \Delta t \tilde I$ coupling $c$ into
     /// the SoC.
     fn transition_jacobian(&self, _state: &Vector4<T>, current: &Vector1<T>) -> Result<Matrix4<T>, FilterError> {
         let mut jacobian = Matrix4::identity();
@@ -1236,8 +1237,7 @@ impl<T: RealField + Copy> AgingEstimate<T> {
 }
 
 // --8<-- [start:aging_estimator]
-/// The augmented estimator: SoC, $V_1$, $R_0$ and $c = 1/C_{\mathrm{cap}}$, stepped once per
-/// sample.
+/// The augmented estimator of SoC, $V_1$, $R_0$ and $c = 1/C_{\mathrm{cap}}$, stepped per sample.
 ///
 /// The same loop as [`SocEstimator`] on $x = (\text{SoC}, V_1, R_0, c)$, with [`AgingProcess`]
 /// and [`AgingVoltage`]. The filter `F` is the EKF unless chosen otherwise; it allocates nothing,
@@ -1283,8 +1283,9 @@ where
         + Predict<AgingProcess<T>>
         + for<'a> Update<AgingVoltage<'a, T>, Report = GaussianReport<T, U1>>,
 {
-    /// A filter at an initial SoC guess and the cell's datasheet $R_0$ and capacity, with the cell
-    /// rested ($V_1 = 0 \pm 2$ mV).
+    /// A filter at an initial SoC guess and the cell's datasheet $R_0$ and capacity.
+    ///
+    /// The cell is taken as rested, $V_1 = 0 \pm 2$ mV.
     ///
     /// # Arguments
     ///

@@ -1,7 +1,7 @@
 //! Battery aging: SoC with the cell's capacity and series resistance in the state, tracked as the
 //! cell wears.
 //!
-//! A simulated 3 Ah cell cycles between 90% and 20% state of charge for 17 hours, about ten
+//! A simulated 3 Ah cell cycles between 90% and 20% state of charge for 17 hours, a dozen
 //! cycles, while it loses 20% of its capacity and gains 50% in series resistance $R_0$. The
 //! `estimate-battery` crate's [`AgingEstimator`] tracks $x = (\text{SoC}, V_1, R_0, c)$, with
 //! $c = 1/C_{\mathrm{cap}}$ and both parameters as slow random walks, under the EKF and the UKF,
@@ -30,7 +30,7 @@ use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
 use nalgebra::{Vector1, Vector2, Vector4};
 
-/// The run's length, in seconds: 17 hours, about ten cycles. The aging below is spread over it,
+/// The run's length, in seconds: 17 hours, a dozen cycles. The aging below is spread over it,
 /// whatever `--steps` says.
 const AGING_DURATION: f64 = 17.0 * 3600.0;
 /// The capacity lost over [`AGING_DURATION`], as a fraction of the cell's initial capacity.

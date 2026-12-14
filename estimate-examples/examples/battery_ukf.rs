@@ -55,7 +55,7 @@ const FIGURE_EVERY: usize = 10;
 /// The true current at `time`, in amperes, positive on discharge: a charge-sustaining hybrid
 /// cycle for a cell of `capacity` ampere-seconds.
 ///
-/// A slow swing of $\pm 8\%$ SoC about the starting 40%, with a 40-minute period, is the pack
+/// A slow swing of 8% SoC either way about the starting 40%, with a 40-minute period, is the pack
 /// buffering the engine's energy. On top of it ride the v0.1 drive cycle's three sinusoids, at
 /// zero mean. The current peaks at about 6 A (2C) each way.
 fn true_current(capacity: f64, time: f64) -> f64 {
