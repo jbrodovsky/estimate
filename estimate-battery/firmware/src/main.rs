@@ -99,7 +99,7 @@ struct Totals {
 /// Replays the recording through the estimator, writing a `row` line (sample, SoC, its standard
 /// deviation) every [`ROW_EVERY`] samples.
 fn replay(out: &mut impl Write, clock: &mut impl Clock) -> Result<Totals, Failure> {
-    let mut estimator = SocEstimator::new(Cell::nmc_3ah()?, &Sensors::nominal(), GUESS.0, GUESS.1)
+    let mut estimator = SocEstimator::<f32>::new(Cell::nmc_3ah()?, &Sensors::nominal(), GUESS.0, GUESS.1)
         .map_err(|error| Failure::Filter(0, error))?;
     let mut totals = Totals {
         samples: 0,

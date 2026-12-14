@@ -26,7 +26,7 @@
 //!
 //! let cell = Cell::<f32>::nmc_3ah()?;
 //! let sensors = Sensors::<f32>::nominal();
-//! let mut estimator = SocEstimator::new(cell.clone(), &sensors, 0.6, 0.3)?;
+//! let mut estimator = SocEstimator::<f32>::new(cell.clone(), &sensors, 0.6, 0.3)?;
 //! let mut true_soc = 0.9_f32;
 //! let mut estimate = None;
 //! for _ in 0..3600 {
@@ -47,9 +47,16 @@ use core::fmt;
 use estimate::FilterError;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
-use estimate::gaussian::Ekf;
-use estimate::model::{GaussianMeasurement, LinearProcess, LinearizeMeasurement, MeasurementModel};
-use nalgebra::{Matrix1, Matrix1x2, Matrix2, RealField, U1, U2, Vector1, Vector2};
+use estimate::gaussian::{Ekf, Gaussian, GaussianReport, Ukf};
+use estimate::manifold::Manifold;
+use estimate::model::{
+    GaussianMeasurement, GaussianProcess, LinearProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel,
+    ProcessModel,
+};
+use nalgebra::allocator::Allocator;
+use nalgebra::{
+    DefaultAllocator, Matrix1, Matrix1x2, Matrix1x4, Matrix2, Matrix4, RealField, U1, U2, Vector1, Vector2, Vector4,
+};
 
 /// Why an OCV table was rejected.
 ///
@@ -568,7 +575,7 @@ impl<T: RealField + Copy> LinearizeMeasurement<Vector2<T>> for TerminalVoltage<'
 /// use estimate_battery::{Cell, Sensors, SocEstimator};
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
-/// let mut estimator = SocEstimator::new(cell, &Sensors::nominal(), 0.5, 0.1)?;
+/// let mut estimator = SocEstimator::<f64>::new(cell, &Sensors::nominal(), 0.5, 0.1)?;
 /// let estimate = estimator.step(0.0, 3.70)?;
 /// assert!(estimate.soc_deviation() < 0.1);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
@@ -606,41 +613,129 @@ impl<T: RealField + Copy> Estimate<T> {
     }
 }
 
-// --8<-- [start:estimator]
-/// The SoC EKF: the cell, its process, and the filter, stepped once per sample.
+/// A Gaussian filter that an estimator starts from a prior: the EKF or the UKF.
 ///
-/// Each step updates on the voltage $z_k$ at the current $\tilde I_k$, then predicts to the next
-/// sample with $\tilde I_k$ held. It allocates nothing and returns a `Result` from every step.
+/// [`SocEstimator`] and [`AgingEstimator`] are generic over it, so the same process and
+/// measurement `impl`s run under either filter and only the type changes. [`Ekf`] linearizes them
+/// with their analytic Jacobians; [`Ukf`] pushes sigma points through them and needs no Jacobian.
 ///
 /// # Examples
 ///
 /// ```
+/// use estimate::covariance::Dense;
+/// use estimate::filter::Filter;
+/// use estimate::gaussian::{Ekf, Ukf};
+/// use estimate_battery::GaussianFilter;
+/// use nalgebra::{Matrix2, Vector2};
+///
+/// let covariance = Dense::new(Matrix2::new(0.01_f64, 0.0, 0.0, 1e-6))?;
+/// let extended = Ekf::from_prior(Vector2::new(0.5, 0.0), covariance.clone())?;
+/// let unscented = Ukf::from_prior(Vector2::new(0.5, 0.0), covariance)?;
+/// assert_eq!(extended.belief().mean(), unscented.belief().mean());
+/// # Ok::<(), estimate::FilterError>(())
+/// ```
+pub trait GaussianFilter<X: Manifold>:
+    Filter<State = X, Belief = Gaussian<X, Dense<X::Scalar, X::Dim>>> + Clone
+where
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// The filter at the prior $\mathcal{N}(x_0, P_0)$.
+    ///
+    /// # Arguments
+    ///
+    /// * `mean` - The prior mean $x_0$.
+    /// * `covariance` - The prior covariance $P_0$.
+    ///
+    /// # Returns
+    ///
+    /// The filter, before its first step.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if the mean is not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Ukf;
+    /// use estimate_battery::GaussianFilter;
+    /// use nalgebra::{Matrix2, Vector2};
+    ///
+    /// let unknown = Ukf::from_prior(Vector2::new(f64::NAN, 0.0), Dense::new(Matrix2::identity())?);
+    /// assert_eq!(unknown.err(), Some(FilterError::NonFinite));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn from_prior(mean: X, covariance: Dense<X::Scalar, X::Dim>) -> Result<Self, FilterError>;
+}
+
+impl<X: Manifold> GaussianFilter<X> for Ekf<X>
+where
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    fn from_prior(mean: X, covariance: Dense<X::Scalar, X::Dim>) -> Result<Self, FilterError> {
+        Self::new(mean, covariance)
+    }
+}
+
+impl<X: Manifold> GaussianFilter<X> for Ukf<X>
+where
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    fn from_prior(mean: X, covariance: Dense<X::Scalar, X::Dim>) -> Result<Self, FilterError> {
+        Self::new(mean, covariance)
+    }
+}
+
+// --8<-- [start:estimator]
+/// The SoC estimator: the cell, its process, and a Gaussian filter, stepped once per sample.
+///
+/// Each step updates on the voltage $z_k$ at the current $\tilde I_k$, then predicts to the next
+/// sample with $\tilde I_k$ held. It allocates nothing and returns a `Result` from every step.
+///
+/// The filter `F` is the EKF unless chosen otherwise: `SocEstimator<T, Ukf<Vector2<T>>>` runs the
+/// same [`process`] and [`TerminalVoltage`] under the UKF.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::gaussian::Ukf;
 /// use estimate_battery::{Cell, Sensors, SocEstimator};
 ///
 /// let cell = Cell::<f32>::nmc_3ah()?;
-/// let mut estimator = SocEstimator::new(cell, &Sensors::nominal(), 0.6, 0.3)?;
-/// // A rested cell reading 4.05 V is at 90%. The first reading moves the guess most of the way;
-/// // what the linearization leaves over sits in V1 and decays with R1 C1 = 30 s.
-/// let mut soc = 0.0;
+/// let mut extended = SocEstimator::<f32>::new(cell.clone(), &Sensors::nominal(), 0.6, 0.3)?;
+/// let mut unscented = SocEstimator::<f32, Ukf<_>>::new(cell, &Sensors::nominal(), 0.6, 0.3)?;
+/// // A rested cell reading 4.05 V is at 90%. The EKF's first reading moves the guess most of the
+/// // way; what its linearization leaves over sits in V1 and decays with R1 C1 = 30 s.
+/// let (mut soc, mut unscented_soc) = (0.0, 0.0);
 /// for _ in 0..120 {
-///     soc = estimator.step(0.0, 4.05)?.soc;
+///     soc = extended.step(0.0, 4.05)?.soc;
+///     unscented_soc = unscented.step(0.0, 4.05)?.soc;
 /// }
 /// assert!((soc - 0.9).abs() < 0.01);
+/// assert!((unscented_soc - 0.9).abs() < 0.01);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
 #[derive(Clone, Debug)]
-pub struct SocEstimator<T: RealField> {
+pub struct SocEstimator<T: RealField, F = Ekf<Vector2<T>>> {
     /// The cell.
     cell: Cell<T>,
     /// The sensors.
     sensors: Sensors<T>,
     /// The discretized process.
     process: LinearProcess<T, U2, U1>,
-    /// The EKF on $(\text{SoC}, V_1)$.
-    filter: Ekf<Vector2<T>>,
+    /// The filter on $(\text{SoC}, V_1)$.
+    filter: F,
 }
 
-impl<T: RealField + Copy> SocEstimator<T> {
+impl<T, F> SocEstimator<T, F>
+where
+    T: RealField + Copy,
+    F: GaussianFilter<Vector2<T>>
+        + Predict<LinearProcess<T, U2, U1>>
+        + for<'a> Update<TerminalVoltage<'a, T>, Report = GaussianReport<T, U1>>,
+{
     /// A filter at an initial SoC guess, with the cell rested ($V_1 = 0 \pm 2$ mV).
     ///
     /// # Arguments
@@ -664,12 +759,12 @@ impl<T: RealField + Copy> SocEstimator<T> {
     /// use estimate_battery::{Cell, Sensors, SocEstimator};
     ///
     /// let cell = Cell::<f64>::nmc_3ah()?;
-    /// let unknown = SocEstimator::new(cell, &Sensors::nominal(), f64::NAN, 0.1);
+    /// let unknown = SocEstimator::<f64>::new(cell, &Sensors::nominal(), f64::NAN, 0.1);
     /// assert_eq!(unknown.err(), Some(estimate::FilterError::NonFinite));
     /// # Ok::<(), estimate_battery::OcvError>(())
     /// ```
     pub fn new(cell: Cell<T>, sensors: &Sensors<T>, soc: T, soc_deviation: T) -> Result<Self, FilterError> {
-        let polarization_deviation: T = nalgebra::convert(0.002);
+        let polarization_deviation: T = nalgebra::convert(RESTED_POLARIZATION_DEVIATION);
         let covariance = Matrix2::new(
             soc_deviation * soc_deviation,
             T::zero(),
@@ -678,7 +773,7 @@ impl<T: RealField + Copy> SocEstimator<T> {
         );
         Ok(Self {
             process: process(&cell, sensors)?,
-            filter: Ekf::new(Vector2::new(soc, T::zero()), Dense::new(covariance)?)?,
+            filter: F::from_prior(Vector2::new(soc, T::zero()), Dense::new(covariance)?)?,
             cell,
             sensors: *sensors,
         })
@@ -707,7 +802,7 @@ impl<T: RealField + Copy> SocEstimator<T> {
     /// use estimate_battery::{Cell, Sensors, SocEstimator};
     ///
     /// let cell = Cell::<f64>::nmc_3ah()?;
-    /// let mut estimator = SocEstimator::new(cell, &Sensors::nominal(), 0.5, 0.1)?;
+    /// let mut estimator = SocEstimator::<f64>::new(cell, &Sensors::nominal(), 0.5, 0.1)?;
     /// assert_eq!(estimator.step(1.0, f64::NAN).err(), Some(FilterError::NonFinite));
     /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
@@ -731,6 +826,568 @@ impl<T: RealField + Copy> SocEstimator<T> {
     }
 }
 // --8<-- [end:estimator]
+
+/// The prior standard deviation of $V_1$ for a rested cell, in volts.
+const RESTED_POLARIZATION_DEVIATION: f64 = 0.002;
+
+/// What the augmented filter assumes about aging: how well $R_0$ and $c = 1/C_{\mathrm{cap}}$ are
+/// known at the start, and how fast they may wander.
+///
+/// $R_0$ and $c$ are random walks, $R_{0,k+1} = R_{0,k} + w^R_k$ and $c_{k+1} = c_k + w^c_k$, with
+/// $w^R_k \sim \mathcal{N}(0, \sigma_R^2)$ and $w^c_k \sim \mathcal{N}(0, \sigma_c^2)$ per sample.
+/// The prior is centred on the cell's datasheet values, [`Cell::series_resistance`] and
+/// $1 / $[`Cell::capacity`].
+///
+/// # Examples
+///
+/// ```
+/// use estimate_battery::Aging;
+///
+/// let aging = Aging::<f64>::nominal();
+/// // c's prior deviation is 5% of 1 / 10,800 A·s.
+/// assert!((aging.inverse_capacity_deviation * 10_800.0 - 0.05).abs() < 1e-12);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aging<T> {
+    /// The prior standard deviation of $R_0$, in ohms.
+    pub series_resistance_deviation: T,
+    /// The prior standard deviation of $c$, in $(\text{A·s})^{-1}$.
+    pub inverse_capacity_deviation: T,
+    /// $\sigma_R$, the random walk of $R_0$ per sample, in ohms.
+    pub series_resistance_walk: T,
+    /// $\sigma_c$, the random walk of $c$ per sample, in $(\text{A·s})^{-1}$.
+    pub inverse_capacity_walk: T,
+}
+
+impl<T: RealField + Copy> Aging<T> {
+    /// The aging assumptions for [`Cell::nmc_3ah`] in the battery example.
+    ///
+    /// A prior of $R_0 \pm 5$ mΩ and $c \pm 5\%$; random walks of
+    /// $\sigma_R = 10\ \mu\Omega$ and $\sigma_c = 2 \times 10^{-8}\ (\text{A·s})^{-1}$ per 1 s
+    /// sample. Over an hour those let $R_0$ move by 0.6 mΩ and the capacity by about 1.3%, one
+    /// standard deviation: enough to follow a cell that loses 20% of its capacity and gains 50% in
+    /// $R_0$ over a day of cycling.
+    ///
+    /// # Returns
+    ///
+    /// The assumptions.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_battery::Aging;
+    ///
+    /// assert!((Aging::<f32>::nominal().series_resistance_deviation - 0.005).abs() < 1e-9);
+    /// ```
+    pub fn nominal() -> Self {
+        Self {
+            series_resistance_deviation: nalgebra::convert(0.005),
+            inverse_capacity_deviation: nalgebra::convert(0.05 / (3.0 * 3600.0)),
+            series_resistance_walk: nalgebra::convert(1e-5),
+            inverse_capacity_walk: nalgebra::convert(2e-8),
+        }
+    }
+}
+
+// --8<-- [start:aging_process]
+/// The augmented cell's dynamics: the cell's, with $R_0$ and $c = 1/C_{\mathrm{cap}}$ in the
+/// state as slow random walks.
+///
+/// ```math
+/// \begin{aligned}
+/// \text{SoC}_{k+1} &= \text{SoC}_k - \eta\, \Delta t\, c_k\, \tilde I_k, &
+/// V_{1,k+1} &= a V_{1,k} + R_1 (1 - a) \tilde I_k, \\
+/// R_{0,k+1} &= R_{0,k} + w^R_k, &
+/// c_{k+1} &= c_k + w^c_k
+/// \end{aligned}
+/// ```
+///
+/// $c$ rather than $C_{\mathrm{cap}}$ keeps the SoC update bilinear in $c$ and $\tilde I$ instead
+/// of rational. Given the measured current it is linear in the state, but the current noise now
+/// multiplies $c$, so $Q$ depends on the state:
+///
+/// ```math
+/// F = \begin{bmatrix}
+///   1 & 0 & 0 & -\eta\, \Delta t\, \tilde I_k \\
+///   0 & a & 0 & 0 \\
+///   0 & 0 & 1 & 0 \\
+///   0 & 0 & 0 & 1
+/// \end{bmatrix}, \qquad
+/// Q = \sigma_I^2\, b b^\top + \operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2), \qquad
+/// b = \begin{bmatrix} -\eta\, \Delta t\, c_k \\ R_1 (1 - a) \\ 0 \\ 0 \end{bmatrix}
+/// ```
+///
+/// with $a = e^{-\Delta t / (R_1 C_1)}$ and $Q_0$ the cell model's error on $(\text{SoC}, V_1)$.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::model::GaussianProcess;
+/// use estimate_battery::{Aging, AgingProcess, Cell, Sensors};
+/// use nalgebra::{Vector1, Vector4};
+///
+/// let cell = Cell::<f64>::nmc_3ah()?;
+/// let model = AgingProcess::new(&cell, &Sensors::nominal(), &Aging::nominal())?;
+/// // An hour at 2.4 A empties a 2.4 Ah cell: c = 1 / (2.4 × 3600) A⁻¹s⁻¹.
+/// let mut state = Vector4::new(1.0, 0.0, 0.03, 1.0 / (2.4 * 3600.0));
+/// for _ in 0..3600 {
+///     state = model.transition(&state, &Vector1::new(2.4));
+/// }
+/// assert!(state.x.abs() < 1e-9);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgingProcess<T: RealField> {
+    /// $\eta\, \Delta t$, in seconds.
+    charge_time: T,
+    /// $a = e^{-\Delta t / (R_1 C_1)}$.
+    decay: T,
+    /// $R_1 (1 - a)$, in ohms.
+    polarization_gain: T,
+    /// $\sigma_I$, in amperes.
+    current_deviation: T,
+    /// $\operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2)$.
+    model_error: Matrix4<T>,
+}
+
+impl<T: RealField + Copy> AgingProcess<T> {
+    /// The augmented process for a cell, its sensors and the aging assumptions.
+    ///
+    /// # Arguments
+    ///
+    /// * `cell` - The cell: $R_1$, $C_1$ and $\eta$. Its $R_0$ and capacity are not used, since
+    ///   they are in the state.
+    /// * `sensors` - The sample period, the current noise and $Q_0$.
+    /// * `aging` - The random walks $\sigma_R$ and $\sigma_c$.
+    ///
+    /// # Returns
+    ///
+    /// The process, with the measured current as its one-element input.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if a parameter makes $a$, $R_1 (1 - a)$ or $Q$ non-finite, such
+    /// as a zero $R_1 C_1$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_battery::{Aging, AgingProcess, Cell, Sensors};
+    ///
+    /// let cell = Cell { polarization_capacitance: f64::NAN, ..Cell::nmc_3ah()? };
+    /// let model = AgingProcess::new(&cell, &Sensors::nominal(), &Aging::nominal());
+    /// assert_eq!(model.err(), Some(FilterError::NonFinite));
+    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// ```
+    pub fn new(cell: &Cell<T>, sensors: &Sensors<T>, aging: &Aging<T>) -> Result<Self, FilterError> {
+        let decay = (-sensors.time_step / (cell.polarization_resistance * cell.polarization_capacitance)).exp();
+        let mut model_error = Matrix4::zeros();
+        model_error.fixed_view_mut::<2, 2>(0, 0).copy_from(&sensors.model_error);
+        model_error.m33 = aging.series_resistance_walk * aging.series_resistance_walk;
+        model_error.m44 = aging.inverse_capacity_walk * aging.inverse_capacity_walk;
+        let model = Self {
+            charge_time: cell.coulombic_efficiency * sensors.time_step,
+            decay,
+            polarization_gain: cell.polarization_resistance * (T::one() - decay),
+            current_deviation: sensors.current_deviation,
+            model_error,
+        };
+        let parameters = [
+            model.charge_time,
+            model.decay,
+            model.polarization_gain,
+            model.current_deviation,
+        ];
+        if parameters.iter().chain(model_error.iter()).all(T::is_finite) {
+            Ok(model)
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+}
+
+impl<T: RealField + Copy> ProcessModel<Vector4<T>> for AgingProcess<T> {
+    type Input = Vector1<T>;
+}
+
+impl<T: RealField + Copy> GaussianProcess<Vector4<T>> for AgingProcess<T> {
+    /// $f(x, \tilde I) = (\text{SoC} - \eta\, \Delta t\, c\, \tilde I,\ a V_1 + R_1 (1 - a) \tilde I,\ R_0,\ c)$.
+    fn transition(&self, state: &Vector4<T>, current: &Vector1<T>) -> Vector4<T> {
+        let (soc, polarization, series_resistance, inverse_capacity) = (state.x, state.y, state.z, state.w);
+        Vector4::new(
+            soc - self.charge_time * inverse_capacity * current.x,
+            self.decay * polarization + self.polarization_gain * current.x,
+            series_resistance,
+            inverse_capacity,
+        )
+    }
+
+    /// $Q = \sigma_I^2\, b b^\top + \operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2)$, with $b$ at
+    /// the state's $c$.
+    fn process_noise(&self, state: &Vector4<T>, _current: &Vector1<T>) -> Matrix4<T> {
+        let input = Vector4::new(
+            -self.charge_time * state.w,
+            self.polarization_gain,
+            T::zero(),
+            T::zero(),
+        );
+        input * input.transpose() * (self.current_deviation * self.current_deviation) + self.model_error
+    }
+}
+
+impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
+    /// $F$: the identity, with $a$ for $V_1$ and $-\eta\, \Delta t\, \tilde I$ coupling $c$ into
+    /// the SoC.
+    fn transition_jacobian(&self, _state: &Vector4<T>, current: &Vector1<T>) -> Result<Matrix4<T>, FilterError> {
+        let mut jacobian = Matrix4::identity();
+        jacobian.m14 = -self.charge_time * current.x;
+        jacobian.m22 = self.decay;
+        Ok(jacobian)
+    }
+}
+// --8<-- [end:aging_process]
+
+// --8<-- [start:aging_voltage]
+/// The terminal voltage of the augmented cell, with $R_0$ taken from the state.
+///
+/// ```math
+/// h(x) = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I, \qquad
+/// H = \begin{bmatrix} \operatorname{OCV}'(\text{SoC}) & -1 & -\tilde I & 0 \end{bmatrix}, \qquad
+/// R = \sigma_V^2 + R_0^2 \sigma_I^2
+/// ```
+///
+/// $R_0$ is observable through $-\tilde I$ in $H$, best when the current steps, since $V_1$
+/// cannot follow a step and the OCV barely moves in one sample. $c$ does not enter $h$ at all: it
+/// is seen only through the SoC it predicts, over excursions long enough for the OCV to change.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::model::GaussianMeasurement;
+/// use estimate_battery::{AgingVoltage, Cell, Sensors};
+/// use nalgebra::Vector4;
+///
+/// let cell = Cell::<f64>::nmc_3ah()?;
+/// let sensors = Sensors::nominal();
+/// let sensor = AgingVoltage { cell: &cell, sensors: &sensors, current: 2.0 };
+/// // Full, polarized by 10 mV, at 2 A through an aged 45 mΩ: 4.18 - 0.01 - 0.09.
+/// let voltage = sensor.observe(&Vector4::new(1.0, 0.01, 0.045, 1.0 / 10_800.0));
+/// assert!((voltage.x - 4.08).abs() < 1e-9);
+/// # Ok::<(), estimate_battery::OcvError>(())
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct AgingVoltage<'a, T: RealField> {
+    /// The cell, for its OCV curve. Its $R_0$ is not used, since it is in the state.
+    pub cell: &'a Cell<T>,
+    /// The sensors' noise.
+    pub sensors: &'a Sensors<T>,
+    /// The measured current $\tilde I$ at the same instant, in amperes, positive on discharge.
+    pub current: T,
+}
+
+impl<T: RealField + Copy> MeasurementModel<Vector4<T>> for AgingVoltage<'_, T> {
+    type Z = Vector1<T>;
+}
+
+impl<T: RealField + Copy> GaussianMeasurement<Vector4<T>> for AgingVoltage<'_, T> {
+    /// $h(x) = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I$.
+    fn observe(&self, state: &Vector4<T>) -> Vector1<T> {
+        let (soc, polarization, series_resistance) = (state.x, state.y, state.z);
+        Vector1::new(self.cell.ocv.voltage(soc) - polarization - series_resistance * self.current)
+    }
+
+    /// $R = \sigma_V^2 + R_0^2 \sigma_I^2$, at the state's $R_0$.
+    fn measurement_noise(&self, state: &Vector4<T>) -> Matrix1<T> {
+        let current_part = state.z * self.sensors.current_deviation;
+        Matrix1::new(self.sensors.voltage_deviation * self.sensors.voltage_deviation + current_part * current_part)
+    }
+}
+
+impl<T: RealField + Copy> LinearizeMeasurement<Vector4<T>> for AgingVoltage<'_, T> {
+    /// $H = [\operatorname{OCV}'(\text{SoC}) \quad -1 \quad -\tilde I \quad 0]$.
+    fn observation_jacobian(&self, state: &Vector4<T>) -> Result<Matrix1x4<T>, FilterError> {
+        Ok(Matrix1x4::new(
+            self.cell.ocv.slope(state.x),
+            -T::one(),
+            -self.current,
+            T::zero(),
+        ))
+    }
+}
+// --8<-- [end:aging_voltage]
+
+/// One sample's estimate from the augmented filter.
+///
+/// # Examples
+///
+/// ```
+/// use estimate_battery::AgingEstimate;
+/// use nalgebra::Matrix4;
+///
+/// let estimate = AgingEstimate {
+///     soc: 0.5_f64,
+///     polarization: 0.0,
+///     series_resistance: 0.03,
+///     inverse_capacity: 1.0 / 10_800.0,
+///     covariance: Matrix4::from_diagonal(&[1e-4, 1e-6, 1e-6, 1e-12].into()),
+///     nis: 1.0,
+/// };
+/// assert!((estimate.capacity() - 10_800.0).abs() < 1e-6);
+/// assert!((estimate.soc_deviation() - 0.01).abs() < 1e-12);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgingEstimate<T: RealField> {
+    /// The state of charge.
+    pub soc: T,
+    /// The polarization voltage $V_1$, in volts.
+    pub polarization: T,
+    /// The series resistance $R_0$, in ohms.
+    pub series_resistance: T,
+    /// The inverse capacity $c = 1/C_{\mathrm{cap}}$, in $(\text{A·s})^{-1}$.
+    pub inverse_capacity: T,
+    /// The covariance of $(\text{SoC}, V_1, R_0, c)$.
+    pub covariance: Matrix4<T>,
+    /// The voltage innovation's NIS.
+    pub nis: T,
+}
+
+impl<T: RealField + Copy> AgingEstimate<T> {
+    /// The SoC standard deviation, $\sqrt{P_{11}}$.
+    ///
+    /// # Returns
+    ///
+    /// $\sigma_{\text{SoC}}$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_battery::AgingEstimate;
+    /// use nalgebra::Matrix4;
+    ///
+    /// let covariance = Matrix4::from_diagonal(&[0.04_f64, 0.0, 0.0, 0.0].into());
+    /// let estimate = AgingEstimate { soc: 0.5, polarization: 0.0, series_resistance: 0.03, inverse_capacity: 1e-4, covariance, nis: 1.0 };
+    /// assert!((estimate.soc_deviation() - 0.2).abs() < 1e-12);
+    /// ```
+    pub fn soc_deviation(&self) -> T {
+        self.covariance.m11.sqrt()
+    }
+
+    /// The $R_0$ standard deviation, $\sqrt{P_{33}}$.
+    ///
+    /// # Returns
+    ///
+    /// $\sigma_{R_0}$, in ohms.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_battery::AgingEstimate;
+    /// use nalgebra::Matrix4;
+    ///
+    /// let covariance = Matrix4::from_diagonal(&[0.0_f64, 0.0, 1e-6, 0.0].into());
+    /// let estimate = AgingEstimate { soc: 0.5, polarization: 0.0, series_resistance: 0.03, inverse_capacity: 1e-4, covariance, nis: 1.0 };
+    /// assert!((estimate.series_resistance_deviation() - 1e-3).abs() < 1e-12);
+    /// ```
+    pub fn series_resistance_deviation(&self) -> T {
+        self.covariance.m33.sqrt()
+    }
+
+    /// The capacity $C_{\mathrm{cap}} = 1/c$.
+    ///
+    /// # Returns
+    ///
+    /// $1/c$, in ampere-seconds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_battery::AgingEstimate;
+    /// use nalgebra::Matrix4;
+    ///
+    /// let estimate = AgingEstimate { soc: 0.5_f64, polarization: 0.0, series_resistance: 0.03, inverse_capacity: 1.0 / 8640.0, covariance: Matrix4::zeros(), nis: 1.0 };
+    /// // 8640 A·s is 2.4 Ah.
+    /// assert!((estimate.capacity() / 3600.0 - 2.4).abs() < 1e-12);
+    /// ```
+    pub fn capacity(&self) -> T {
+        T::one() / self.inverse_capacity
+    }
+
+    /// The capacity's standard deviation to first order, $\sqrt{P_{44}} / c^2$.
+    ///
+    /// # Returns
+    ///
+    /// $\sigma_C$, in ampere-seconds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_battery::AgingEstimate;
+    /// use nalgebra::Matrix4;
+    ///
+    /// // c = 1e-4 ± 1e-6, a 1% deviation, so C = 10,000 ± 100 A·s.
+    /// let covariance = Matrix4::from_diagonal(&[0.0_f64, 0.0, 0.0, 1e-12].into());
+    /// let estimate = AgingEstimate { soc: 0.5, polarization: 0.0, series_resistance: 0.03, inverse_capacity: 1e-4, covariance, nis: 1.0 };
+    /// assert!((estimate.capacity_deviation() - 100.0).abs() < 1e-6);
+    /// ```
+    pub fn capacity_deviation(&self) -> T {
+        self.covariance.m44.sqrt() / (self.inverse_capacity * self.inverse_capacity)
+    }
+}
+
+// --8<-- [start:aging_estimator]
+/// The augmented estimator: SoC, $V_1$, $R_0$ and $c = 1/C_{\mathrm{cap}}$, stepped once per
+/// sample.
+///
+/// The same loop as [`SocEstimator`] on $x = (\text{SoC}, V_1, R_0, c)$, with [`AgingProcess`]
+/// and [`AgingVoltage`]. The filter `F` is the EKF unless chosen otherwise; it allocates nothing,
+/// with `Const<4>` dimensions, and returns a `Result` from every step.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::gaussian::Ukf;
+/// use estimate_battery::{Aging, AgingEstimator, Cell, Sensors};
+///
+/// // A cell whose R0 has grown from 30 to 40 mΩ, pulsed between rest and 3 A.
+/// let cell = Cell::<f32>::nmc_3ah()?;
+/// let mut estimator = AgingEstimator::<f32, Ukf<_>>::new(cell.clone(), &Sensors::nominal(), &Aging::nominal(), 0.8, 0.01)?;
+/// let mut soc = 0.8_f32;
+/// let mut estimate = None;
+/// for second in 0..600 {
+///     let current = if second % 20 < 10 { 3.0 } else { 0.0 };
+///     let voltage = cell.ocv.voltage(soc) - 0.040 * current;
+///     estimate = Some(estimator.step(current, voltage)?);
+///     soc -= current / cell.capacity;
+/// }
+/// let estimate = estimate.ok_or(estimate::FilterError::Degenerate)?;
+/// assert!((estimate.series_resistance - 0.040).abs() < 0.002);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct AgingEstimator<T: RealField, F = Ekf<Vector4<T>>> {
+    /// The cell, for its OCV curve.
+    cell: Cell<T>,
+    /// The sensors.
+    sensors: Sensors<T>,
+    /// The augmented process.
+    process: AgingProcess<T>,
+    /// The filter on $(\text{SoC}, V_1, R_0, c)$.
+    filter: F,
+}
+
+impl<T, F> AgingEstimator<T, F>
+where
+    T: RealField + Copy,
+    F: GaussianFilter<Vector4<T>>
+        + Predict<AgingProcess<T>>
+        + for<'a> Update<AgingVoltage<'a, T>, Report = GaussianReport<T, U1>>,
+{
+    /// A filter at an initial SoC guess and the cell's datasheet $R_0$ and capacity, with the cell
+    /// rested ($V_1 = 0 \pm 2$ mV).
+    ///
+    /// # Arguments
+    ///
+    /// * `cell` - The cell, as its datasheet gives it: $R_0$ and $1 / C_{\mathrm{cap}}$ are the
+    ///   prior means of the parameters.
+    /// * `sensors` - The sample period and the sensors' noise.
+    /// * `aging` - The parameters' prior deviations and random walks.
+    /// * `soc` - The initial SoC guess.
+    /// * `soc_deviation` - Its standard deviation.
+    ///
+    /// # Returns
+    ///
+    /// The estimator, before its first sample.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if a cell or aging parameter, `soc` or `soc_deviation` is not
+    /// finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_battery::{Aging, AgingEstimator, Cell, Sensors};
+    ///
+    /// let cell = Cell::<f64>::nmc_3ah()?;
+    /// let unknown = AgingEstimator::<f64>::new(cell, &Sensors::nominal(), &Aging::nominal(), f64::NAN, 0.1);
+    /// assert_eq!(unknown.err(), Some(estimate::FilterError::NonFinite));
+    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// ```
+    pub fn new(
+        cell: Cell<T>,
+        sensors: &Sensors<T>,
+        aging: &Aging<T>,
+        soc: T,
+        soc_deviation: T,
+    ) -> Result<Self, FilterError> {
+        let polarization_deviation: T = nalgebra::convert(RESTED_POLARIZATION_DEVIATION);
+        let deviations = Vector4::new(
+            soc_deviation,
+            polarization_deviation,
+            aging.series_resistance_deviation,
+            aging.inverse_capacity_deviation,
+        );
+        let mean = Vector4::new(soc, T::zero(), cell.series_resistance, T::one() / cell.capacity);
+        let covariance = Matrix4::from_diagonal(&deviations.component_mul(&deviations));
+        Ok(Self {
+            process: AgingProcess::new(&cell, sensors, aging)?,
+            filter: F::from_prior(mean, Dense::new(covariance)?)?,
+            cell,
+            sensors: *sensors,
+        })
+    }
+
+    /// Takes one sample: updates on the voltage, then predicts to the next sample.
+    ///
+    /// # Arguments
+    ///
+    /// * `current` - The measured current $\tilde I_k$, in amperes, positive on discharge.
+    /// * `voltage` - The measured terminal voltage $z_k$, in volts.
+    ///
+    /// # Returns
+    ///
+    /// The estimate at this sample, after the update.
+    ///
+    /// # Errors
+    ///
+    /// A [`FilterError`] from the update or the prediction, such as
+    /// [`FilterError::NonFinite`] for a NaN reading. The filter is then unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_battery::{Aging, AgingEstimator, Cell, Sensors};
+    ///
+    /// let cell = Cell::<f64>::nmc_3ah()?;
+    /// let mut estimator = AgingEstimator::<f64>::new(cell, &Sensors::nominal(), &Aging::nominal(), 0.5, 0.1)?;
+    /// assert_eq!(estimator.step(f64::INFINITY, 3.7).err(), Some(FilterError::NonFinite));
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn step(&mut self, current: T, voltage: T) -> Result<AgingEstimate<T>, FilterError> {
+        let sensor = AgingVoltage {
+            cell: &self.cell,
+            sensors: &self.sensors,
+            current,
+        };
+        let mut filter = self.filter.clone();
+        let report = filter.update(&sensor, &Vector1::new(voltage))?;
+        let mean = *filter.belief().mean();
+        let estimate = AgingEstimate {
+            soc: mean.x,
+            polarization: mean.y,
+            series_resistance: mean.z,
+            inverse_capacity: mean.w,
+            covariance: filter.belief().covariance().dense(),
+            nis: report.nis(),
+        };
+        filter.predict(&self.process, &Vector1::new(current))?;
+        self.filter = filter;
+        Ok(estimate)
+    }
+}
+// --8<-- [end:aging_estimator]
 
 /// The bytes of one [`Sample`] in a recording: three little-endian `f32`.
 pub const SAMPLE_BYTES: usize = 12;
