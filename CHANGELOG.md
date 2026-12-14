@@ -19,6 +19,17 @@ minor version bump (0.x) may contain breaking changes.
   horizon's output predictor stops being good enough.
 - `figure::Corner` and `Figure::legend` in `estimate-examples`, to move a figure's legend out of
   the way of the data.
+- `fusion::Rollback::update_batch`: fuses several measurements, in any order and each stamped at
+  the current time or earlier, with one rollback to the oldest stamp and one replay, instead of
+  one per measurement. The filter and history end exactly as `update` one at a time in order of
+  time would leave them, and on any error none of the batch is fused. No allocation.
+
+### Changed
+
+- `fusion::Rollback` keeps a filter snapshot only for stored predicts, not for updates, which
+  never needed one: a late measurement always restarts at a predict. An update no longer clones
+  the filter, a replay clones it once per predict instead of once per step, and a filter that
+  keeps its data on the heap (`ParticleVec`) holds heap memory for the stored predicts alone.
 
 ## [0.3.0] - 2026-12-14
 

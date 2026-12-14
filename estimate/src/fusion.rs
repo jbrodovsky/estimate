@@ -223,19 +223,23 @@ pub trait Models<F> {
     fn update(&self, filter: &mut F, measurement: &Self::Measurement) -> Result<(), FilterError>;
 }
 
-/// One stored step: a predict with its input, or an update with its measurement.
+/// One stored step: a predict with its input and the filter just before it, or an update with its
+/// measurement.
+///
+/// Only predicts keep a snapshot. A late measurement restarts from the first step after its time,
+/// and that is always a predict: an update shares its time with the step before it, or, as the
+/// oldest entry, with the horizon, so it never comes first after a time a measurement can carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Step<I, Z> {
-    Predict(I),
+enum Step<F, I, Z> {
+    Predict { input: I, before: F },
     Update(Z),
 }
 
-/// A step, the time the filter reached with it, and the filter just before it.
+/// A step and the time the filter reached with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry<F, I, Z, Time> {
     time: Time,
-    step: Step<I, Z>,
-    before: F,
+    step: Step<F, I, Z>,
 }
 
 /// The ring of stored steps.
@@ -244,7 +248,7 @@ type History<F, M, Time, const N: usize> =
 
 /// Rollback for delayed and out-of-sequence measurements around any filter.
 ///
-/// It keeps the last `N` steps, each with a snapshot (a clone) of the filter before it. A
+/// It keeps the last `N` steps, and a snapshot (a clone) of the filter before each predict. A
 /// measurement stamped $t_z$, older than the latest step, is fused exactly:
 ///
 /// 1. restore the snapshot just after the last step at or before $t_z$;
@@ -253,6 +257,8 @@ type History<F, M, Time, const N: usize> =
 /// 4. store the new snapshots and the measurement, so a later late measurement sees it.
 ///
 /// The result is the belief the filter would have had if every measurement had arrived on time.
+/// [`update_batch`](Self::update_batch) fuses several late measurements with one restore and one
+/// replay, from the oldest.
 ///
 /// - **Horizon.** The ring holds `N` steps; the oldest falls off when it is full. The
 ///   [`horizon`](Self::horizon) is the time of the oldest state still restorable. A measurement
@@ -261,10 +267,12 @@ type History<F, M, Time, const N: usize> =
 /// - **Errors.** On `Err` (including one from the inner filter during replay) the filter, the
 ///   history and the time are unchanged. Undoing a failed replay recomputes the old snapshots,
 ///   which is why [`Models`] must be deterministic.
-/// - **Cost.** Memory is `N` clones of the filter plus the stored inputs and measurements, with no
-///   allocation (it builds without `alloc`). A late measurement costs one replay of the steps after
-///   it. For a large filter (particles) or a long delay, the delayed-horizon estimator is the
-///   cheaper, approximate alternative.
+/// - **Cost.** Memory is `N` slots, each large enough for a clone of the filter, plus the stored
+///   inputs and measurements, with no allocation (it builds without `alloc`). Only predicts hold a
+///   clone, so a filter that keeps its data on the heap (`ParticleVec`) uses heap memory for the
+///   stored predicts alone. A late measurement costs one replay of the steps after it, and a batch
+///   one replay from its oldest stamp. For a large filter (particles) or a long delay, the
+///   delayed-horizon estimator is the cheaper, approximate alternative.
 ///
 /// `Rollback` is a [`Filter`] (its belief is the inner filter's) and an [`Estimate`] when the
 /// inner filter is. Its `predict` and `update` take a time, so it does not implement
@@ -398,8 +406,7 @@ where
         self.models.predict(&mut self.filter, &input)?;
         self.push(Entry {
             time,
-            step: Step::Predict(input),
-            before,
+            step: Step::Predict { input, before },
         });
         self.time = time;
         Ok(())
@@ -408,7 +415,8 @@ where
     /// Updates the filter with a measurement stamped at the current time or earlier.
     ///
     /// At the current time it is an ordinary update. Earlier, the filter is rolled back to
-    /// `time`, updated, and every later stored step replayed.
+    /// `time`, updated, and every later stored step replayed. For several late measurements at
+    /// once, [`update_batch`](Self::update_batch) rolls back and replays once for all of them.
     ///
     /// # Arguments
     ///
@@ -456,31 +464,132 @@ where
     /// ```
     pub fn update(&mut self, measurement: M::Measurement, time: Time) -> Result<(), FilterError> {
         if time.partial_cmp(&self.time) == Some(Ordering::Equal) {
-            let before = self.filter.clone();
             self.models.update(&mut self.filter, &measurement)?;
             self.push(Entry {
                 time,
                 step: Step::Update(measurement),
-                before,
             });
             return Ok(());
         }
-        if time.partial_cmp(&self.horizon) == Some(Ordering::Less) {
-            return Err(FilterError::OutsideHorizon);
+        let position = self.position(time)?;
+        let late = [(measurement, time)];
+        self.replay(position, &late)?;
+        let [(measurement, time)] = late;
+        self.insert(
+            position,
+            Entry {
+                time,
+                step: Step::Update(measurement),
+            },
+        );
+        Ok(())
+    }
+
+    /// Updates the filter with several measurements, rolling back and replaying once.
+    ///
+    /// Each measurement is stamped at the current time or earlier. The filter is rolled back to
+    /// the oldest stamp, and the replay applies each measurement as it passes the measurement's
+    /// time: after every stored step at or before that time, in order of time, and in the order
+    /// given among equal times. The filter and the history end up as if
+    /// [`update`](Self::update) had been called for each measurement in that order, which costs
+    /// one replay per measurement instead of one in all.
+    ///
+    /// Every stamp is checked against the history as it is before the batch. One call at a time
+    /// in another order can reject a stamp that the batch accepts: once the history is full,
+    /// each measurement stored drops the oldest step, which can move the horizon past a stamp
+    /// still waiting.
+    ///
+    /// Ordering $k$ measurements costs $O(k^2)$ time comparisons, and storing them $O(kN)$ moves
+    /// of history entries, next to one replay of the filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `measurements` - `(measurement, time)` pairs in any order, each stamped as for
+    ///   [`update`](Self::update). The measurements are cloned into the history.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the filter includes every measurement; an empty batch changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The error [`update`](Self::update) would return for the first measurement, in the order
+    /// given, whose time is out of reach: [`FilterError::OutsideHorizon`] or
+    /// [`FilterError::UnalignedTime`]. Otherwise, whatever the inner filter returns for any
+    /// measurement or replayed step. None of the batch is fused then: the filter, history and time
+    /// are unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::fusion::{Models, Rollback};
+    /// /// Sums predicts' inputs, and multiplies by each measurement.
+    /// #[derive(Clone, Debug, PartialEq)]
+    /// struct Arithmetic;
+    /// impl Models<i64> for Arithmetic {
+    ///     type Input = i64;
+    ///     type Measurement = i64;
+    ///     fn predict(&self, value: &mut i64, input: &i64) -> Result<(), FilterError> {
+    ///         *value = value.saturating_add(*input);
+    ///         Ok(())
+    ///     }
+    ///     fn update(&self, value: &mut i64, factor: &i64) -> Result<(), FilterError> {
+    ///         *value = value.saturating_mul(*factor);
+    ///         Ok(())
+    ///     }
+    /// }
+    /// let mut batch = Rollback::<_, _, u8, 8>::new(0, Arithmetic, 0);
+    /// for time in 1..=3 {
+    ///     batch.predict(1, time)?;
+    /// }
+    /// let mut one_at_a_time = batch.clone();
+    ///
+    /// // Factors stamped t = 2, 1 and 3 arrive together at t = 3.
+    /// let late = [(10, 2), (3, 1), (2, 3)];
+    /// batch.update_batch(&late)?;
+    /// assert_eq!(*batch.filter(), 82); // ((0 + 1) · 3 + 1) · 10 + 1, then · 2
+    ///
+    /// // The same as three updates, which would roll back twice.
+    /// for (factor, time) in late {
+    ///     one_at_a_time.update(factor, time)?;
+    /// }
+    /// assert_eq!(batch, one_at_a_time);
+    ///
+    /// // A batch with any measurement out of reach fuses none of them.
+    /// assert_eq!(batch.update_batch(&[(5, 2), (5, 4)]), Err(FilterError::UnalignedTime));
+    /// assert_eq!(*batch.filter(), 82);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn update_batch(&mut self, measurements: &[(M::Measurement, Time)]) -> Result<(), FilterError>
+    where
+        M::Measurement: Clone,
+    {
+        // Check every stamp before fusing any; the replay starts at the oldest.
+        let mut position = self.history.len();
+        for (_, time) in measurements {
+            position = position.min(self.position(*time)?);
         }
-        let aligned = time.partial_cmp(&self.horizon) == Some(Ordering::Equal)
-            || self
-                .entries()
-                .any(|entry| time.partial_cmp(&entry.time) == Some(Ordering::Equal));
-        if !aligned {
-            return Err(FilterError::UnalignedTime);
+        let Some(first) = next_in_time_order(measurements, None) else {
+            return Ok(());
+        };
+        self.replay(position, measurements)?;
+        // Store them in the order the replay applied them, each after every step at or before its
+        // time, as `update` would one at a time.
+        let mut next = Some(first);
+        while let Some(index) = next {
+            if let Some((measurement, time)) = measurements.get(index) {
+                self.insert(
+                    self.steps_until(*time),
+                    Entry {
+                        time: *time,
+                        step: Step::Update(measurement.clone()),
+                    },
+                );
+            }
+            next = next_in_time_order(measurements, Some(index));
         }
-        // The measurement goes after every stored step at or before its time.
-        let position = self
-            .entries()
-            .take_while(|entry| matches!(entry.time.partial_cmp(&time), Some(Ordering::Less | Ordering::Equal)))
-            .count();
-        self.replay(position, measurement, time)
+        Ok(())
     }
 
     /// The inner filter, at [`time`](Self::time).
@@ -656,46 +765,95 @@ where
         }
     }
 
-    /// Applies a measurement at `position` in the history and replays every later step.
-    fn replay(&mut self, position: usize, measurement: M::Measurement, time: Time) -> Result<(), FilterError> {
-        let Some(origin) = self.history.get(position).map(|entry| entry.before.clone()) else {
-            // Not reachable: a time before the current one has a stored step after it.
-            return Err(FilterError::UnalignedTime);
-        };
-        let mut filter = origin.clone();
-        self.models.update(&mut filter, &measurement)?;
-        for index in position..self.history.len() {
-            let Some(entry) = self.history.get_mut(index) else {
-                continue;
-            };
-            entry.before = filter.clone();
-            if let Err(error) = apply(&self.models, &mut filter, &entry.step) {
-                self.restore(position, index, origin);
-                return Err(error);
+    /// Where a measurement stamped `time` goes in the history, after checking that it is in
+    /// reach: the current time, the horizon, or the time of a stored step.
+    fn position(&self, time: Time) -> Result<usize, FilterError> {
+        if time.partial_cmp(&self.time) != Some(Ordering::Equal) {
+            if time.partial_cmp(&self.horizon) == Some(Ordering::Less) {
+                return Err(FilterError::OutsideHorizon);
+            }
+            let aligned = time.partial_cmp(&self.horizon) == Some(Ordering::Equal)
+                || self
+                    .entries()
+                    .any(|entry| time.partial_cmp(&entry.time) == Some(Ordering::Equal));
+            if !aligned {
+                return Err(FilterError::UnalignedTime);
             }
         }
+        Ok(self.steps_until(time))
+    }
+
+    /// The number of stored steps at or before `time`: a measurement stamped `time` goes after
+    /// them.
+    fn steps_until(&self, time: Time) -> usize {
+        self.entries()
+            .take_while(|entry| matches!(entry.time.partial_cmp(&time), Some(Ordering::Less | Ordering::Equal)))
+            .count()
+    }
+
+    /// Restores the filter before the step at `position`, replays every later step and applies
+    /// `batch` on the way, each measurement once the replay has passed every step at or before
+    /// its time (in [`next_in_time_order`]). The new snapshots replace the old ones, and the
+    /// result becomes the filter; the measurements are left for the caller to store. On `Err`
+    /// everything is unchanged.
+    fn replay(&mut self, position: usize, batch: &[(M::Measurement, Time)]) -> Result<(), FilterError> {
+        let origin = match self.history.get(position).map(|entry| &entry.step) {
+            Some(Step::Predict { before, .. }) => before.clone(),
+            // Not reachable: an update shares its time with the step before it (see `Step`).
+            Some(Step::Update(_)) => return Err(FilterError::UnalignedTime),
+            // Every measurement is at the current time, so there is nothing to replay.
+            None => self.filter.clone(),
+        };
+        let mut filter = origin.clone();
+        let mut next = next_in_time_order(batch, None);
+        // On a failure: the end of the entries whose snapshots were overwritten, and the error.
+        let mut failure = None;
+        'replay: for index in position..=self.history.len() {
+            // Past the last step, every measurement left is due.
+            let step_time = self.history.get(index).map(|entry| entry.time);
+            while let Some((current, (measurement, time))) =
+                next.and_then(|current| Some((current, batch.get(current)?)))
+            {
+                if step_time.is_some_and(|step_time| time.partial_cmp(&step_time) != Some(Ordering::Less)) {
+                    break;
+                }
+                if let Err(error) = self.models.update(&mut filter, measurement) {
+                    failure = Some((index, error));
+                    break 'replay;
+                }
+                next = next_in_time_order(batch, Some(current));
+            }
+            let Some(entry) = self.history.get_mut(index) else {
+                break;
+            };
+            if let Step::Predict { before, .. } = &mut entry.step {
+                *before = filter.clone();
+            }
+            if let Err(error) = apply(&self.models, &mut filter, &entry.step) {
+                failure = Some((index.saturating_add(1), error));
+                break;
+            }
+        }
+        if let Some((end, error)) = failure {
+            self.restore(position, end, origin);
+            return Err(error);
+        }
         self.filter = filter;
-        self.insert(
-            position,
-            Entry {
-                time,
-                step: Step::Update(measurement),
-                before: origin,
-            },
-        );
         Ok(())
     }
 
-    /// Recomputes the snapshots of entries `first..=last` from the original snapshot at `first`,
-    /// undoing a replay that failed at `last`.
-    fn restore(&mut self, first: usize, last: usize, origin: F) {
+    /// Recomputes the snapshots of entries `first..end` from `origin`, the original snapshot at
+    /// `first`, undoing a replay that failed before reaching `end`.
+    fn restore(&mut self, first: usize, end: usize, origin: F) {
         let mut filter = origin;
-        for index in first..=last {
+        for index in first..end {
             let Some(entry) = self.history.get_mut(index) else {
                 continue;
             };
-            entry.before = filter.clone();
-            if index < last {
+            if let Step::Predict { before, .. } = &mut entry.step {
+                *before = filter.clone();
+            }
+            if index.saturating_add(1) < end {
                 // These steps succeeded on this same filter before; `Models` is deterministic.
                 let _ = apply(&self.models, &mut filter, &entry.step);
             }
@@ -730,12 +888,34 @@ where
 fn apply<F, M: Models<F>>(
     models: &M,
     filter: &mut F,
-    step: &Step<M::Input, M::Measurement>,
+    step: &Step<F, M::Input, M::Measurement>,
 ) -> Result<(), FilterError> {
     match step {
-        Step::Predict(input) => models.predict(filter, input),
+        Step::Predict { input, .. } => models.predict(filter, input),
         Step::Update(measurement) => models.update(filter, measurement),
     }
+}
+
+/// The index of the measurement in a batch that comes after the one at `previous`, or first for
+/// `None`: in order of time, and in the order given among equal times, as
+/// [`Rollback::update`] would store them one at a time. `None` after the last.
+fn next_in_time_order<Z, Time: PartialOrd>(batch: &[(Z, Time)], previous: Option<usize>) -> Option<usize> {
+    let previous = match previous {
+        Some(index) => Some((index, &batch.get(index)?.1)),
+        None => None,
+    };
+    let mut next: Option<(usize, &Time)> = None;
+    for (index, (_, time)) in batch.iter().enumerate() {
+        let comes_after = previous.is_none_or(|(previous, previous_time)| match time.partial_cmp(previous_time) {
+            Some(Ordering::Greater) => true,
+            Some(Ordering::Equal) => index > previous,
+            _ => false,
+        });
+        if comes_after && next.is_none_or(|(_, next_time)| time.partial_cmp(next_time) == Some(Ordering::Less)) {
+            next = Some((index, time));
+        }
+    }
+    next.map(|(index, _)| index)
 }
 
 /// A fixed-capacity ring buffer: `N` slots, oldest first, no allocation.
@@ -2056,6 +2236,249 @@ mod tests {
         assert_eq!(rollback.models(), &Tracking::new());
         assert_eq!(rollback.time(), 2);
         let _: &Kf<Vector2<f64>> = rollback.filter();
+    }
+
+    // ---- Rollback batches ----
+
+    type Tracker<const N: usize> = Rollback<Kf<Vector2<f64>>, Tracking, u32, N>;
+
+    /// Runs `STEPS` predicts with a position fix every step and a range every other step (two
+    /// readings at one time), each `delay(time)` steps late. Each step's arrivals go to one
+    /// wrapper as a batch, in the order `deliver` puts them, and to the other through `update`,
+    /// in the order `one_at_a_time` puts them. Returns both wrappers.
+    fn batch_and_one_at_a_time<const N: usize>(
+        delay: impl Fn(u32) -> u32,
+        deliver: impl Fn(u32, &mut [(Reading, u32)]),
+        one_at_a_time: impl Fn(&mut [(Reading, u32)]),
+    ) -> (Tracker<N>, Tracker<N>) {
+        let (mean, covariance) = prior();
+        let mut batch = Tracker::<N>::new(Kf::new(mean, covariance).unwrap(), Tracking::new(), 0);
+        let mut single = batch.clone();
+        let mut pending: std::vec::Vec<(u32, Reading, u32)> = std::vec::Vec::new();
+        for time in 1..=STEPS.saturating_add(6) {
+            batch.predict(acceleration(time), time).unwrap();
+            single.predict(acceleration(time), time).unwrap();
+            if time <= STEPS {
+                for reading in readings(time, true) {
+                    pending.push((time.saturating_add(delay(time)), reading, time));
+                }
+            }
+            let mut arriving: std::vec::Vec<(Reading, u32)> = pending
+                .iter()
+                .filter(|(due, _, _)| *due <= time)
+                .map(|(_, reading, stamp)| (reading.clone(), *stamp))
+                .collect();
+            pending.retain(|(due, _, _)| *due > time);
+            deliver(time, &mut arriving);
+            batch.update_batch(&arriving).unwrap();
+            one_at_a_time(&mut arriving);
+            for (reading, stamp) in arriving {
+                single.update(reading, stamp).unwrap();
+            }
+        }
+        assert_eq!(pending.len(), 0);
+        (batch, single)
+    }
+
+    /// Scrambles a delivery: newest stamp first, the whole delivery reversed on odd steps, so two
+    /// readings with one stamp come in both orders.
+    fn scramble(time: u32, arriving: &mut [(Reading, u32)]) {
+        arriving.sort_by_key(|&(_, stamp)| core::cmp::Reverse(stamp));
+        if time % 2 == 1 {
+            arriving.reverse();
+        }
+    }
+
+    /// One at a time in the order of the batch: with room for every step, nothing falls off and
+    /// the two wrappers are identical, snapshots and all, bit for bit.
+    #[test]
+    fn batch_matches_one_at_a_time_in_the_same_order() {
+        for delay in [|_| 0, |time| time % 4, |time| (time * 7) % 5, |time| 6 - time % 7] {
+            let (batch, single) = batch_and_one_at_a_time::<128>(delay, scramble, |_| {});
+            assert!(!batch.is_empty());
+            assert_eq!(batch, single);
+        }
+    }
+
+    /// With a full history steps fall off as measurements go in. A batch matches one at a time in
+    /// order of time (equal stamps in the order of the batch), the order it applies them in.
+    #[test]
+    fn batch_in_a_full_history_matches_one_at_a_time_in_order_of_time() {
+        for delay in [|_| 0, |time| time % 3, |time| (time * 5) % 4] {
+            let (batch, single) =
+                batch_and_one_at_a_time::<12>(delay, scramble, |arriving| arriving.sort_by_key(|&(_, stamp)| stamp));
+            assert_eq!(batch.len(), 12);
+            assert_eq!(batch, single);
+        }
+    }
+
+    /// Two late fixes, one at the horizon, into a full history. One at a time, newest first, the
+    /// first pushes the horizon past the second; the batch checks both first and takes them.
+    #[test]
+    fn batch_takes_stamps_one_at_a_time_would_push_out_of_reach() {
+        let (mean, covariance) = prior();
+        let mut batch = Rollback::<_, _, u32, 2>::new(Kf::new(mean, covariance).unwrap(), Tracking::new(), 0);
+        batch.predict(0.0, 1).unwrap();
+        batch.predict(0.0, 2).unwrap();
+        let mut in_order_of_time = batch.clone();
+        let mut newest_first = batch.clone();
+
+        let late = [(Reading::Position(2.1), 2), (Reading::Position(0.2), 0)];
+        newest_first.update(late[0].0.clone(), 2).unwrap();
+        assert_eq!(newest_first.horizon(), 1);
+        assert_eq!(
+            newest_first.update(late[1].0.clone(), 0),
+            Err(FilterError::OutsideHorizon)
+        );
+
+        batch.update_batch(&late).unwrap();
+        in_order_of_time.update(late[1].0.clone(), 0).unwrap();
+        in_order_of_time.update(late[0].0.clone(), 2).unwrap();
+        assert_eq!((batch.horizon(), batch.len()), (1, 2));
+        assert_eq!(batch, in_order_of_time);
+    }
+
+    /// Every way a batch can fail leaves the wrapper as it was, and a batch's error for a time out
+    /// of reach is `update`'s for the first such measurement in the batch.
+    #[test]
+    fn batch_errors_leave_everything_unchanged() {
+        let mut rollback = short_history();
+        rollback
+            .update(
+                Reading::Gated {
+                    position: 5.5,
+                    limit: 1.0,
+                },
+                5,
+            )
+            .unwrap();
+        let before = rollback.clone();
+        let fix = |time: u32| (Reading::Position(f64::from(time) * 1.1), time);
+
+        // The gated fix went in at t = 5 and pushed the horizon to 3. Times: older than the
+        // horizon, and after the current time (6).
+        assert_eq!(rollback.update(fix(1).0, 1), Err(FilterError::OutsideHorizon));
+        let cases = [
+            ([fix(4), fix(1), fix(6)], FilterError::OutsideHorizon),
+            ([fix(3), fix(7), fix(1)], FilterError::UnalignedTime),
+            ([fix(1), fix(7), fix(3)], FilterError::OutsideHorizon),
+        ];
+        for (batch, error) in cases {
+            assert_eq!(rollback.update_batch(&batch), Err(error));
+            assert_eq!(rollback, before);
+        }
+
+        // A fix that moves the mean far enough fails the stored gated fix on replay.
+        let moved = [fix(6), (Reading::Position(-20.0), 3)];
+        assert_eq!(rollback.update_batch(&moved), Err(FilterError::Gated));
+        assert_eq!(rollback, before);
+
+        // A gated measurement in the batch fails: early, before the stored gated fix, or last, at
+        // the current time.
+        for time in [3, 4, 5, 6] {
+            let gated = (
+                Reading::Gated {
+                    position: 50.0,
+                    limit: 0.5,
+                },
+                time,
+            );
+            assert_eq!(rollback.update_batch(&[fix(3), gated]), Err(FilterError::Gated));
+            assert_eq!(rollback, before);
+        }
+
+        // An empty batch changes nothing, and the wrapper still works.
+        rollback.update_batch(&[]).unwrap();
+        assert_eq!(rollback, before);
+        rollback.update_batch(&[fix(6), fix(3)]).unwrap();
+        assert_eq!(rollback.len(), 4);
+        assert_eq!(rollback.horizon(), 4);
+    }
+
+    /// With no history only the current time is in reach, as for `update`.
+    #[test]
+    fn batch_with_zero_capacity_is_a_plain_filter() {
+        let (mean, covariance) = prior();
+        let mut batch = Rollback::<_, _, u32, 0>::new(Kf::new(mean, covariance).unwrap(), Tracking::new(), 0);
+        batch.predict(0.0, 1).unwrap();
+        let mut single = batch.clone();
+        let readings = [(Reading::Position(1.0), 1), (Reading::Range(1.5), 1)];
+        batch.update_batch(&readings).unwrap();
+        for (reading, time) in readings {
+            single.update(reading, time).unwrap();
+        }
+        assert_eq!(batch, single);
+        assert!(batch.is_empty());
+        batch.predict(0.0, 2).unwrap();
+        assert_eq!(
+            batch.update_batch(&[(Reading::Position(1.0), 1)]),
+            Err(FilterError::OutsideHorizon)
+        );
+    }
+
+    mod batch_properties {
+        use proptest::prelude::*;
+
+        use super::{Kf, Reading, Tracker, Tracking, prior};
+
+        /// A late reading: a range (or a position), its value, and how many steps back it is
+        /// stamped.
+        type LateReading = (bool, f64, u32);
+
+        /// A step: an acceleration, then the late readings that arrive.
+        type Step = (f64, std::vec::Vec<LateReading>);
+
+        /// Up to 30 random steps, with up to 5 readings each, up to 7 steps late.
+        fn steps() -> impl Strategy<Value = std::vec::Vec<Step>> {
+            prop::collection::vec(
+                (
+                    -0.5..0.5_f64,
+                    prop::collection::vec((any::<bool>(), 0.0..20.0_f64, 0..8_u32), 0..6),
+                ),
+                1..30,
+            )
+        }
+
+        /// Feeds the same steps to a batch wrapper and to one fed one at a time in order of time,
+        /// stamping each reading no earlier than the horizon. Every integer time from the horizon
+        /// on is a stored step, so every stamp is in reach.
+        fn check<const N: usize>(steps: std::vec::Vec<Step>) -> Result<(), TestCaseError> {
+            let (mean, covariance) = prior();
+            let mut batch = Tracker::<N>::new(Kf::new(mean, covariance).unwrap(), Tracking::new(), 0);
+            let mut single = batch.clone();
+            for (time, (acceleration, late)) in (1..).zip(steps) {
+                batch.predict(acceleration, time).unwrap();
+                single.predict(acceleration, time).unwrap();
+                let horizon = batch.horizon();
+                let mut arriving: std::vec::Vec<(Reading, u32)> = late
+                    .into_iter()
+                    .map(|(range, value, back)| {
+                        let reading = if range {
+                            Reading::Range(value)
+                        } else {
+                            Reading::Position(value)
+                        };
+                        (reading, time.saturating_sub(back).max(horizon))
+                    })
+                    .collect();
+                prop_assert_eq!(batch.update_batch(&arriving), Ok(()));
+                arriving.sort_by_key(|&(_, stamp)| stamp);
+                for (reading, stamp) in arriving {
+                    prop_assert_eq!(single.update(reading, stamp), Ok(()));
+                }
+                prop_assert_eq!(&batch, &single);
+            }
+            Ok(())
+        }
+
+        proptest! {
+            /// The batch and one at a time agree exactly, with and without steps falling off.
+            #[test]
+            fn batch_matches_one_at_a_time_in_order_of_time(steps in steps()) {
+                check::<5>(steps.clone())?;
+                check::<64>(steps)?;
+            }
+        }
     }
 
     // ---- Delayed horizon ----

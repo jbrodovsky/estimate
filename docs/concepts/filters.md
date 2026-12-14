@@ -37,9 +37,10 @@ which is what you need for gating outliers, tuning noise and comparing models.
 The filter math is discrete-time; time enters only through a model's `Input`. Delayed and
 out-of-sequence measurements are handled by wrappers in `fusion` that work around any filter:
 
-- **Rollback** (`fusion::Rollback`): a fixed-capacity history of (time, step, filter snapshot).
-  On a late measurement, restore the snapshot before it, update, and replay every later predict
-  and update. Exact and general. You describe how to replay once, by implementing
+- **Rollback** (`fusion::Rollback`): a fixed-capacity history of (time, step), with a filter
+  snapshot before each predict. On a late measurement, restore the snapshot before it, update,
+  and replay every later predict and update; `update_batch` does that once for several late
+  measurements. Exact and general. You describe how to replay once, by implementing
   `fusion::Models` for your filter, with an `Input` type and a `Measurement` type (usually an
   enum over your sensors). Time is your own type (integer ticks or `f64` seconds), and a late
   measurement must carry a time the filter actually stepped to.
