@@ -10,6 +10,11 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `UnscentedKalmanFilter::with_covariance_reset` and `UnscentedKalmanFilter::covariance_reset`:
+  the opt-in covariance reset $P \leftarrow G P G^\top$ after each update, the same as
+  `KalmanFilter`'s, off by default. On $SO(3)$ at large initial attitude errors the UKF without
+  it is overconfident and converges in fewer runs than the EKF with it; with it, the UKF matches
+  or beats the EKF (found by the attitude UKF example, #31).
 - Example `navigation_delayed` (#30): GNSS fixes 150–300 ms late, some out of order, handled by
   applying them on arrival, by `fusion::Rollback` and by `fusion::DelayedHorizon` around the
   unchanged navigation EKF, against the EKF given every fix at its time of validity. Once every
