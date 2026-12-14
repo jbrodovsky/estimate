@@ -81,10 +81,16 @@ jobs:
       - name: Compare the requirement with the latest release
         id: compare
         run: |
-          # The requirement `estimate` declares, e.g. "^0.35".
+          # The requirement `estimate` declares, e.g. "^0.35". nalgebra is also a dev-dependency
+          # (with `std`), so take only the normal dependency, whose `kind` is null: a second line
+          # here would be an invalid `$GITHUB_OUTPUT` entry.
           requirement=$(cargo metadata --no-deps --format-version 1 | jq -r '
             .packages[] | select(.name == "estimate")
-            | .dependencies[] | select(.name == "nalgebra") | .req')
+            | .dependencies[] | select(.name == "nalgebra" and .kind == null) | .req')
+          if [ -z "$requirement" ] || [ "$(wc -l <<< "$requirement")" -ne 1 ]; then
+            echo "::error::Expected one normal nalgebra dependency in estimate, found: '$requirement'."
+            exit 1
+          fi
           latest=$(curl -sf -A "${{ github.repository }} semver CI" \
             https://crates.io/api/v1/crates/nalgebra | jq -r '.crate.max_stable_version')
           current=${requirement#^}
