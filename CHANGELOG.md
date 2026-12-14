@@ -17,6 +17,17 @@ minor version bump (0.x) may contain breaking changes.
   own time; applying fixes on arrival lags along the track and is overconfident. Error, runtime
   per epoch and memory for each, and a sweep to 1 s and 3 s delays showing when the delayed
   horizon's output predictor stops being good enough.
+- Example `epidemic_delayed` (#33): case reports by onset day arrive over two weeks, most of them
+  after a report for a later day, and `fusion::Rollback` applies each increment to the unchanged
+  particle filter at its onset day. Against treating the counts so far as complete, fusing only
+  complete days, and a filter given every report on its onset day: once the reports are in,
+  rollback matches that oracle bit for bit, and its nowcast of the last two weeks is close to the
+  oracle's, while the counts so far read growth as decline and complete days lag the intervention.
+  Nowcast error by lag, $\mathcal{R}_t$ by phase, and rollback's runtime and memory. The variant
+  uses Poisson reports, whose increments are independent by delay.
+- `epidemic::ReportingDelay`, `epidemic::Reports`, `epidemic::DelayedReports` and
+  `epidemic::log_poisson` in `estimate-examples`: a discretized gamma reporting delay and the
+  Poisson likelihood of report increments.
 - `figure::Corner` and `Figure::legend` in `estimate-examples`, to move a figure's legend out of
   the way of the data.
 
