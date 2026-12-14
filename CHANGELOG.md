@@ -15,6 +15,13 @@ minor version bump (0.x) may contain breaking changes.
   `KalmanFilter`'s, off by default. On $SO(3)$ at large initial attitude errors the UKF without
   it is overconfident and converges in fewer runs than the EKF with it; with it, the UKF matches
   or beats the EKF (found by the attitude UKF example, #31).
+- Examples `tracking_ukf` and `tracking_eif` (#27). `tracking_ukf` runs a UKF beside the EKF on the
+  v0.1 radar scenario, with the same seed and the same model `impl`s; only the filter type
+  changes. Through the close pass the EKF's mean NEES reaches 232 within 25 m of the radar, and
+  the UKF's stays below 8. `tracking_eif` fuses three radars with the extended information filter
+  from $Y_0 = 0$. It linearizes at a zero-weight guess triangulated from the bearings until $Y$
+  is positive definite, and checks every scan that the summed `InformationContribution`s equal
+  three sequential updates to rounding.
 - Example `navigation_delayed` (#30): GNSS fixes 150–300 ms late, some out of order, handled by
   applying them on arrival, by `fusion::Rollback` and by `fusion::DelayedHorizon` around the
   unchanged navigation EKF, against the EKF given every fix at its time of validity. Once every

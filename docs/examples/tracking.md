@@ -86,8 +86,9 @@ $$
 
 with each $H_j$ evaluated at the linearization point $\bar x$. The filter starts from $Y_0 = 0$:
 no information at all about the target, which the covariance form cannot represent. The EIF still
-needs a linearization point, so $\bar x_0$ is a coarse guess (e.g. triangulated from the first
-bearings) that carries zero weight.
+needs a linearization point, and while $Y$ is singular there is no mean to use, so $\bar x$ is a
+coarse guess triangulated from the bearings that carries zero weight (see
+[below](#three-radars-from-no-prior-the-information-filter)).
 
 ### Maneuvering target (RBPF, stretch)
 
@@ -169,14 +170,17 @@ How the model above maps onto the crate.
 | Range-bearing radar | `estimate_examples::tracking::Radar`, implementing `MeasurementModel` (`type Z`), `GaussianMeasurement` (`observe`, `measurement_noise`) and `LinearizeMeasurement` (analytic `observation_jacobian`) |
 | Bearing wrap-around | `Z` is `RangeBearing`, a (range, `So2`) manifold whose $\boxminus$ wraps the bearing; with a plain `Vector2`, an innovation across $\pm\pi$ is wrong by $2\pi$ |
 | Filter | `gaussian::Kf<Vector4<f64>>`; the same type serves as the EKF for the radar |
+| UKF | `gaussian::Ukf<Vector4<f64>>`, on the same `constant_velocity` and `Radar`; it calls only `GaussianProcess` and `GaussianMeasurement` |
+| Information form, $Y_0 = 0$ | `gaussian::InformationFilter<f64, U4>` from `Information::new(Vector4::zeros(), Matrix4::zeros())` |
+| One radar's $(H_j^\top R_j^{-1} H_j, \dots)$ | `gaussian::InformationContribution::from_measurement(radar, z, linearization_point)`, summed with `combined` and added with `InformationFilter::fuse` |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md) |
 
 ## Code
 
 The example is `estimate-examples/examples/tracking.rs`; the models are in the
 `estimate_examples::tracking` module, so the later tracking examples
-([#27](https://github.com/jbrodovsky/estimate/issues/27),
-[#41](https://github.com/jbrodovsky/estimate/issues/41)) import them unchanged.
+([the UKF and the information filter](#the-ukf-through-the-close-pass), #27, and
+[the RBPF](#maneuvering-target-with-the-rbpf), #41) import them unchanged.
 
 ```sh
 cargo run -p estimate-examples --example tracking -- --figure
@@ -254,8 +258,8 @@ too small. Here $\sigma$ is a few metres, so the bias is negligible at 500 m, bu
 exceeds $\sigma_b = 1°$. The update then pulls the estimate the wrong way with too much
 confidence. The bias scales with $(\sigma / r)^2$, so it depends on the target's agility as well
 as the geometry: in a run with $\tilde q = 0.005$ m²/s³ (a much steadier target) the effect
-vanished. The UKF in [#27](https://github.com/jbrodovsky/estimate/issues/27) propagates the prior
-spread through $h$ instead of linearizing it, and is compared on this scenario.
+vanished. The [UKF below](#the-ukf-through-the-close-pass) propagates the prior spread through
+$h$ instead of linearizing it, on this same data.
 
 ### The bearing across $\pm\pi$
 
@@ -269,6 +273,225 @@ opposite sides of $\pm\pi$. Plain subtraction then reports an innovation of abou
 EKF would read as a wildly wrong measurement. On the manifold the innovation is the short way
 round, a few degrees. Across all runs, the largest bearing innovation within $5°$ of $\pm\pi$ was
 $9.7°$, and the example fails if it ever exceeds $90°$.
+
+## The UKF through the close pass
+
+Issue: [#27](https://github.com/jbrodovsky/estimate/issues/27). The radar scenario
+[above](#scenario), unchanged: the same seed, the same truth and the same radar echoes, with a UKF
+beside the EKF. Both filters use `constant_velocity` and `Radar` exactly as the EKF did. The UKF
+calls only `GaussianProcess` and `GaussianMeasurement`, so the radar's analytic Jacobian goes
+unused.
+
+```sh
+cargo run --release -p estimate-examples --example tracking_ukf -- --figure
+```
+
+The two filters differ only in type. `Ekf<X>` is the `Kf<X>` above under its other name:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_ukf.rs:filters"
+```
+
+and every step makes the same calls on each:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_ukf.rs:step"
+```
+
+The UKF averages its sigma points' predicted measurements on $\mathbb{R} \times SO(2)$ with
+$\boxminus$, so its bearing innovation $z \boxminus \hat z$ wraps across $\pm\pi$ just as the EKF's
+does.
+
+### Results
+
+With the defaults (seed 42, 500 runs, 100 steps), in a release build:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF radar        8.5748   4.562 [3.756, 4.252]  84.0%        2.013 [1.829, 2.179]  94.0%       0.27
+UKF radar        8.5687   3.934 [3.756, 4.252]  93.0%        2.000 [1.829, 2.179]  97.0%       1.90
+```
+
+The EKF row is the one in [Results](#results) above, digit for digit apart from the runtime. The
+example draws its random numbers in the same order as `tracking`, position fixes included, so
+both filters see that example's data. Over a whole run the two are equally accurate, because the
+close pass is a few steps out of a hundred. But the UKF is consistent where the EKF is not: its
+NEES averages 3.93 against 4 and is inside its bounds on 93% of steps, against 84% for the EKF.
+The example fails if the UKF's NEES or NIS is inside its bounds on fewer than 80% of steps.
+
+On a log scale, the EKF's run-averaged NEES leaves its bounds as the targets pass the radar, and
+the UKF's barely moves:
+
+![Run-averaged NEES of the EKF and the UKF, on a log scale, against the 95% bounds](figures/tracking_ukf_nees.svg)
+
+By true range to the radar, over every step of every run:
+
+```text
+  range (m)       samples   EKF NEES  EKF >99%  EKF RMSE   UKF NEES  UKF >99%  UKF RMSE
+      0 to    25       124     231.62     28.2%      4.20       7.71      5.6%      3.28
+     25 to    50       350      11.89      7.1%      4.18       4.48      2.6%      4.05
+     50 to   100      1206       4.79      2.3%      5.30       4.24      1.6%      5.26
+    100 to   200      4447       4.03      0.9%      5.81       4.00      0.8%      5.78
+    200 to   500     17341       3.97      0.8%      6.73       3.97      0.8%      6.73
+    500 to   inf     26532       3.87      1.0%      9.60       3.86      1.0%      9.60
+```
+
+The NEES columns are the mean (4 if consistent) and the share of samples above the 99% quantile
+of $\chi^2_4$ (1% if consistent); the RMSE is of position only, in metres. Beyond 100 m the two
+filters are nearly indistinguishable. Inside 50 m the EKF's mean NEES is 12 to 232, and the UKF's
+stays within a factor of two of 4. The UKF is also more accurate there: 3.3 m of position error
+inside 25 m, against 4.2 m.
+
+![Mean NEES of the EKF and the UKF in 10 m bins of true range, on a log scale](figures/tracking_ukf_range.svg)
+
+**Why.** The EKF evaluates $h$ and $H$ at the prior mean alone. It predicts the bearing *of* the
+mean rather than the mean bearing, and its $S = H P H^\top + R$ counts only the linear part of the
+prior spread. Near the radar both errors grow like $(\sigma / r)^2$, as
+[above](#the-ekf-near-the-radar). The UKF instead sends $2n + 1 = 9$ sigma points through $h$
+itself: the prior mean $\bar x$ and $\bar x \boxplus \pm\sqrt{n + \lambda}\, L_i$ for each column
+$L_i$ of a square root of $P$. The defaults $\alpha = 1$, $\kappa = 0$ give $\lambda = 0$, so the
+points sit two standard deviations out. It takes $\hat z$ and $S$ from their images. The
+predicted bearing then includes the curvature's bias, and $S$ includes the spread the curvature
+adds. The unscented transform is accurate to second order in the prior spread where
+linearization is first order, and here that is the term that matters.
+
+**Where it stops.** Second order is not enough right next to the radar. Inside 25 m the UKF's mean
+NEES is 7.7 and 5.6% of its samples are above the 99% bound. Inside 10 m (18 samples in 500
+runs) its NEES averages about 20, against about 1500 for the EKF. There the sigma points, $2\sigma$
+out with $\sigma$ about 3 m, span tens of degrees of bearing, and for the closest samples they lie
+on both sides of the radar. No Gaussian describes that well; a particle filter would.
+
+**Cost.** The UKF costs about seven times the EKF per step here, 1.9 µs against 0.27 µs. It
+factors $P$, moves nine sigma points through the process and the radar, and averages their
+bearings on $SO(2)$, where the EKF evaluates $F$ and $H$ once each.
+
+## Three radars from no prior: the information filter
+
+Issue: [#27](https://github.com/jbrodovsky/estimate/issues/27). This is the
+[model above](#three-radars-unknown-start-information-filter). Three radars, at
+$s_1 = (-2, 1)$ km, $s_2 = (2, 1)$ km and $s_3 = (0, -1.5)$ km, scan a target once a second. Each is
+the `Radar` above, with the same noise ($\sigma_r = 10$ m, $\sigma_b = 1°$). The target moves with
+the same `constant_velocity` model. It starts near $(-1, 0)$ km heading east at about 20 m/s (with
+standard deviations of 50 m and 2 m/s), but the filter is told none of this: it starts from
+$Y_0 = 0$, $y_0 = 0$. The radars
+stay about 1 km or more from the track, so no close pass muddies the linearization; near a radar
+the EIF would have the EKF's problem above. Monte Carlo: 500 runs of 100 scans, seed 42.
+
+```sh
+cargo run --release -p estimate-examples --example tracking_eif -- --figure
+```
+
+![The three radars, run 0's true track, its EIF estimate and the triangulated guesses](figures/tracking_eif_geometry.svg)
+
+### Code
+
+The models are the v0.1 process and three copies of the v0.1 radar:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_eif.rs:models"
+```
+
+The filter starts from nothing. The covariance form would need $P_0 = \infty$; a large finite
+$P_0$ is the usual stand-in, but that is still a prior, centred on a guess.
+
+```rust
+--8<-- "estimate-examples/examples/tracking_eif.rs:filter"
+```
+
+**The linearization point.** The EIF linearizes each radar at a point $\bar x$, normally the prior
+mean $(Y^-)^{-1} y^-$. For the first two scans there is none. Before the first, $Y^- = 0$. Before
+the second, $Y^-$ holds the first scan's position, predicted through $F$, but nothing about the
+velocity, because a radar sees position only. For those two scans the radars are linearized at a
+coarse guess triangulated from that scan's bearings:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_eif.rs:triangulate"
+```
+
+The guess carries zero weight: it is where $h_j$ and $H_j$ are evaluated, and nothing more. It
+adds nothing to $Y$, and as long as it is close enough for the linearization to hold, the
+estimate does not depend on it. Here it is 61 m off (RMS) at 1 km or more from the radars, close
+enough. It does have to be a real guess, though. While it has no mean, the library's
+`InformationFilter` linearizes at the origin, which is exact for linear models but here about
+1 km from the target. In a modified run that linearized there, the first estimate was about
+150 m off rather than 12 m, and the mean NEES was 38.
+
+**One scan.** Each radar's contribution is computed on its own with
+`InformationContribution::from_measurement`, all at the same $\bar x$, as a node beside each radar
+would compute and send it:
+
+```math
+\Delta Y_j = H_j^\top R_j^{-1} H_j, \qquad
+\Delta y_j = H_j^\top R_j^{-1} \left[ \left(z^{(j)} \boxminus h_j(\bar x)\right) + H_j \bar x \right]
+```
+
+The three are summed with `combined` and fused once:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_eif.rs:scan"
+```
+
+**Scoring.** A mean and a covariance exist only once $Y$ is positive definite, after the second
+scan, so nothing asks for either before then:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_eif.rs:score"
+```
+
+**The sum against sequential updates.** Every scan, the example also applies the three radars one
+at a time, through the ordinary `Update`, to a copy of the filter as it was before the fused
+update, and fails if the two disagree beyond rounding. For that to be the same update, each radar
+is first written as the linear sensor it is at $\bar x$:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_eif.rs:linearized"
+```
+
+The filter's own `update` on each radar in turn is not the same thing. It linearizes each radar at
+the mean the previous one left, so the radars no longer share $\bar x$. The sum rule, and with it
+decentralized fusion, needs every node to linearize at the same point.
+
+### Results
+
+With the defaults (seed 42, 500 runs, 100 scans), in a release build:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EIF 3 radars     7.4580   4.000 [3.756, 4.252]  99.0%       -                                  1.23
+
+Run 0, after each of the first scans (Y starts at 0):
+  scan 1: Y has rank 2; position sd 8.3 m from its position block, velocity information 0.0e0: no mean or covariance yet
+  scan 2: Y has rank 4; position sd 8.3 m, velocity sd 11.8 m/s
+Over every run: the triangulated guesses are 61.2 m off (RMS); the first estimate, after scan 2, is 11.7 m off
+
+largest relative difference between the summed and the sequential updates: 2.8e-16
+largest shift if the filter's own update relinearizes between radars instead: 0.70 m
+```
+
+**The sum equals the sequential updates.** Over every scan of every run, the summed contributions
+and the three sequential updates agree to $2.8 \times 10^{-16}$, relative: a unit or two in the
+last place. The example fails above $10^{-10}$. Had each scan used the filter's own update radar by
+radar instead, the position would have moved by up to 0.70 m. That is small against a 5 m
+standard deviation, but it is not rounding: it is the second-order effect of moving $\bar x$
+between radars.
+
+**Consistent from the first estimate.** The NEES averages 4.000 against 4, inside its 95% bounds on
+99% of the 99 scans that have a covariance (the first has none). `InformationReport` carries the
+log-likelihood rather than the innovation, so there is no NIS column. The example fails if the
+NEES is inside its bounds on fewer than 80% of scans.
+
+![Run-averaged NEES of the EIF against the 95% bounds, from the second scan](figures/tracking_eif_nees.svg)
+
+**From nothing.** After one scan $Y$ has rank 2. Its position block alone gives a standard
+deviation of 8.3 m per axis, while its velocity block is exactly zero: the filter knows where the
+target is and nothing about where it is going. `Information::mean()` returns
+`NotPositiveDefinite` here rather than invent a velocity. The second scan, after a prediction,
+makes $Y$ positive definite, with a velocity standard deviation of 11.8 m/s: two positions 1 s
+apart, each good to about 8 m. Over every run that first estimate is 11.7 m off, RMS, which is
+$\sqrt 2 \times 8.3$ m for two axes, so it is consistent from the start. From there the
+information builds up, faster for the velocity than for the position:
+
+![Run 0's standard deviations of position and velocity, per axis, from the second scan](figures/tracking_eif_deviation.svg)
 
 ## Maneuvering target with the RBPF
 
