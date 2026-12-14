@@ -231,7 +231,7 @@ impl Figure {
     /// let figure = Figure::new("step", "position")
     ///     .line("truth", Color::Black, [(0.0, 0.0), (1.0, 0.5)])
     ///     .legend(Corner::LowerRight);
-    /// # let _ = figure;
+    /// assert!(format!("{figure:?}").contains("legend: LowerRight"));
     /// ```
     #[must_use]
     pub const fn legend(mut self, corner: Corner) -> Self {

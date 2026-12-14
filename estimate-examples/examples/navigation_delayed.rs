@@ -2,12 +2,12 @@
 //! delayed-horizon estimator around the navigation EKF, against the EKF fed every fix at its time
 //! of validity.
 //!
-//! The vehicle drives the v0.1 weave (westward at 5 m/s, crossing ±π every 10 s) with odometry at
-//! 100 Hz and a compass at 10 Hz, both on time. GNSS fixes are stamped at their time of validity
-//! $t_s$, at 10 Hz, but reach the filter $\tau \sim \mathcal{U}(150, 300)$ ms later, at the next
-//! odometry tick: 16 to 30 ticks late, so a fix sometimes overtakes the one before it. The four
-//! strategies see identical data and wrap `Ekf<Pose>` with the `Unicycle`, `Gnss` and `Compass`
-//! models of `estimate_examples::navigation`, unchanged:
+//! The vehicle drives the v0.1 weave (westward at 5 m/s, crossing $\pm\pi$ every 10 s) with
+//! odometry at 100 Hz and a compass at 10 Hz, both on time. GNSS fixes are stamped at their time of
+//! validity $t_s$, at 10 Hz, but reach the filter $\tau \sim \mathcal{U}(150, 300)$ ms later, at
+//! the next odometry tick: 16 to 30 ticks late, so a fix sometimes overtakes the one before it. The
+//! four strategies see identical data and wrap `Ekf<Pose>` with the `Unicycle`, `Gnss` and
+//! `Compass` models of `estimate_examples::navigation`, unchanged:
 //!
 //! - **on arrival** applies each fix when it arrives, as if it had been taken then;
 //! - **rollback** (`fusion::Rollback`) restores the belief at $t_s$, applies the fix and replays
