@@ -27,8 +27,8 @@ use estimate::filter::{Predict, Update};
 use estimate::gaussian::{GaussianReport, Ukf};
 use estimate::model::LinearProcess;
 use estimate_battery::{
-    Aging, AgingEstimator, AgingProcess, AgingVoltage, Cell, GaussianFilter, OcvError, Sensors, SocEstimator,
-    TerminalVoltage, samples,
+    Aging, AgingEstimate, AgingEstimator, AgingProcess, AgingVoltage, Cell, Estimate, GaussianFilter, OcvError,
+    Sensors, SocEstimator, TerminalVoltage, samples,
 };
 use nalgebra::{ComplexField, U1, U2, Vector2, Vector4};
 
@@ -130,10 +130,16 @@ struct Reading {
 
 /// An estimator the firmware replays the recording through.
 trait Replayed: Sized {
+    /// What one step returns.
+    type Estimate: Copy;
     /// Starts it from the guess.
     fn start() -> Result<Self, Failure>;
-    /// Takes one sample.
-    fn step(&mut self, current: f32, voltage: f32) -> Result<Reading, FilterError>;
+    /// Takes one sample: the work that is timed.
+    fn step(&mut self, current: f32, voltage: f32) -> Result<Self::Estimate, FilterError>;
+    /// The state of charge in an estimate.
+    fn soc(estimate: &Self::Estimate) -> f32;
+    /// What is reported of an estimate, outside the timed step.
+    fn reading(estimate: &Self::Estimate) -> Reading;
 }
 
 impl<F> Replayed for SocEstimator<f32, F>
@@ -142,17 +148,26 @@ where
         + Predict<LinearProcess<f32, U2, U1>>
         + for<'a> Update<TerminalVoltage<'a, f32>, Report = GaussianReport<f32, U1>>,
 {
+    type Estimate = Estimate<f32>;
+
     fn start() -> Result<Self, Failure> {
         Self::new(Cell::nmc_3ah()?, &Sensors::nominal(), GUESS.0, GUESS.1).map_err(|error| Failure::Filter(0, error))
     }
 
-    fn step(&mut self, current: f32, voltage: f32) -> Result<Reading, FilterError> {
-        let estimate = Self::step(self, current, voltage)?;
-        Ok(Reading {
+    fn step(&mut self, current: f32, voltage: f32) -> Result<Self::Estimate, FilterError> {
+        Self::step(self, current, voltage)
+    }
+
+    fn soc(estimate: &Self::Estimate) -> f32 {
+        estimate.soc
+    }
+
+    fn reading(estimate: &Self::Estimate) -> Reading {
+        Reading {
             soc: estimate.soc,
             soc_deviation: estimate.soc_deviation(),
             parameters: None,
-        })
+        }
     }
 }
 
@@ -162,6 +177,8 @@ where
         + Predict<AgingProcess<f32>>
         + for<'a> Update<AgingVoltage<'a, f32>, Report = GaussianReport<f32, U1>>,
 {
+    type Estimate = AgingEstimate<f32>;
+
     fn start() -> Result<Self, Failure> {
         Self::new(
             Cell::nmc_3ah()?,
@@ -173,13 +190,20 @@ where
         .map_err(|error| Failure::Filter(0, error))
     }
 
-    fn step(&mut self, current: f32, voltage: f32) -> Result<Reading, FilterError> {
-        let estimate = Self::step(self, current, voltage)?;
-        Ok(Reading {
+    fn step(&mut self, current: f32, voltage: f32) -> Result<Self::Estimate, FilterError> {
+        Self::step(self, current, voltage)
+    }
+
+    fn soc(estimate: &Self::Estimate) -> f32 {
+        estimate.soc
+    }
+
+    fn reading(estimate: &Self::Estimate) -> Reading {
+        Reading {
             soc: estimate.soc,
             soc_deviation: estimate.soc_deviation(),
             parameters: Some((estimate.series_resistance, estimate.capacity() / 3600.0)),
-        })
+        }
     }
 }
 
@@ -216,21 +240,23 @@ fn replay<E: Replayed>(name: &'static str, out: &mut impl Write, clock: &mut imp
         last: None,
         ticks: 0.0,
     };
+    let mut last = None;
     for (index, sample) in samples(RECORDING).enumerate() {
         let start = clock.now();
-        let reading = estimator.step(sample.current, sample.voltage);
+        let estimate = estimator.step(sample.current, sample.voltage);
         let end = clock.now();
-        let reading = reading.map_err(|error| Failure::Filter(index, error))?;
+        let estimate = estimate.map_err(|error| Failure::Filter(index, error))?;
         totals.samples = totals.samples.saturating_add(1);
         totals.ticks += f64::from(clock.ticks(start, end));
-        totals.last = Some((reading, sample.true_soc));
+        last = Some((estimate, sample.true_soc));
         if index >= SETTLED_AFTER {
-            let error = reading.soc - sample.true_soc;
+            let error = E::soc(&estimate) - sample.true_soc;
             totals.settled.0 += f64::from(error) * f64::from(error);
             totals.settled.1 += 1.0;
             totals.largest = totals.largest.max(error.abs());
         }
         if index.is_multiple_of(ROW_EVERY) {
+            let reading = E::reading(&estimate);
             write!(out, "row {name} {index} {} {}", reading.soc, reading.soc_deviation)?;
             if let Some((series_resistance, capacity)) = reading.parameters {
                 write!(out, " {series_resistance} {capacity}")?;
@@ -238,6 +264,7 @@ fn replay<E: Replayed>(name: &'static str, out: &mut impl Write, clock: &mut imp
             writeln!(out)?;
         }
     }
+    totals.last = last.map(|(estimate, true_soc)| (E::reading(&estimate), true_soc));
     Ok(totals)
 }
 // --8<-- [end:replay]

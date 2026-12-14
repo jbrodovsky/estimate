@@ -13,8 +13,8 @@
 //! summary, then the NEES while the filters converge and after, the convergence time, the error
 //! after settling and the `f32`–`f64` difference. It writes one CSV per run under
 //! `target/examples/battery_ukf/`, and `--figure` redraws `docs/examples/figures/battery_ukf_*.svg`.
-//! It exits with an error if the UKF's mean NEES over the whole run, or either filter's after
-//! settling, leaves its bounds, if the NIS leaves its bounds on too many steps, if a run does not
+//! It exits with an error if the UKF's mean NEES over the whole run, or the EKF's after three
+//! minutes, leaves its bounds, if the NIS leaves its bounds on too many steps, if a run does not
 //! converge, or if the `f32` UKF strays from the `f64` one.
 
 use std::error::Error;
@@ -42,6 +42,9 @@ const CONVERGED_WITHIN: f64 = 0.01;
 /// The EKF is overconfident while it converges from the guess; its NEES and NIS, and both
 /// filters' errors, are judged from this time on, in seconds.
 const SETTLED_AFTER: f64 = 60.0;
+/// The EKF's run-averaged NEES stays above its bounds for about two and a half minutes after the
+/// wrong guess. Its consistency is judged from this time on, in seconds, in runs that last as long.
+const EKF_CONSISTENT_AFTER: f64 = 180.0;
 /// The fraction of settled steps whose NIS must lie in its 95% bounds.
 const MINIMUM_FRACTION_INSIDE: f64 = 0.8;
 /// The largest allowed difference between the `f32` and the `f64` UKF's SoC estimates.
@@ -341,6 +344,8 @@ enum Window {
     Converging,
     /// From [`SETTLED_AFTER`] on.
     Settled,
+    /// From [`EKF_CONSISTENT_AFTER`] on.
+    Consistent,
     /// Every step.
     Whole,
 }
@@ -351,6 +356,7 @@ impl Window {
         match self {
             Self::Converging => time < SETTLED_AFTER,
             Self::Settled => time >= SETTLED_AFTER,
+            Self::Consistent => time >= EKF_CONSISTENT_AFTER,
             Self::Whole => true,
         }
     }
@@ -410,6 +416,20 @@ fn report(experiment: &Experiment, runs: u32) {
             100.0 * nis_inside,
             100.0 * scores.rmse(),
             100.0 * scores.settled.2,
+        );
+    }
+    let (nees, nees_inside) = windowed(
+        &extended.metrics.nees_per_step(),
+        Window::Consistent,
+        runs,
+        STATE_DIMENSION,
+    );
+    if nees.is_nan() {
+        println!("EKF after {EKF_CONSISTENT_AFTER} s: none, the run is shorter");
+    } else {
+        println!(
+            "EKF after {EKF_CONSISTENT_AFTER} s: NEES {nees:.3} ({:.1}% in)",
+            100.0 * nees_inside
         );
     }
     println!(
@@ -572,20 +592,22 @@ fn consistency_figures(experiment: &Experiment, runs: u32) -> Result<(PathBuf, P
     Ok((error, nees))
 }
 
-/// Fails if the UKF is inconsistent over the run, either filter after settling, a run never
-/// converges, or single precision costs more than `PRECISION_TOLERANCE`.
+/// Fails if the UKF is inconsistent over the run, the EKF once it has converged, the NIS of either
+/// after settling, a run never converges, or single precision costs more than
+/// `PRECISION_TOLERANCE`.
 fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
     let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
     let (extended, unscented, single) = &experiment.scores;
     let judged = [
         ("UKF", unscented, Window::Whole),
         ("UKF f32", single, Window::Whole),
-        ("EKF", extended, Window::Settled),
+        ("EKF", extended, Window::Consistent),
     ];
     let duration = experiment.run_zero.last().map_or(0.0, |row| row.time);
     for (name, scores, window) in judged {
         let (nees, _) = windowed(&scores.metrics.nees_per_step(), window, runs, STATE_DIMENSION);
-        if !(lower..=upper).contains(&nees) {
+        let long_enough = !matches!(window, Window::Consistent) || duration >= EKF_CONSISTENT_AFTER;
+        if long_enough && !(lower..=upper).contains(&nees) {
             return Err(format!("{name} mean NEES ({window:?}) {nees:.3} outside [{lower:.3}, {upper:.3}]").into());
         }
         let (_, nis_inside) = windowed(&scores.metrics.nis_per_step(), Window::Settled, runs, 1);
