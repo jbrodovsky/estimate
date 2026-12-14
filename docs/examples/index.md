@@ -17,8 +17,8 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | KF               | ✓ | | | | | | |
 | EKF / ESKF       | ✓ | ✓ | ✓ | | ✓ | ✓ | |
-| UKF              | ● | ✓ | ● | ✓ | ● | ✓ | |
-| Information      | ● | | | | | | |
+| UKF              | ✓ | ✓ | ● | ✓ | ● | ✓ | |
+| Information      | ✓ | | | | | | |
 | Particle         | | ✓ | | ✓ | | ○ | |
 | Histogram        | | ● | | | | | ✓ |
 | Rollback fusion  | | ✓ | | ● | | | |
