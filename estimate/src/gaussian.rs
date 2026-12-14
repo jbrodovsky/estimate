@@ -1,8 +1,5 @@
 //! Gaussian filters: mean on the manifold, covariance in its tangent space.
 //!
-//! v0.1 ships the KF, EKF and ESKF; the UKF and information filter follow in v0.2 and the EnKF in
-//! v0.3.
-//!
 //! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`], [`Ekf`] and
 //!   `EkfDyn` are aliases of it, not separate types
 //! - [`UnscentedKalmanFilter`] ([`Ukf`]) — sigma points through $f$ and $h$, no Jacobians, on any
@@ -12,6 +9,9 @@
 //! - [`Gaussian`] — the belief: a mean $x \in \mathcal{M}$ and a covariance in its tangent space
 //! - [`GaussianReport`] — what a Gaussian update reports: innovation, its covariance, NIS and
 //!   $\log p(z_k \mid z_{1:k-1})$
+//!
+//! The ensemble Kalman filter is Gaussian in its analysis too, but its belief is an ensemble, so it
+//! lives in [`ensemble`](crate::ensemble).
 //!
 //! # Examples
 //!

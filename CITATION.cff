@@ -15,7 +15,8 @@ url: "https://github.com/jbrodovsky/estimate"
 license:
   - MIT
   - Apache-2.0
-version: 0.0.1
+version: 0.3.0
+date-released: 2026-12-14
 keywords:
   - kalman filter
   - state estimation

@@ -7,12 +7,14 @@ what problem they are solving. States live on manifolds ($\boxplus$ / $\boxminus
 filter code handles vectors, rotations and poses. One API runs from a desktop research notebook to
 a microcontroller.
 
-!!! warning "Status: v0.1 complete, not yet published"
-    Manifolds ($\mathbb{R}^n$, SO(2), SO(3)), the model and filter traits and the Kalman filter
-    (KF/EKF/ESKF) are implemented, and the code on these pages compiles. Four
-    [worked examples](examples/index.md) have code and results: 2-D tracking, 2-D navigation,
-    attitude on SO(3), and battery state of charge on a Cortex-M4F. The other example pages
-    describe their models until their filters land.
+!!! note "Status: v0.3.0 on crates.io, pre-1.0"
+    Manifolds ($\mathbb{R}^n$, SO(2), SO(3)), the model and filter traits, every filter family
+    (KF/EKF/ESKF, UKF, information, particle, histogram, EnKF and RBPF) and the
+    delayed-measurement wrappers are implemented, and the code on these pages compiles. The
+    [worked examples](examples/index.md) have code and results for 2-D tracking, 2-D navigation,
+    attitude on SO(3), battery state of charge on a Cortex-M4F, an epidemic, machine health and
+    Lorenz-96; the [coverage table](examples/index.md#coverage) shows the variants still planned.
+    The API may change between minor versions before 1.0.
 
 ## The two equations
 
@@ -43,8 +45,11 @@ Each layer depends only on the ones above it:
 
 ## Roadmap
 
-| Milestone | Scope |
-|---|---|
-| [v0.1](https://github.com/jbrodovsky/estimate/milestone/1) | Traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF, EKF/ESKF, CI |
-| [v0.2](https://github.com/jbrodovsky/estimate/milestone/2) | UKF, information filter, particle filter, histogram filter, delayed fusion |
-| [v0.3](https://github.com/jbrodovsky/estimate/milestone/3) | EnKF, RBPF |
+| Milestone | Scope | Released |
+|---|---|---|
+| [v0.1](https://github.com/jbrodovsky/estimate/milestone/1) | Traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF, EKF/ESKF, CI | 2026-12-08 |
+| [v0.2](https://github.com/jbrodovsky/estimate/milestone/2) | UKF, information filter, particle filter, histogram filter, delayed fusion | 2026-12-12 |
+| [v0.3](https://github.com/jbrodovsky/estimate/milestone/3) | EnKF, RBPF | 2026-12-14 |
+
+What each release contains is in the
+[changelog](https://github.com/jbrodovsky/estimate/blob/main/CHANGELOG.md).

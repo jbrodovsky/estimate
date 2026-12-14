@@ -76,8 +76,9 @@ use crate::FilterError;
 /// [`dense`](Covariance::dense), which is for reports and diagnostics.
 ///
 /// The UKF's update, $P \leftarrow P - K S K^\top$, comes from sigma-point statistics, not from
-/// $H$. It will be a second update method on this trait, added with the UKF (v0.2), so that square-root
-/// forms can implement it as a downdate.
+/// $H$, so it is a second update method on this trait,
+/// [`update_from_gain`](Covariance::update_from_gain), which square-root forms can implement as a
+/// downdate.
 ///
 /// # Examples
 ///

@@ -2,9 +2,16 @@
 
 Recursive Bayesian estimation in Rust, written the way the math is written.
 
-> **Status:** v0.1 complete, not yet published. Manifolds (ℝⁿ, SO(2), SO(3)), the model and
-> filter traits, and the Kalman filter (KF/EKF/ESKF) are implemented, with four worked examples:
-> 2-D tracking, 2-D navigation, attitude on SO(3), and battery state of charge on a Cortex-M4F.
+> **Status:** v0.3.0 is on [crates.io](https://crates.io/crates/estimate); the API may still
+> change between minor versions before 1.0. Manifolds (ℝⁿ, SO(2), SO(3)), the model and filter
+> traits, every filter in the catalog below (KF/EKF/ESKF, UKF, information, particle, histogram,
+> EnKF and RBPF) and the delayed-measurement wrappers are implemented. Worked examples cover 2-D
+> tracking, 2-D navigation, attitude on SO(3), battery state of charge on a Cortex-M4F, an
+> epidemic, machine health and Lorenz-96.
+>
+> ```sh
+> cargo add estimate
+> ```
 
 ## Thesis
 
@@ -200,9 +207,12 @@ Preview the docs with `uvx --with-requirements docs/requirements.txt mkdocs serv
 
 ## Roadmap
 
-- **v0.1** — traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF/EKF/ESKF, examples harness, and the tracking, navigation, attitude and battery examples *(complete, not yet published)*
-- **v0.2** — UKF, information filter, particle filter, histogram filter, delayed fusion
-- **v0.3** — EnKF, RBPF
+- **v0.1** — traits, `Manifold` (ℝⁿ, SO(2), SO(3)), KF/EKF/ESKF, examples harness, and the tracking, navigation, attitude and battery examples *(released 2026-12-08)*
+- **v0.2** — UKF, information filter, particle filter, histogram filter, delayed fusion *(released 2026-12-12)*
+- **v0.3** — EnKF, RBPF *(released 2026-12-14)*
+- **Next** — the remaining worked examples ([`example` issues](https://github.com/jbrodovsky/estimate/labels/example)), then the candidates after v0.3 listed under the filter catalog
+
+See [CHANGELOG.md](CHANGELOG.md) for what each release contains.
 
 ## Contributing
 

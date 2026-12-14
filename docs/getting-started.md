@@ -1,12 +1,18 @@
 # Getting started
 
-!!! warning "Not published yet"
-    Until the first release, depend on the repository directly.
+```sh
+cargo add estimate
+```
+
+or, in `Cargo.toml`:
 
 ```toml
 [dependencies]
-estimate = { git = "https://github.com/jbrodovsky/estimate" }
+estimate = "0.3"
 ```
+
+Before 1.0, a minor release (0.x) may contain breaking changes; the
+[changelog](https://github.com/jbrodovsky/estimate/blob/main/CHANGELOG.md) marks them.
 
 ## Features
 
