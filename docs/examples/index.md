@@ -21,8 +21,8 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 | Information      | ● | | | | | | |
 | Particle         | | ✓ | | ✓ | | ○ | |
 | Histogram        | | ● | | | | | ✓ |
-| Rollback fusion  | | ● | | ● | | | |
-| Delayed horizon  | | ● | | | | | |
+| Rollback fusion  | | ✓ | | ● | | | |
+| Delayed horizon  | | ✓ | | | | | |
 | EnKF             | | | | ✓ | | ✓ | |
 | RBPF             | ✓ | ✓ | | | | | ✓ |
 

@@ -65,6 +65,40 @@ pub enum Color {
     Red,
 }
 
+/// Where a figure's legend goes: a corner of the plot area.
+///
+/// # Examples
+///
+/// ```
+/// use estimate_examples::figure::Corner;
+///
+/// assert_eq!(Corner::default(), Corner::UpperLeft);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Corner {
+    /// Top left, unless a figure asks for another.
+    #[default]
+    UpperLeft,
+    /// Top right.
+    UpperRight,
+    /// Bottom left.
+    LowerLeft,
+    /// Bottom right.
+    LowerRight,
+}
+
+impl Corner {
+    /// The corner as `plotters` names it.
+    const fn position(self) -> SeriesLabelPosition {
+        match self {
+            Self::UpperLeft => SeriesLabelPosition::UpperLeft,
+            Self::UpperRight => SeriesLabelPosition::UpperRight,
+            Self::LowerLeft => SeriesLabelPosition::LowerLeft,
+            Self::LowerRight => SeriesLabelPosition::LowerRight,
+        }
+    }
+}
+
 impl Color {
     /// The color as RGB.
     const fn rgb(self) -> RGBColor {
@@ -146,6 +180,8 @@ pub struct Figure {
     y_label: String,
     /// What to draw, in drawing order.
     series: Vec<Series>,
+    /// Where the legend goes.
+    legend: Corner,
 }
 
 impl Figure {
@@ -173,7 +209,34 @@ impl Figure {
             x_label: x_label.to_owned(),
             y_label: y_label.to_owned(),
             series: Vec::new(),
+            legend: Corner::UpperLeft,
         }
+    }
+
+    /// Moves the legend to another corner, out of the way of the data.
+    ///
+    /// # Arguments
+    ///
+    /// * `corner` - Where the legend goes; [`Corner::UpperLeft`] if this is never called.
+    ///
+    /// # Returns
+    ///
+    /// The figure, for chaining.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_examples::figure::{Color, Corner, Figure};
+    ///
+    /// let figure = Figure::new("step", "position")
+    ///     .line("truth", Color::Black, [(0.0, 0.0), (1.0, 0.5)])
+    ///     .legend(Corner::LowerRight);
+    /// assert!(format!("{figure:?}").contains("legend: LowerRight"));
+    /// ```
+    #[must_use]
+    pub const fn legend(mut self, corner: Corner) -> Self {
+        self.legend = corner;
+        self
     }
 
     /// Adds a solid line.
@@ -359,7 +422,7 @@ impl Figure {
         }
         chart
             .configure_series_labels()
-            .position(SeriesLabelPosition::UpperLeft)
+            .position(self.legend.position())
             .background_style(WHITE.mix(0.8))
             .draw()
             .map_err(drawing)?;

@@ -150,6 +150,8 @@ the same data:
    to it, and propagate an output predictor from the delayed estimate to the present with the
    buffered inputs, plus a complementary correction. Approximate, with fixed memory.
 
+The code and results are in [Delayed GNSS](#delayed-gnss-rollback-and-the-delayed-horizon) below.
+
 ## Variant: map matching with odometry biases (RBPF)
 
 The state is split into a nonlinear part, the pose, and a part that is linear and Gaussian given
@@ -225,7 +227,6 @@ is a more honest figure for wheel odometry and shortens that to a few seconds.
     | Quantity | Symbol | Value |
     |---|---|---|
     | Grid | $\Delta_{xy}, N_\theta$ | 0.25 m, 36 bins |
-    | GNSS delay | $\tau$ | 150–300 ms |
 
 ## Metrics
 
@@ -259,7 +260,7 @@ How the model above maps onto the crate.
 | Compass | `estimate_examples::navigation::Compass`, a `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
 | Landmark range and bearing | `estimate_examples::navigation::Landmark`, a `GaussianMeasurement` with `Z = RangeBearing`, an $\mathbb{R} \times SO(2)$ manifold, and the default (central-difference) `LinearizeMeasurement` |
 | Map and range finder | `estimate_examples::navigation::Map` (walls and rectangular obstacles, with a ray caster) and `RangeFinder<B>`, a `Likelihood` only, with `expected_ranges` and a matching `scan` |
-| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases |
+| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases; `fusion::Rollback` and `fusion::DelayedHorizon` around the `Ekf<Pose>` for delayed GNSS, through a `fusion::Models` impl |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
 
 ## Code
@@ -765,6 +766,181 @@ the example contains no filter logic. The measurement side is narrower:
   distinct trajectories, and their filters agree with each other more than the truth warrants.
   The larger $Q^l$ in the table fixes it here. With 200 particles and eight beams the smaller
   drift gave a NEES of 2.15, but the example then took 27 s in an unoptimized CI build.
+
+## Delayed GNSS: rollback and the delayed horizon
+
+`estimate-examples/examples/navigation_delayed.rs` drives the v0.1 weave with the v0.1 sensors,
+but the GNSS fixes reach the filter late. Each fix is stamped at its time of validity $t_s$ and
+arrives $\tau \sim \mathcal{U}(150, 300)$ ms later. The filter handles it at the next odometry
+tick, so a fix is 16 to 30 ticks late, 230 ms on average. A fix whose predecessor was delayed 11
+or more ticks longer overtakes it, which happens to about 4% of fixes (2582 of 60 000 here).
+Odometry (100 Hz) and the compass (10 Hz) are on time.
+
+```sh
+cargo run --release -p estimate-examples --example navigation_delayed -- --figure
+```
+
+Four strategies see identical data. Each one is the `Ekf<Pose>` from v0.1 with the `Unicycle`,
+`Gnss` and `Compass` models, unchanged:
+
+- **On arrival** applies each fix when it arrives, as if it had been taken then.
+- **Rollback** (`fusion::Rollback`) restores the belief at $t_s$, applies the fix and replays every
+  later step. It is exact.
+- **Delayed horizon** (`fusion::DelayedHorizon`) runs the EKF $\tau_{\max}$ behind the present,
+  where every fix is on time. An output predictor carries its estimate to the present on the
+  odometry. It is approximate, and needs no filter snapshots.
+- **Reference** applies every fix at $t_s$, as if GNSS had no latency. No causal filter can do
+  that, so it is a lower bound for the others.
+
+### The models
+
+A wrapper stores the readings and replays them later, so it holds one `fusion::Models` value that
+knows how to predict and update the EKF, with the sensors in an enum. The delayed horizon also
+needs `PropagateEstimate`, the mean of the process model, to drive its output predictor. Both
+impls only forward to the v0.1 models:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_delayed.rs:models"
+```
+
+The four strategies start from the same prior. Time is the odometry tick, a `usize`, so a fix's
+stamp is exactly the time of a stored step:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_delayed.rs:strategies"
+```
+
+A compass reading is on time for rollback and an ordinary update. A late fix makes it restore,
+update and replay. The delayed horizon buffers both until its EKF reaches their stamp:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_delayed.rs:rollback"
+```
+
+```rust
+--8<-- "estimate-examples/examples/navigation_delayed.rs:horizon"
+```
+
+### Sizing the buffers
+
+Both wrappers hold fixed-capacity buffers, sized at compile time from $\tau_{\max}$. Rollback must
+still hold every step after the oldest fix it may yet receive. That is $\tau_{\max}/\Delta t = 30$
+predicts, plus the 3 compass updates and at most 3 earlier fixes that fall in the same window, so
+$N = 36$. The delayed horizon runs $D = \tau_{\max}/\Delta t = 30$ ticks behind. It buffers the
+compass readings and the arrived fixes newer than its EKF, at most $K = 6$:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_delayed.rs:sizing"
+```
+
+A buffer that was too small would show up as an error, `FilterError::OutsideHorizon` from rollback
+or `FilterError::BufferFull` from the delayed horizon, and the example would fail. Memory is
+`size_of` each strategy. Nothing allocates, so that is the whole cost on a microcontroller too:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_delayed.rs:memory"
+```
+
+### Results
+
+With the defaults (seed 30, 100 runs, 600 epochs) and `--release`:
+
+```text
+GNSS delayed U(150, 300] ms, mean τ̄ = 230 ms; 2582 fixes overtook the one before
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+on arrival       0.9006  11.661 [2.539, 3.499]   0.5%       -                                  1.32
+  GNSS                -  -                                   2.188 [1.627, 2.411]  81.0%       -
+rollback         0.4661   3.003 [2.539, 3.499]  97.2%       -                                  4.28
+delayed horizon        -  -                                  -                                  4.76
+reference        0.4230   2.998 [2.539, 3.499]  98.0%       -                                  1.30
+  GNSS                -  -                                   1.999 [1.627, 2.411]  95.5%       -
+  on arrival: after 5 s, position RMSE 0.841 m, heading RMSE 0.445°, mean along-track error -0.490 m
+  rollback: after 5 s, position RMSE 0.376 m, heading RMSE 0.421°, mean along-track error -0.019 m
+  delayed horizon: after 5 s, position RMSE 0.377 m, heading RMSE 0.432°, mean along-track error -0.019 m
+  reference: after 5 s, position RMSE 0.366 m, heading RMSE 0.420°, mean along-track error -0.018 m
+  -v τ̄ = -1.150 m, the distance driven during the mean delay
+memory: EKF 112 B; rollback, N = 36: 5440 B; delayed horizon, D = 30, K = 6: 2496 B
+rollback ends every run on the reference's belief: largest difference 0.0e0
+the delayed EKF is the reference 300 ms earlier: largest difference 0.0e0
+```
+
+A step is an epoch: ten odometry predictions, a compass reading and, on average, one fix. The
+delayed horizon has no covariance at the present, only the output predictor's point estimate, so
+it has no NEES. The position and heading errors are averaged from 5 s on, to compare the
+strategies in steady state.
+
+**Rollback is exact.** Once the last fix of a run has arrived, rollback's mean and covariance are
+the reference's, bit for bit: it replays the same arithmetic in the same order, whatever order the
+fixes arrived in. The delayed horizon's EKF is exact at its own time. At every epoch it is the
+reference 300 ms earlier, again bit for bit, because every fix is on time for it. At the present,
+both are a little less accurate than the reference (0.376 m against 0.366 m). The newest fixes are
+still in flight, and no strategy can use a fix before it arrives.
+
+**Applying fixes on arrival lags the vehicle.** A fix taken $\tau$ ago says where the vehicle was,
+not where it is, so on a straight road the estimate settles $v \bar\tau$ behind the truth. With the
+weave's amplitude set to zero the example measures a lag of 1.155 m against
+$v \bar\tau = 5 \times 0.23 = 1.150$ m. On the weave the mean is 0.49 m. The EKF averages the lag
+over its time constant of a few seconds while the track turns under it, so only part of the lag
+points along the present heading. It swings with the weave between about 0.15 m and 0.95 m:
+largest a few seconds after the straightest stretches, smallest a few seconds after the sharpest
+turns.
+
+![Along-track error, averaged over runs, of the four strategies](figures/navigation_delayed_along_track.svg)
+
+The innovations hardly show the lag. The GNSS NIS is 2.19 against 2, inside its bounds on 81% of
+epochs, because a lag of half a metre to a metre hides in 2 m GNSS noise. The NEES is 11.7, nearly
+four times its expected 3: the filter is sure of a position that is up to a metre out. A NIS test
+on the live system would miss this. Only a reference with the true times, here the simulation,
+shows it.
+
+![Position RMSE over runs of the four strategies](figures/navigation_delayed_error.svg)
+
+For its first $\tau_{\max}$ the delayed horizon has fused nothing. Its output is the prior,
+dead-reckoned, which is the green spike at the start. After that it sits on rollback's curve.
+
+**Memory and time.** Rollback keeps 36 snapshots of the EKF with their readings, 5.4 kB. The
+delayed horizon keeps 30 odometry readings and output poses and 6 buffered readings, 2.5 kB. They
+cost 4.3 µs and 4.8 µs an epoch, against 1.3 µs for the plain EKF. Rollback replays 16 to 30 predictions
+when a fix arrives. The delayed horizon moves all 30 stored output poses at every tick, because its
+correction shifts the whole output trajectory. So the delayed horizon is no faster on average
+here, but its cost is the same every tick. Rollback's comes in bursts, a replay of up to $N$ steps
+in one tick, and that burst is what a real-time loop has to budget for. With a bigger filter, a
+particle filter for example, each rollback snapshot is a copy of the whole particle set. That is
+where the delayed horizon's memory pays off.
+
+### When is the delayed horizon good enough?
+
+The sweep repeats the scenario with $\tau_{\max}$ = 1 s and 3 s (delays $\mathcal{U}(\tau_{\max}/2,
+\tau_{\max})$), with both wrappers resized by the same formulas:
+
+```text
+sweep: position RMSE after 5 s for each strategy; memory and time per epoch for the two wrappers
+τ_max    on arrival  rollback  delayed horizon  reference    rollback B  horizon B    rollback µs  horizon µs
+ 0.3 s      0.841 m   0.376 m          0.377 m    0.366 m          5440       2496           4.28        4.76
+ 1.0 s      2.480 m   0.394 m          0.402 m    0.366 m         17536       7536          11.14       11.05
+ 3.0 s      7.326 m   0.440 m          0.481 m    0.366 m         52096      21936          29.05       27.20
+```
+
+![Position RMSE against the longest delay](figures/navigation_delayed_sweep.svg)
+
+Rollback and the delayed horizon stay exact at every delay, and rollback consistent, but both get worse
+with $\tau_{\max}$, because the newest information is older. The delayed horizon loses more, for
+two reasons. It holds back fixes that have already arrived until they are $\tau_{\max}$ old. And
+its output predictor dead-reckons over all of $\tau_{\max}$, with no covariance, so odometry drift
+over that interval adds straight to the present error. That drift is the slip's random walk,
+$\sigma_{\text{slip}} \sqrt{\tau_{\max}}$ with $\sigma_{\text{slip}} = 10$ cm/√s, plus the heading
+error swung over the distance driven, $\sigma_\theta v \tau_{\max}$ with $\sigma_\theta = 0.42°$:
+
+| $\tau_{\max}$ | Slip drift | Heading × distance | Delayed horizon against rollback |
+|---|---|---|---|
+| 0.3 s | 5.5 cm | 1 cm | +0.3% |
+| 1 s | 10 cm | 4 cm | +2% |
+| 3 s | 17 cm | 11 cm | +9% |
+
+So the delayed horizon is good enough while that drift is small beside the filter's own error,
+here 0.37 m. At 300 ms it is within 0.3% of rollback with half the memory and an even step cost,
+and the PX4-style trade costs almost nothing. At 3 s the dead reckoning costs 9%. Rollback costs
+2.4 times the memory there, and a fix that arrives late replays up to 360 steps in one tick.
 
 ## References
 

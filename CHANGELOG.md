@@ -8,6 +8,18 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- Example `navigation_delayed` (#30): GNSS fixes 150–300 ms late, some out of order, handled by
+  applying them on arrival, by `fusion::Rollback` and by `fusion::DelayedHorizon` around the
+  unchanged navigation EKF, against the EKF given every fix at its time of validity. Once every
+  fix is in, rollback matches that reference bit for bit, and the delayed EKF matches it at its
+  own time; applying fixes on arrival lags along the track and is overconfident. Error, runtime
+  per epoch and memory for each, and a sweep to 1 s and 3 s delays showing when the delayed
+  horizon's output predictor stops being good enough.
+- `figure::Corner` and `Figure::legend` in `estimate-examples`, to move a figure's legend out of
+  the way of the data.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
