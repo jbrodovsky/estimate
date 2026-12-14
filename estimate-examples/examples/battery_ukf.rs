@@ -1,7 +1,7 @@
 //! Battery state of charge in the flat part of the OCV curve: the UKF beside the EKF.
 //!
 //! The v0.1 cell (`cargo run -p estimate-examples --example battery`) runs a charge-sustaining
-//! hybrid cycle that keeps its state of charge between 32% and 48%, where the OCV curve is
+//! hybrid cycle that keeps its state of charge between 31% and 48%, where the OCV curve is
 //! flattest and the voltage says least about SoC. Two estimators track it from the same wrong
 //! guess with the same `estimate-battery` process and measurement `impl`s; only the filter type
 //! changes. `SocEstimator<f64, Ekf<_>>` linearizes the OCV curve at its estimate, and

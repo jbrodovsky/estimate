@@ -687,11 +687,12 @@ fn parameter_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<
 /// against the v0.1 EKF's.
 fn error_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
     let rows = || experiment.run_zero.iter().step_by(FIGURE_EVERY);
+    let settled_rows = || rows().filter(|row| row.time >= SETTLED_AFTER);
     let error = Figure::new("time (h)", "error, % of the true value")
         .band(
             "capacity ±3σ",
             Color::Blue,
-            rows().map(|row| {
+            settled_rows().map(|row| {
                 let bound = 300.0 * row.augmented.capacity_deviation() * row.truth.w;
                 (hours(row), -bound, bound)
             }),
@@ -699,7 +700,7 @@ fn error_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<dyn 
         .band(
             "R₀ ±3σ",
             Color::Orange,
-            rows().map(|row| {
+            settled_rows().map(|row| {
                 let bound = 300.0 * row.augmented.series_resistance_deviation() / row.truth.z;
                 (hours(row), -bound, bound)
             }),
@@ -707,16 +708,15 @@ fn error_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<dyn 
         .line(
             "capacity",
             Color::Blue,
-            rows().map(|row| (hours(row), 100.0 * errors(&row.augmented, &row.truth).2)),
+            settled_rows().map(|row| (hours(row), 100.0 * errors(&row.augmented, &row.truth).2)),
         )
         .line(
             "R₀",
             Color::Orange,
-            rows().map(|row| (hours(row), 100.0 * errors(&row.augmented, &row.truth).1 / row.truth.z)),
+            settled_rows().map(|row| (hours(row), 100.0 * errors(&row.augmented, &row.truth).1 / row.truth.z)),
         )
         .legend(Corner::UpperRight)
         .save("battery_aging_error")?;
-    let settled_rows = || rows().filter(|row| row.time >= SETTLED_AFTER);
     let soc = Figure::new("time (h)", "SoC error (%)")
         .band(
             "UKF ±3σ",

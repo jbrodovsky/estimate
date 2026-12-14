@@ -19,6 +19,16 @@ minor version bump (0.x) may contain breaking changes.
   horizon's output predictor stops being good enough.
 - `figure::Corner` and `Figure::legend` in `estimate-examples`, to move a figure's legend out of
   the way of the data.
+- Examples `battery_ukf` and `battery_aging` (#34). In the flat part of the OCV curve, the UKF
+  beside the EKF through the same process and measurement `impl`s: they match once converged, but
+  from a wrong guess the UKF is within 1% in 2 s (median) and stays consistent, while the EKF takes
+  25 s and is overconfident for over two minutes. Then SoC with $R_0$ and the capacity in the
+  state, under both filters, tracking a 20% capacity fade and 50% $R_0$ growth to 1.4% and
+  0.24 mΩ RMS, while an EKF that believes the datasheet drifts to 26% SoC error. `estimate-battery`
+  gains `SocEstimator<T, F>`, generic over its filter with the EKF as default, `GaussianFilter`,
+  and the augmented `Aging`, `AgingProcess`, `AgingVoltage`, `AgingEstimator` and `AgingEstimate`.
+  The firmware replays its recording through the EKF, the UKF and both augmented filters, and
+  reports flash, RAM and instructions per step for each.
 
 ## [0.3.0] - 2026-12-14
 

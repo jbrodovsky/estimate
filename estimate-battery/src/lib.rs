@@ -1,8 +1,9 @@
-//! Battery state of charge with an EKF, on the desktop and on microcontrollers.
+//! Battery state of charge with an EKF or a UKF, on the desktop and on microcontrollers.
 //!
-//! A first-order Thevenin cell model and the filter that tracks it. The crate is `no_std`, allocates nothing, uses `Const` dimensions only, and is generic over the
-//! scalar, so the same code runs as `f64` in a desktop example and as `f32` on a Cortex-M4F. Every
-//! step returns a `Result` and nothing panics.
+//! A first-order Thevenin cell model and the filters that track it, with and without the cell's
+//! $R_0$ and capacity in the state. The crate is `no_std`, allocates nothing, uses `Const`
+//! dimensions only, and is generic over the scalar, so the same code runs as `f64` in a desktop
+//! example and as `f32` on a Cortex-M4F. Every step returns a `Result` and nothing panics.
 //!
 //! | Item | What it is |
 //! |---|---|
@@ -11,7 +12,10 @@
 //! | [`Sensors`] | the sample period and the current and voltage sensors' noise |
 //! | [`process`] | the exact zero-order-hold discretization, a linear process in $x = (\text{SoC}, V_1)$ |
 //! | [`TerminalVoltage`] | the measurement, $z = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I$ |
-//! | [`SocEstimator`] | the EKF, stepped once per sample with the measured current and voltage |
+//! | [`GaussianFilter`] | a Gaussian filter that starts from a mean and covariance: `Ekf` or `Ukf` |
+//! | [`SocEstimator`] | the filter, EKF by default, stepped once per sample with the measured current and voltage |
+//! | [`Aging`], [`AgingProcess`], [`AgingVoltage`] | the model with $R_0$ and $c = 1/C_{\mathrm{cap}}$ in the state, as random walks |
+//! | [`AgingEstimator`], [`AgingEstimate`] | the augmented filter of $x = (\text{SoC}, V_1, R_0, c)$, and what it reports |
 //! | [`Sample`], [`samples`] | the recording format the desktop example writes and the firmware replays |
 //!
 //! See `docs/examples/battery.md` for the model and the results.
