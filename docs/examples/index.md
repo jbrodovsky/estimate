@@ -2,8 +2,8 @@
 
 !!! note "Models first"
     Each example page starts with the mathematical model: the system, the state, and what is
-    observed. Code and results are added as each example is implemented: tracking, navigation,
-    attitude and battery have theirs for v0.1. Progress is tracked under the
+    observed. Code and results are added as each variant is implemented; the coverage table
+    below shows which have them. Progress is tracked under the
     [`example` label](https://github.com/jbrodovsky/estimate/labels/example).
 
 Every filter gets at least one example, and most get two: one in navigation, where state

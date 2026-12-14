@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "estimate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "approx",
  "nalgebra",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-battery"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "estimate",
  "nalgebra",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-battery-firmware"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -266,11 +266,11 @@ dependencies = [
 
 [[package]]
 name = "estimate-derive"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "estimate-examples"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "estimate",
  "estimate-battery",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
