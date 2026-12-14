@@ -10,6 +10,13 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- Examples `tracking_ukf` and `tracking_eif` (#27). `tracking_ukf` runs a UKF beside the EKF on the
+  v0.1 radar scenario, with the same seed and the same model `impl`s; only the filter type
+  changes. Through the close pass the EKF's mean NEES reaches 232 within 25 m of the radar, and
+  the UKF's stays below 8. `tracking_eif` fuses three radars with the extended information filter
+  from $Y_0 = 0$. It linearizes at a zero-weight guess triangulated from the bearings until $Y$
+  is positive definite, and checks every scan that the summed `InformationContribution`s equal
+  three sequential updates to rounding.
 - Example `navigation_delayed` (#30): GNSS fixes 150–300 ms late, some out of order, handled by
   applying them on arrival, by `fusion::Rollback` and by `fusion::DelayedHorizon` around the
   unchanged navigation EKF, against the EKF given every fix at its time of validity. Once every
@@ -17,6 +24,15 @@ minor version bump (0.x) may contain breaking changes.
   own time; applying fixes on arrival lags along the track and is overconfident. Error, runtime
   per epoch and memory for each, and a sweep to 1 s and 3 s delays showing when the delayed
   horizon's output predictor stops being good enough.
+- Example `attitude_ukf` (#31): the UKF against the EKF on the attitude models of #25, unchanged,
+  with the right and left perturbations, from initial errors of 10° to 170° and at tumble rates up
+  to 100 rad/s. The plain UKF converges in fewer runs than the EKF from 50° to 90° because its
+  posterior covariance is not moved to the new mean; with the EKF's covariance reset applied after
+  each update (a wrapper in the example), it converges in at least as many runs at every error,
+  sooner, and from 150° in three times as many. Gyro propagation is exact on $SO(3)$, so the two
+  filters are identical at any rate; a nutating tumble breaks both together at 25 rad/s, through
+  coning error in the model. The UKF costs about 8× the EKF per step, and its manifold mean never
+  failed to converge.
 - Example `epidemic_delayed` (#33): case reports by onset day arrive over two weeks, most of them
   after a report for a later day, and `fusion::Rollback` applies each increment to the unchanged
   particle filter at its onset day. Against treating the counts so far as complete, fusing only
