@@ -329,7 +329,8 @@ where
     ///
     /// # Arguments
     ///
-    /// * `correction` - The correction $c$, in the tangent space at `self`.
+    /// * `correction` - The correction $c$, in the tangent space at `self`. Filters pass
+    ///   $(x \boxplus c) \boxminus x$, the correction as $\boxminus$ reads it back.
     ///
     /// # Returns
     ///

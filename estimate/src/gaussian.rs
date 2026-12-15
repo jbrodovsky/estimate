@@ -313,15 +313,19 @@ impl<X, C> Gaussian<X, C> {
 ///
 /// ```math
 /// P \leftarrow G P G^\top, \qquad
-/// G = \left. \frac{\partial \left[ (x^- \boxplus (K y + \delta)) \boxminus (x^- \boxplus K y)
-///   \right]}{\partial \delta} \right|_{\delta = 0}
+/// G = \left. \frac{\partial \left[ (x^- \boxplus (c + \delta)) \boxminus (x^- \boxplus c)
+///   \right]}{\partial \delta} \right|_{\delta = 0}, \qquad
+/// c = x \boxminus x^-
 /// ```
 ///
 /// It is off by default; turn it on with [`with_covariance_reset`](KalmanFilter::with_covariance_reset).
 /// On $\mathbb{R}^n$, $G = I$, so it changes nothing. On a manifold, $G \approx I$ for small
 /// corrections, which is why many ESKFs skip it; it matters after large corrections, such as the
-/// first GNSS fix or a large attitude error. $G$ is [`Manifold::reset_jacobian`] when the state
-/// provides it, else central differences, which cost $2n + 1$ evaluations of $\boxplus$ and
+/// first GNSS fix or a large attitude error. $c$ is $K y$ read back through $\boxminus$: the same
+/// vector unless $K y$ is past the region where $\boxminus$ undoes $\boxplus$ (over $\pi$ on
+/// $SO(3)$). There $G$ at $K y$ would be ill-conditioned, and singular for a full turn, while $c$
+/// is the shorter correction to the same posterior. $G$ is [`Manifold::reset_jacobian`] when the
+/// state provides it, else central differences, which cost $2n + 1$ evaluations of $\boxplus$ and
 /// $\boxminus$. The [`UnscentedKalmanFilter`] has the same reset.
 ///
 /// # Error handling
@@ -620,7 +624,7 @@ where
         let mut covariance = self.belief.covariance.clone();
         covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
         if self.covariance_reset {
-            reset_covariance(prior, &correction, &mut covariance)?;
+            reset_covariance(prior, &posterior, &mut covariance)?;
         }
         self.belief = Gaussian {
             mean: posterior,
@@ -933,7 +937,7 @@ where
 /// P \leftarrow G P G^\top, \qquad
 /// G = \left. \frac{\partial \left[ (x^- \boxplus (c + \delta)) \boxminus (x^- \boxplus c)
 ///   \right]}{\partial \delta} \right|_{\delta = 0}, \qquad
-/// c = K (z \boxminus \hat z)
+/// c = x \boxminus x^-
 /// ```
 ///
 /// It is off by default; turn it on with
@@ -941,8 +945,10 @@ where
 /// $G = I$, so it changes nothing. On a manifold, $G \approx I$ for small corrections, where the
 /// difference is second order. After large ones, such as a large initial attitude error on
 /// $SO(3)$, the filter without it is overconfident, and a gate on the NIS can then reject good
-/// measurements. $G$ is [`Manifold::reset_jacobian`] when the state provides it, else central
-/// differences, which cost $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
+/// measurements. $c$ is the correction $K (z \boxminus \hat z)$ read back through $\boxminus$,
+/// which keeps $G$ well-conditioned when the correction is past $\pi$ on $SO(3)$. $G$ is
+/// [`Manifold::reset_jacobian`] when the state provides it, else central differences, which cost
+/// $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
 ///
 /// # Examples
 ///
@@ -1355,7 +1361,7 @@ where
         let mut covariance = self.belief.covariance.clone();
         covariance.update_from_gain(&gain)?;
         if self.covariance_reset {
-            reset_covariance(prior, &correction, &mut covariance)?;
+            reset_covariance(prior, &posterior, &mut covariance)?;
         }
         self.belief = Gaussian {
             mean: posterior,
@@ -2218,27 +2224,34 @@ where
 }
 
 /// The covariance reset shared by the Kalman and unscented filters: moves $P$ from the tangent
-/// space at the prior to the one at the posterior.
+/// space at the prior $x^-$ to the one at the posterior $x$.
 ///
 /// ```math
 /// P \leftarrow G P G^\top, \qquad
 /// G = \left. \frac{\partial \left[ (x^- \boxplus (c + \delta)) \boxminus (x^- \boxplus c)
-///   \right]}{\partial \delta} \right|_{\delta = 0}
+///   \right]}{\partial \delta} \right|_{\delta = 0}, \qquad
+/// c = x \boxminus x^-
 /// ```
+///
+/// $c$ is the update's correction $K y$ read back through $\boxminus$. The two are equal while
+/// $K y$ is inside the region where $\boxminus$ undoes $\boxplus$. Past it, such as a correction
+/// over $\pi$ on $SO(3)$, $c$ is the shorter correction to the same posterior. $G$ at $K y$ would
+/// be ill-conditioned there, and singular for a full turn, where it would collapse $P$.
 ///
 /// $G$ is [`Manifold::reset_jacobian`] when the state knows it, else central differences. Callers
 /// pass a temporary covariance and commit it only on `Ok`, so an error leaves their belief as it
 /// was.
-fn reset_covariance<T, X, C>(prior: &X, correction: &Tangent<X>, covariance: &mut C) -> Result<(), FilterError>
+fn reset_covariance<T, X, C>(prior: &X, posterior: &X, covariance: &mut C) -> Result<(), FilterError>
 where
     T: RealField,
     X: Manifold<Scalar = T>,
     C: Covariance<T, X::Dim>,
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
 {
-    let reset_jacobian = match prior.reset_jacobian(correction) {
+    let correction = posterior.boxminus(prior);
+    let reset_jacobian = match prior.reset_jacobian(&correction) {
         Some(exact) => exact,
-        None => central_difference(correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
+        None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
     };
     let (rows, cols) = reset_jacobian.shape_generic();
     covariance.propagate(&reset_jacobian, &OMatrix::zeros_generic(rows, cols))
@@ -3123,6 +3136,47 @@ mod tests {
         );
         std::println!("correction {correction} rad moved P by {moved} of its norm; UKF and EKF differ by {gap}");
         assert!(gap < 1e-8, "UKF and EKF resets differ by {gap}");
+    }
+
+    /// The reset depends only on where the update lands. On $SO(3)$ a correction past $\pi$
+    /// resets $P$ as the shorter correction to the same posterior does, in the EKF and the UKF.
+    /// Taken at the long correction, $G$ would be singular for a full turn and collapse $P$.
+    #[test]
+    fn covariance_reset_takes_the_correction_read_back_through_boxminus() {
+        type Updated = Result<(Attitude, Matrix3<f64>), FilterError>;
+        let prior = Attitude::from_rotation_vector(&Vector3::new(0.3, -0.2, 1.0));
+        // P = R, so K = I/2 and the correction is half the measurement.
+        let covariance = Matrix3::identity() * 0.2_f64.powi(2);
+        let sensor = Offset(prior);
+        let axis = Vector3::new(2.0, -1.0, 2.0) / 3.0;
+        let extended = |measurement: &Vector3<f64>| -> Updated {
+            let mut filter = Ekf::new(prior, Dense::new(covariance)?)?.with_covariance_reset(true);
+            filter.update(&sensor, measurement)?;
+            Ok((*filter.belief().mean(), filter.belief().covariance().dense()))
+        };
+        let unscented = |measurement: &Vector3<f64>| -> Updated {
+            let mut filter = Ukf::new(prior, Dense::new(covariance)?)?.with_covariance_reset(true);
+            filter.update(&sensor, measurement)?;
+            Ok((*filter.belief().mean(), filter.belief().covariance().dense()))
+        };
+        // A full turn lands back on the prior, and 3π/2 lands where -π/2 does.
+        for (long, short) in [(2.0 * PI, 0.0), (1.5 * PI, -0.5 * PI)] {
+            let (long_measurement, short_measurement) = (axis * (2.0 * long), axis * (2.0 * short));
+            let updates = [
+                ("EKF", extended(&long_measurement), extended(&short_measurement)),
+                ("UKF", unscented(&long_measurement), unscented(&short_measurement)),
+            ];
+            for (name, long_update, short_update) in updates {
+                let (long_mean, long_covariance) = long_update.unwrap();
+                let (short_mean, short_covariance) = short_update.unwrap();
+                assert!(long_mean.boxminus(&short_mean).norm() < 1e-9);
+                let gap = (long_covariance - short_covariance).norm() / short_covariance.norm();
+                assert!(
+                    gap < 1e-8,
+                    "{name}: a correction of {long} rad reset P {gap} away from {short} rad"
+                );
+            }
+        }
     }
 
     /// $\mathbb{R}^2$ with a reset Jacobian full of NaN, so that only the reset can fail.

@@ -204,25 +204,25 @@ With the defaults (seed 25, 100 runs, 600 epochs) and `--release`:
 
 ```text
 filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
-EKF So3<Right>   0.0201   5.873 [2.539, 3.499]  84.2%       -                                  2.15
+EKF So3<Right>   0.0201   5.873 [2.539, 3.499]  84.2%       -                                  2.29
   accelerometer        -  -                                   4.292 [2.539, 3.499]  95.0%       -
   magnetometer        -  -                                   3.193 [2.539, 3.499]  91.2%       -
   after 5 s: NEES 3.035 (91.7% in), accelerometer NIS 2.986 (96.7% in), magnetometer NIS 2.993 (95.8% in)
   after 5 s: attitude RMSE 0.522°, largest 3.119°; during the tumble, largest change between epochs 0.495°
   accelerometer gate: rejected 6000 of 6000 burst epochs, 39 of 49100 others (0.08%)
-EKF So3<Left>    0.0201   5.873 [2.539, 3.499]  84.2%       -                                  2.04
+EKF So3<Left>    0.0201   5.873 [2.539, 3.499]  84.2%       -                                  2.18
   accelerometer        -  -                                   4.292 [2.539, 3.499]  95.0%       -
   magnetometer        -  -                                   3.193 [2.539, 3.499]  91.2%       -
   after 5 s: NEES 3.035 (91.7% in), accelerometer NIS 2.986 (96.7% in), magnetometer NIS 2.993 (95.8% in)
   after 5 s: attitude RMSE 0.522°, largest 3.119°; during the tumble, largest change between epochs 0.495°
   accelerometer gate: rejected 6000 of 6000 burst epochs, 39 of 49100 others (0.08%)
-  no magnetometer   0.0323   5.976 [2.539, 3.499]  79.2%       -                                  1.44
+  no magnetometer   0.0323   5.976 [2.539, 3.499]  79.2%       -                                  1.53
   accelerometer        -  -                                   4.291 [2.539, 3.499]  94.6%       -
   magnetometer        - (off after 5 s)
   after 5 s: NEES 3.147 (86.2% in), accelerometer NIS 2.987 (96.2% in)
   after 5 s: attitude RMSE 1.603°, largest 5.906°; during the tumble, largest change between epochs 0.495°
   accelerometer gate: rejected 6000 of 6000 burst epochs, 40 of 49100 others (0.08%)
-right and left estimates differ by at most 2.23e-9°; the filter's quaternion was opposite the truth's on 46571 epochs
+right and left estimates differ by at most 1.61e-9°; the filter's quaternion was opposite the truth's on 46571 epochs
 run 0, world-frame yaw deviation: 0.475° at 5 s, 2.158° at 60 s without the magnetometer, 0.467° with it
 ```
 
@@ -392,37 +392,37 @@ With the defaults (seed 31) and `--release`:
 ```text
 stress test from 150°; converged: error under 5° from then to the end; settled: from 5 s after that
 filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
-EKF right        1.1901  7207.885 [2.539, 3.499]   0.0%     -                                  3.09
-  accelerometer        -  -                                  1900.859 [2.539, 3.499]   0.0%     -
-  magnetometer        -  -                                  66.725 [2.539, 3.499]  82.2%       -
-  converged in 17 of 100 runs, median 5.7 s; settled: NEES 2.894, attitude RMSE 0.500°; mean not converged on 0 steps
+EKF right        1.2047  6555.574 [2.539, 3.499]   0.0%     -                                  2.25
+  accelerometer        -  -                                  1872.828 [2.539, 3.499]   0.0%     -
+  magnetometer        -  -                                  66.370 [2.539, 3.499]  82.2%       -
+  converged in 17 of 100 runs, median 5.4 s; settled: NEES 2.898, attitude RMSE 0.501°; mean not converged on 0 steps
   gate, armed and outside bursts: rejected 99.9% of accelerometer updates in the runs that did not converge, 0.16% in those that did
-UKF right        1.0413  6155.830 [2.539, 3.499]   0.0%     -                                  25.13
+UKF right        1.0413  6155.830 [2.539, 3.499]   0.0%     -                                  18.15
   accelerometer        -  -                                  473.946 [2.539, 3.499]   0.0%      -
   magnetometer        -  -                                  38.956 [2.539, 3.499]  82.5%       -
   converged in 46 of 100 runs, median 4.9 s; settled: NEES 2.956, attitude RMSE 0.512°; mean not converged on 0 steps
   gate, armed and outside bursts: rejected 99.9% of accelerometer updates in the runs that did not converge, 0.19% in those that did
-UKF+reset right   0.9997  4358.570 [2.539, 3.499]   0.0%     -                                  25.88
+UKF+reset right   0.9997  4358.570 [2.539, 3.499]   0.0%     -                                  18.89
   accelerometer        -  -                                  300.762 [2.539, 3.499]   0.0%      -
   magnetometer        -  -                                  37.122 [2.539, 3.499]  82.3%       -
   converged in 49 of 100 runs, median 4.4 s; settled: NEES 2.996, attitude RMSE 0.515°; mean not converged on 0 steps
   gate, armed and outside bursts: rejected 99.9% of accelerometer updates in the runs that did not converge, 0.10% in those that did
-EKF left         1.1901  7207.885 [2.539, 3.499]   0.0%     -                                  2.85
-  accelerometer        -  -                                  1900.859 [2.539, 3.499]   0.0%     -
-  magnetometer        -  -                                  66.725 [2.539, 3.499]  82.2%       -
-  converged in 17 of 100 runs, median 5.7 s; settled: NEES 2.894, attitude RMSE 0.500°; mean not converged on 0 steps
+EKF left         1.2047  6555.574 [2.539, 3.499]   0.0%     -                                  2.15
+  accelerometer        -  -                                  1872.828 [2.539, 3.499]   0.0%     -
+  magnetometer        -  -                                  66.370 [2.539, 3.499]  82.2%       -
+  converged in 17 of 100 runs, median 5.4 s; settled: NEES 2.898, attitude RMSE 0.501°; mean not converged on 0 steps
   gate, armed and outside bursts: rejected 99.9% of accelerometer updates in the runs that did not converge, 0.16% in those that did
-UKF left         0.7642  2521.419 [2.539, 3.499]   0.0%     -                                  23.92
+UKF left         0.7642  2521.419 [2.539, 3.499]   0.0%     -                                  17.66
   accelerometer        -  -                                  673.058 [2.539, 3.499]   0.0%      -
   magnetometer        -  -                                  32.683 [2.539, 3.499]  83.3%       -
   converged in 67 of 100 runs, median 2.8 s; settled: NEES 2.985, attitude RMSE 0.512°; mean not converged on 0 steps
   gate, armed and outside bursts: rejected 100.0% of accelerometer updates in the runs that did not converge, 0.15% in those that did
-UKF+reset left   1.0180  4434.711 [2.539, 3.499]   0.0%     -                                  25.27
+UKF+reset left   1.0180  4434.711 [2.539, 3.499]   0.0%     -                                  18.50
   accelerometer        -  -                                  220.157 [2.539, 3.499]   0.0%      -
   magnetometer        -  -                                  38.185 [2.539, 3.499]  82.3%       -
   converged in 61 of 100 runs, median 5.1 s; settled: NEES 3.009, attitude RMSE 0.517°; mean not converged on 0 steps
   gate, armed and outside bursts: rejected 99.9% of accelerometer updates in the runs that did not converge, 0.15% in those that did
-right and left estimates differ by at most 4.90e-7° (EKF), 179.9° (UKF), 180.0° (UKF+reset)
+right and left estimates differ by at most 5.00e-7° (EKF), 179.9° (UKF), 180.0° (UKF+reset)
 
 initial error sweep, right perturbation, 100 runs of 30 s; NEES: run-averaged over the first 5 s, then over the converged runs once settled
          ------------ EKF -------------   ------------ UKF -------------   --------- UKF+reset ----------
@@ -430,12 +430,12 @@ error    runs  median    NEES early settled  runs  median    NEES early settled 
   10°     100   0.1 s      3.073e0    3.07   100   0.1 s      3.322e0    3.07   100   0.1 s      3.068e0    3.07
   30°     100   0.4 s      1.217e1    3.00   100   1.1 s      5.152e1    3.05   100   0.3 s      9.508e0    3.00
   50°     100   1.3 s      9.807e1    3.06    99   2.4 s      9.920e2    3.12   100   0.7 s      3.966e1    3.03
-  70°      97   3.4 s      2.077e3    3.11    92   4.6 s      2.830e3    3.13    99   1.7 s      5.406e2    3.05
-  90°      89   5.5 s      5.768e3    3.03    64   5.3 s      1.138e4    2.95    95   3.1 s      2.075e3    2.99
- 110°      46   6.2 s      2.570e4    3.08    53   4.9 s      2.533e4    3.08    75   2.8 s      6.269e3    3.05
- 130°      30   5.5 s      4.509e4    2.97    46   4.7 s      5.482e4    2.98    55   3.9 s      1.886e4    3.11
- 150°      15   5.4 s      8.110e5    2.98    49   3.6 s      6.040e4    2.93    43   3.0 s      4.222e4    2.97
- 170°       3   2.8 s      1.421e5    2.65    33   5.2 s      1.007e5    3.20    31   5.0 s      5.431e4    3.30
+  70°      97   3.4 s      2.133e3    3.11    92   4.6 s      2.830e3    3.13    99   1.7 s      5.406e2    3.05
+  90°      90   5.5 s      4.490e3    3.00    64   5.3 s      1.138e4    2.95    95   3.1 s      2.075e3    2.99
+ 110°      46   6.3 s      1.714e4    3.09    53   4.9 s      2.533e4    3.08    75   2.8 s      6.269e3    3.05
+ 130°      30   5.6 s      2.870e4    2.96    46   4.7 s      5.482e4    2.98    55   3.9 s      1.886e4    3.11
+ 150°      15   5.4 s      5.385e4    2.98    49   3.6 s      6.040e4    2.93    43   3.0 s      4.222e4    2.97
+ 170°       3   3.0 s      1.201e5    2.69    33   5.2 s      1.007e5    3.20    31   5.0 s      5.431e4    3.30
 
 tumble rate sweep, right perturbation, from 10°; NEES run-averaged over the tumble (4 to 8 s), 95% bounds [2.539, 3.499], and % of its epochs in
                ------------ fixed axis ------------   ------------- nutating -------------
@@ -448,7 +448,7 @@ rate (rad/s)       EKF NEES           UKF NEES           EKF NEES           UKF 
        50.27        3.009 100.0%        3.023 100.0%      711.030   2.5%      714.222   2.5%    9.67°,   9.66°
       100.53        2.894  92.5%        2.912  92.5%    69486.573   0.0%    72720.274   0.0%   88.03°,  87.23°
 
-runtime per epoch (10 predictions, up to 2 updates and the gate's clone), right perturbation: EKF 3.09 µs, UKF 25.13 µs (8.1×), UKF+reset 25.88 µs (8.4×)
+runtime per epoch (10 predictions, up to 2 updates and the gate's clone), right perturbation: EKF 2.25 µs, UKF 18.15 µs (8.1×), UKF+reset 18.89 µs (8.4×)
 one gyro step at 100.5 rad/s, right perturbation: EKF and UKF means differ by 1.2e-16 rad, covariances by 4.6e-16 of their size
 one gyro step at 100.5 rad/s, left perturbation: EKF and UKF means differ by 3.7e-16 rad, covariances by 8.8e-16 of their size
 UKF sigma-point mean: FilterError::NotConverged on 0 steps, over every filter and run
@@ -465,7 +465,7 @@ Up to 30°, all three converge in every run. Beyond that they part (runs converg
 
 | Initial error | 50° | 70° | 90° | 110° | 130° | 150° | 170° |
 |---|---|---|---|---|---|---|---|
-| EKF | 100 | 97 | 89 | 46 | 30 | 15 | 3 |
+| EKF | 100 | 97 | 90 | 46 | 30 | 15 | 3 |
 | UKF | 99 | 92 | 64 | 53 | 46 | 49 | 33 |
 | UKF+reset | 100 | 99 | 95 | 75 | 55 | 43 | 31 |
 
@@ -476,8 +476,8 @@ At 150° and 170° the two UKFs are level, and both converge in far more runs th
 stress test agrees: from 150°, 17 of 100 EKF runs converge, against 46 (right) and 67 (left) for
 the UKF, and 49 and 61 with the reset.
 
-Once a run has converged, every filter is consistent: the settled NEES is between 2.89 and 3.01
-in the stress test and between 2.65 and 3.30 across the sweep, and the attitude RMSE is 0.50° to
+Once a run has converged, every filter is consistent: the settled NEES is between 2.90 and 3.01
+in the stress test and between 2.69 and 3.30 across the sweep, and the attitude RMSE is 0.50° to
 0.52°, as in the EKF results above.
 
 ### Why the reset decides it
@@ -571,8 +571,8 @@ model: a coning correction from gyro sub-samples, or a faster gyro.
 ### Runtime
 
 Per epoch (ten predictions, up to two updates and the gate's clone), with the right perturbation,
-in the run above: the EKF takes 3.1 µs, the UKF 25.1 µs (8.1×) and the UKF with the reset
-25.9 µs (8.4×). Timings vary by a few tenths with the machine's load; the ratio holds at about 8.
+in the run above: the EKF takes 2.25 µs, the UKF 18.15 µs (8.1×) and the UKF with the reset
+18.89 µs (8.4×). Timings vary by a few tenths with the machine's load; the ratio holds at about 8.
 A UKF prediction maps seven sigma points, each a quaternion product, and averages them on
 $SO(3)$, while the EKF's is one product $F P F^\top$. The reset adds a central-difference
 Jacobian, three pairs of $\boxplus$/$\boxminus$, per update.

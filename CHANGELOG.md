@@ -86,6 +86,19 @@ minor version bump (0.x) may contain breaking changes.
   keeps its data on the heap (`ParticleVec`) holds heap memory for the stored predicts alone:
   15 particle sets instead of 120 in `epidemic_delayed`.
 
+### Fixed
+
+- The covariance reset of `KalmanFilter` and `UnscentedKalmanFilter` takes $G$ at the correction
+  read back through $\boxminus$, $x \boxminus x^-$, instead of at $K y$. This changes released
+  behavior: the EKF's reset has been there since 0.1.0. The two agree unless $K y$ is past the
+  region where $\boxminus$ undoes $\boxplus$, which on $SO(3)$ means a correction over $\pi$, as a
+  filter far from the truth can make. There $G$ at $K y$ was ill-conditioned, and singular for a
+  full turn, where it collapsed $P$ toward rank one and left the filter overconfident. In the
+  `attitude_ukf` example (#31), 70 of about a million EKF updates made such a correction: the
+  EKF's NEES over the 150° stress test drops from 7208 to 6556, and from 90° one more run of 100
+  converges. The `attitude` example (#25) never makes one, and its results change only by
+  rounding.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

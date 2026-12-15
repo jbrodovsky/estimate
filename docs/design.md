@@ -80,7 +80,10 @@ decisions that shape the code.
     linearization traits with their exact matrices. The covariance reset $P \leftarrow G P G^\top$
     is opt-in (`with_covariance_reset`), off by default. $G$ comes from the provided
     `Manifold::reset_jacobian` when a state knows it ($\mathbb{R}^n$ returns $I$ exactly), else
-    central differences, which round away for states with very large coordinates. Predict and update compute into temporaries and commit last, so
+    central differences, which round away for states with very large coordinates. $G$ is taken at
+    the correction read back through $\boxminus$, $x \boxminus x^-$, not at $K y$: past $\pi$ on
+    $SO(3)$ the two differ, and $G$ at $K y$ is singular for a full turn (found by the attitude
+    UKF example, #31, 2026-12-14). Predict and update compute into temporaries and commit last, so
     a failed step leaves the belief bit-identical. Approved by James, 2026-12-08.
 14. **Naming:** functions and variables have descriptive names (`transition`, `observe`,
     `process_noise`, `measurement_noise`, `kalman_gain`, `innovation_covariance`), never bare
