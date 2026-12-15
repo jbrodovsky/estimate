@@ -21,7 +21,7 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 | Information      | ✓ | | | | | | |
 | Particle         | | ✓ | | ✓ | | ○ | |
 | Histogram        | | ● | | | | | ✓ |
-| Rollback fusion  | | ✓ | | ● | | | |
+| Rollback fusion  | | ✓ | | ✓ | | | |
 | Delayed horizon  | | ✓ | | | | | |
 | EnKF             | | | | ✓ | | ✓ | |
 | RBPF             | ✓ | ✓ | | | | | ✓ |
@@ -45,7 +45,7 @@ the UKF against the EKF at large initial errors and high rates.
 
 [**Epidemic (SEIR)**](epidemic.md): an outbreak tracked from noisy, delayed case counts while
 learning the transmission rate. Count likelihoods, a positive-reals manifold, model comparison by
-marginal likelihood, and ensemble forecasting.
+marginal likelihood, nowcasting from backfilled reports by rollback, and ensemble forecasting.
 
 [**Battery state of charge**](battery.md): an equivalent-circuit cell model, run unchanged on the
 desktop and on a Cortex-M4F with `f32` and no allocation. Includes the flat-OCV observability

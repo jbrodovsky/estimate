@@ -320,8 +320,9 @@ impl<X, C> Gaussian<X, C> {
 /// It is off by default; turn it on with [`with_covariance_reset`](KalmanFilter::with_covariance_reset).
 /// On $\mathbb{R}^n$, $G = I$, so it changes nothing. On a manifold, $G \approx I$ for small
 /// corrections, which is why many ESKFs skip it; it matters after large corrections, such as the
-/// first GNSS fix or a large attitude error. $G$ is taken by central finite differences, which
-/// costs $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
+/// first GNSS fix or a large attitude error. $G$ is [`Manifold::reset_jacobian`] when the state
+/// provides it, else central differences, which cost $2n + 1$ evaluations of $\boxplus$ and
+/// $\boxminus$. The [`UnscentedKalmanFilter`] has the same reset.
 ///
 /// # Error handling
 ///
@@ -619,12 +620,7 @@ where
         let mut covariance = self.belief.covariance.clone();
         covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
         if self.covariance_reset {
-            let reset_jacobian = match prior.reset_jacobian(&correction) {
-                Some(exact) => exact,
-                None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
-            };
-            let (rows, cols) = reset_jacobian.shape_generic();
-            covariance.propagate(&reset_jacobian, &OMatrix::zeros_generic(rows, cols))?;
+            reset_covariance(prior, &correction, &mut covariance)?;
         }
         self.belief = Gaussian {
             mean: posterior,
@@ -927,8 +923,26 @@ where
 /// The scaling is set by [`UnscentedParameters`]. As with [`KalmanFilter`], predict and update
 /// compute into temporaries and commit last, so on `Err` the belief is unchanged.
 ///
-/// The posterior covariance is not transported from the tangent space at $x^-$ to the one at
-/// $x$; for small corrections the difference is second order.
+/// # Covariance reset
+///
+/// After $x = x^- \boxplus K (z \boxminus \hat z)$, $P$ is still expressed in the tangent space
+/// at $x^-$. The optional reset moves it to the tangent space at $x$, exactly as the
+/// [`KalmanFilter`'s](KalmanFilter#covariance-reset) does:
+///
+/// ```math
+/// P \leftarrow G P G^\top, \qquad
+/// G = \left. \frac{\partial \left[ (x^- \boxplus (c + \delta)) \boxminus (x^- \boxplus c)
+///   \right]}{\partial \delta} \right|_{\delta = 0}, \qquad
+/// c = K (z \boxminus \hat z)
+/// ```
+///
+/// It is off by default; turn it on with
+/// [`with_covariance_reset`](UnscentedKalmanFilter::with_covariance_reset). On $\mathbb{R}^n$,
+/// $G = I$, so it changes nothing. On a manifold, $G \approx I$ for small corrections, where the
+/// difference is second order. After large ones, such as a large initial attitude error on
+/// $SO(3)$, the filter without it is overconfident, and a gate on the NIS can then reject good
+/// measurements. $G$ is [`Manifold::reset_jacobian`] when the state provides it, else central
+/// differences, which cost $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
 ///
 /// # Examples
 ///
@@ -971,6 +985,8 @@ where
     belief: Gaussian<X, C>,
     parameters: UnscentedParameters<X::Scalar>,
     mean_options: MeanOptions<X::Scalar>,
+    /// Whether to apply $P \leftarrow G P G^\top$ after each update.
+    covariance_reset: bool,
 }
 
 /// The unscented Kalman filter with a dense covariance.
@@ -998,8 +1014,8 @@ where
 {
     /// An unscented Kalman filter from an initial mean and covariance.
     ///
-    /// The scaling defaults to [`UnscentedParameters::default`] and the sigma-point mean to
-    /// [`MeanOptions::default`].
+    /// The scaling defaults to [`UnscentedParameters::default`], the sigma-point mean to
+    /// [`MeanOptions::default`], and the covariance reset is off.
     ///
     /// # Arguments
     ///
@@ -1047,6 +1063,7 @@ where
             belief: Gaussian { mean, covariance },
             parameters: UnscentedParameters::default(),
             mean_options: MeanOptions::default(),
+            covariance_reset: false,
         })
     }
 
@@ -1109,6 +1126,38 @@ where
         self
     }
 
+    /// Turns the covariance reset $P \leftarrow G P G^\top$ on or off.
+    ///
+    /// See [Covariance reset](UnscentedKalmanFilter#covariance-reset).
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Whether to reset the covariance after each update.
+    ///
+    /// # Returns
+    ///
+    /// The filter, with the setting applied.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Ukf;
+    /// use estimate::manifold::so3::{Right, So3};
+    /// use estimate::nalgebra::Matrix3;
+    ///
+    /// let filter: Ukf<So3<f64, Right>> =
+    ///     Ukf::new(So3::identity(), Dense::new(Matrix3::identity())?)?.with_covariance_reset(true);
+    /// assert!(filter.covariance_reset());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_covariance_reset(mut self, enabled: bool) -> Self {
+        self.covariance_reset = enabled;
+        self
+    }
+
     /// The unscented scaling.
     ///
     /// # Returns
@@ -1149,6 +1198,28 @@ where
     /// ```
     pub const fn mean_options(&self) -> &MeanOptions<T> {
         &self.mean_options
+    }
+
+    /// Whether the covariance reset is on.
+    ///
+    /// # Returns
+    ///
+    /// `true` if updates apply $P \leftarrow G P G^\top$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Ukf;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let filter = Ukf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// assert!(!filter.covariance_reset());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn covariance_reset(&self) -> bool {
+        self.covariance_reset
     }
 
     /// $\sqrt{(n + \lambda) P}$ and the weights, for the current belief.
@@ -1234,7 +1305,7 @@ where
     type Report = GaussianReport<T, <H::Z as Manifold>::Dim>;
 
     /// ẑ = mean_𝓜 h(𝒳ᵢ), S = Σ wᵢᶜ (𝒵ᵢ ⊟ ẑ)(·)ᵀ + R, K = P_xz S⁻¹,
-    /// x = x⁻ ⊞ K (z ⊟ ẑ), P = P⁻ − K S Kᵀ.
+    /// x = x⁻ ⊞ K (z ⊟ ẑ), P = P⁻ − K S Kᵀ, then the optional reset.
     fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError> {
         let prior = &self.belief.mean;
         let (root, weights) = self.sigma_spread()?;
@@ -1283,6 +1354,9 @@ where
         }
         let mut covariance = self.belief.covariance.clone();
         covariance.update_from_gain(&gain)?;
+        if self.covariance_reset {
+            reset_covariance(prior, &correction, &mut covariance)?;
+        }
         self.belief = Gaussian {
             mean: posterior,
             covariance,
@@ -2143,6 +2217,33 @@ where
     matrix * half.clone() + transposed * half
 }
 
+/// The covariance reset shared by the Kalman and unscented filters: moves $P$ from the tangent
+/// space at the prior to the one at the posterior.
+///
+/// ```math
+/// P \leftarrow G P G^\top, \qquad
+/// G = \left. \frac{\partial \left[ (x^- \boxplus (c + \delta)) \boxminus (x^- \boxplus c)
+///   \right]}{\partial \delta} \right|_{\delta = 0}
+/// ```
+///
+/// $G$ is [`Manifold::reset_jacobian`] when the state knows it, else central differences. Callers
+/// pass a temporary covariance and commit it only on `Ok`, so an error leaves their belief as it
+/// was.
+fn reset_covariance<T, X, C>(prior: &X, correction: &Tangent<X>, covariance: &mut C) -> Result<(), FilterError>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    let reset_jacobian = match prior.reset_jacobian(correction) {
+        Some(exact) => exact,
+        None => central_difference(correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
+    };
+    let (rows, cols) = reset_jacobian.shape_generic();
+    covariance.propagate(&reset_jacobian, &OMatrix::zeros_generic(rows, cols))
+}
+
 /// Whether a state holds only finite values, checked through $x \boxminus x$ so it works on any
 /// manifold: a NaN or $\pm\infty$ anywhere in $x$ makes it NaN.
 fn is_finite<T: RealField, X: Manifold<Scalar = T>>(state: &X) -> bool
@@ -2927,6 +3028,171 @@ mod tests {
             Err(FilterError::NotPositiveDefinite)
         );
         assert_eq!(filter, before);
+    }
+
+    /// On $\mathbb{R}^n$, $G = I$: the UKF's reset changes nothing, even with a nonlinear sensor.
+    #[test]
+    fn ukf_covariance_reset_is_identity_on_euclidean() {
+        let motion = planar_constant_velocity();
+        let mean = nalgebra::Vector4::new(1.0, -6.0, 0.0, 1.0);
+        let covariance = nalgebra::Matrix4::from_diagonal(&nalgebra::Vector4::new(1.0, 1.0, 0.25, 0.25));
+        let mut plain = Ukf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        let mut reset = Ukf::new(mean, Dense::new(covariance).unwrap())
+            .unwrap()
+            .with_covariance_reset(true);
+        assert!(!plain.covariance_reset() && reset.covariance_reset());
+        for measurement in [
+            Vector2::new(5.1, -1.35),
+            Vector2::new(4.0, -1.3),
+            Vector2::new(3.2, -1.2),
+        ] {
+            for filter in [&mut plain, &mut reset] {
+                filter.predict(&motion, &Vector1::zeros()).unwrap();
+                filter.update(&RangeBearing, &measurement).unwrap();
+            }
+        }
+        assert!((plain.belief().mean() - reset.belief().mean()).norm() < 1e-12);
+        let difference = plain.belief().covariance().dense() - reset.belief().covariance().dense();
+        assert!(difference.norm() < 1e-12);
+    }
+
+    /// The attitude's offset from a reference, $z = x \boxminus x_r$. Sigma points about $x_r$
+    /// map to their exact offsets $\pm L_i$, and $H = I$, so at $x_r$ the UKF and the EKF make the
+    /// same update and differ only in what follows it.
+    struct Offset(Attitude);
+
+    impl MeasurementModel<Attitude> for Offset {
+        type Z = Vector3<f64>;
+    }
+
+    impl GaussianMeasurement<Attitude> for Offset {
+        fn observe(&self, state: &Attitude) -> Vector3<f64> {
+            state.boxminus(&self.0)
+        }
+        fn measurement_noise(&self, _state: &Attitude) -> Matrix3<f64> {
+            Matrix3::identity() * 0.2_f64.powi(2)
+        }
+    }
+
+    impl LinearizeMeasurement<Attitude> for Offset {}
+
+    /// On $SO(3)$, after a correction of about 1.2 rad, the UKF's reset is the EKF's: the same
+    /// update followed by the same $G P G^\top$.
+    #[test]
+    fn ukf_covariance_reset_matches_ekf_on_so3() {
+        let prior = Attitude::from_rotation_vector(&Vector3::new(0.3, -0.2, 1.0));
+        let covariance = Matrix3::new(0.25, 0.05, 0.0, 0.05, 0.2, -0.03, 0.0, -0.03, 0.3);
+        let sensor = Offset(prior);
+        let measurement = Vector3::new(1.0, -0.7, 0.8);
+        let unscented = Ukf::new(prior, Dense::new(covariance).unwrap()).unwrap();
+        let extended = Ekf::new(prior, Dense::new(covariance).unwrap()).unwrap();
+
+        let mut plain_unscented = unscented.clone();
+        let mut plain_extended = extended.clone();
+        plain_unscented.update(&sensor, &measurement).unwrap();
+        plain_extended.update(&sensor, &measurement).unwrap();
+        let mut reset_unscented = unscented.with_covariance_reset(true);
+        let mut reset_extended = extended.with_covariance_reset(true);
+        reset_unscented.update(&sensor, &measurement).unwrap();
+        reset_extended.update(&sensor, &measurement).unwrap();
+
+        let mean_gap = |first: &Attitude, second: &Attitude| first.boxminus(second).norm();
+        let covariance_gap = |first: &Dense<f64, nalgebra::U3>, second: &Dense<f64, nalgebra::U3>| {
+            (first.dense() - second.dense()).norm()
+        };
+        // The same update without the reset, so any difference below is the reset's.
+        assert!(mean_gap(plain_unscented.belief().mean(), plain_extended.belief().mean()) < 1e-8);
+        assert!(
+            covariance_gap(
+                plain_unscented.belief().covariance(),
+                plain_extended.belief().covariance()
+            ) < 1e-8
+        );
+        // The reset matters here: G is far from I.
+        let correction = plain_unscented.belief().mean().boxminus(&prior).norm();
+        let moved = covariance_gap(
+            reset_unscented.belief().covariance(),
+            plain_unscented.belief().covariance(),
+        ) / plain_unscented.belief().covariance().dense().norm();
+        assert!(moved > 0.05, "the reset moved P by only {moved} of its norm");
+        // And it is the EKF's reset.
+        assert!(mean_gap(reset_unscented.belief().mean(), reset_extended.belief().mean()) < 1e-8);
+        let gap = covariance_gap(
+            reset_unscented.belief().covariance(),
+            reset_extended.belief().covariance(),
+        );
+        std::println!("correction {correction} rad moved P by {moved} of its norm; UKF and EKF differ by {gap}");
+        assert!(gap < 1e-8, "UKF and EKF resets differ by {gap}");
+    }
+
+    /// $\mathbb{R}^2$ with a reset Jacobian full of NaN, so that only the reset can fail.
+    #[derive(Clone, Debug, PartialEq)]
+    struct PoisonedReset(Vector2<f64>);
+
+    impl Manifold for PoisonedReset {
+        type Scalar = f64;
+        type Dim = nalgebra::U2;
+        fn tangent_dim(&self) -> usize {
+            2
+        }
+        fn boxplus(&self, delta: &Vector2<f64>) -> Self {
+            Self(self.0 + delta)
+        }
+        fn boxminus(&self, base: &Self) -> Vector2<f64> {
+            self.0 - base.0
+        }
+        fn reset_jacobian(&self, _correction: &Vector2<f64>) -> Option<Matrix2<f64>> {
+            Some(Matrix2::from_element(f64::NAN))
+        }
+    }
+
+    /// Observes a [`PoisonedReset`] state directly.
+    struct PoisonedPosition;
+
+    impl MeasurementModel<PoisonedReset> for PoisonedPosition {
+        type Z = Vector2<f64>;
+    }
+
+    impl GaussianMeasurement<PoisonedReset> for PoisonedPosition {
+        fn observe(&self, state: &PoisonedReset) -> Vector2<f64> {
+            state.0
+        }
+        fn measurement_noise(&self, _state: &PoisonedReset) -> Matrix2<f64> {
+            Matrix2::identity()
+        }
+    }
+
+    impl LinearizeMeasurement<PoisonedReset> for PoisonedPosition {}
+
+    /// A reset that fails makes the update an error and leaves the belief unchanged, in the UKF
+    /// and the EKF alike.
+    #[test]
+    fn failed_covariance_reset_leaves_the_belief_unchanged() {
+        let state = PoisonedReset(Vector2::new(1.0, 2.0));
+        let covariance = Dense::new(Matrix2::identity()).unwrap();
+        let measurement = Vector2::new(1.5, 1.5);
+
+        // Without the reset the same updates succeed, so the errors below come from the reset.
+        let mut unscented = Ukf::new(state.clone(), covariance.clone()).unwrap();
+        let mut extended = Ekf::new(state, covariance).unwrap();
+        assert!(unscented.clone().update(&PoisonedPosition, &measurement).is_ok());
+        assert!(extended.clone().update(&PoisonedPosition, &measurement).is_ok());
+
+        unscented = unscented.with_covariance_reset(true);
+        let before = unscented.clone();
+        assert_eq!(
+            unscented.update(&PoisonedPosition, &measurement),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(unscented, before);
+
+        extended = extended.with_covariance_reset(true);
+        let before = extended.clone();
+        assert_eq!(
+            extended.update(&PoisonedPosition, &measurement),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(extended, before);
     }
 
     // ---- Information filter ----
