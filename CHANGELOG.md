@@ -10,6 +10,9 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,
+  histogram, EnKF, RBPF, delayed measurements), each opening with the model, assumptions and
+  predict/update equations before the implementation, and a guide to choosing a filter.
 - `UnscentedKalmanFilter::with_covariance_reset` and `UnscentedKalmanFilter::covariance_reset`:
   the opt-in covariance reset $P \leftarrow G P G^\top$ after each update, the same as
   `KalmanFilter`'s, off by default. On $SO(3)$ at large initial attitude errors the UKF without
