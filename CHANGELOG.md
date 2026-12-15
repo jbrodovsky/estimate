@@ -32,12 +32,12 @@ minor version bump (0.x) may contain breaking changes.
 - Example `attitude_ukf` (#31): the UKF against the EKF on the attitude models of #25, unchanged,
   with the right and left perturbations, from initial errors of 10° to 170° and at tumble rates up
   to 100 rad/s. The plain UKF converges in fewer runs than the EKF from 50° to 90° because its
-  posterior covariance is not moved to the new mean; with the EKF's covariance reset applied after
-  each update (a wrapper in the example), it converges in at least as many runs at every error,
-  sooner, and from 150° in three times as many. Gyro propagation is exact on $SO(3)$, so the two
-  filters are identical at any rate; a nutating tumble breaks both together at 25 rad/s, through
-  coning error in the model. The UKF costs about 8× the EKF per step, and its manifold mean never
-  failed to converge.
+  posterior covariance is not moved to the new mean; with its covariance reset on
+  (`with_covariance_reset(true)`, the EKF's reset), it converges in at least as many runs at every
+  error, sooner, and from 150° in three times as many. Gyro propagation is exact on $SO(3)$, so the
+  two filters are identical at any rate; a nutating tumble breaks both together at 25 rad/s,
+  through coning error in the model. The UKF costs about 8× the EKF per step, and its manifold mean
+  never failed to converge.
 - Example `epidemic_delayed` (#33): case reports by onset day arrive over two weeks, most of them
   after a report for a later day, and `fusion::Rollback` applies each increment to the unchanged
   particle filter at its onset day, one `update_batch` a day. Against treating the counts so far as complete, fusing only
@@ -85,6 +85,19 @@ minor version bump (0.x) may contain breaking changes.
   the filter, a replay clones it once per predict instead of once per step, and a filter that
   keeps its data on the heap (`ParticleVec`) holds heap memory for the stored predicts alone:
   15 particle sets instead of 120 in `epidemic_delayed`.
+
+### Fixed
+
+- The covariance reset of `KalmanFilter` and `UnscentedKalmanFilter` takes $G$ at the correction
+  read back through $\boxminus$, $x \boxminus x^-$, instead of at $K y$. This changes released
+  behavior: the EKF's reset has been there since 0.1.0. The two agree unless $K y$ is past the
+  region where $\boxminus$ undoes $\boxplus$, which on $SO(3)$ means a correction over $\pi$, as a
+  filter far from the truth can make. There $G$ at $K y$ was ill-conditioned, and singular for a
+  full turn, where it collapsed $P$ toward rank one and left the filter overconfident. In the
+  `attitude_ukf` example (#31), 70 of about a million EKF updates made such a correction: the
+  EKF's NEES over the 150° stress test drops from 7208 to 6556, and from 90° one more run of 100
+  converges. The `attitude` example (#25) never makes one, and its results change only by
+  rounding.
 
 ## [0.3.0] - 2026-12-14
 

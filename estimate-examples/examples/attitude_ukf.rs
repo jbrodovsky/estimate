@@ -6,9 +6,10 @@
 //! 8 s, then cones again, with bursts of linear acceleration that a gate on the accelerometer's NIS
 //! rejects. The truth is integrated at 2 kHz, and the gyro reports the mean body rate over each of
 //! its samples. Each flight is simulated once, and every filter runs on it: the EKF of the
-//! `attitude` example, the UKF, and the UKF with the EKF's covariance reset applied after each
-//! update. The UKF needs no Jacobian: it uses only the `GaussianProcess` and `GaussianMeasurement`
-//! impls of the same `Gyroscope` and `VectorSensor`. See `docs/examples/attitude.md`.
+//! `attitude` example, the UKF, and the UKF with its covariance reset on, the same reset the EKF
+//! applies after each update. The UKF needs no Jacobian: it uses only the `GaussianProcess` and
+//! `GaussianMeasurement` impls of the same `Gyroscope` and `VectorSensor`. See
+//! `docs/examples/attitude.md`.
 //!
 //! There are three experiments, each on its own flights:
 //!
@@ -127,73 +128,6 @@ impl<P: Perturbation, F> AttitudeFilter<P> for F where
         + Update<VectorSensor, Report = GaussianReport<f64, U3>>
         + Clone
 {
-}
-
-// --8<-- [start:reset_ukf]
-/// The UKF with the EKF's covariance reset after each update.
-///
-/// The UKF's posterior covariance stays in the tangent space at the prior mean $x^-$. This moves
-/// it to the one at the posterior mean $x = x^- \boxplus \delta$, as
-/// `KalmanFilter::with_covariance_reset` does for the EKF:
-///
-/// ```math
-/// P \leftarrow G P G^\top, \qquad
-/// G = \frac{\partial \left[ (x^- \boxplus (\delta + \epsilon)) \boxminus (x^- \boxplus \delta) \right]}
-///   {\partial \epsilon} \bigg|_{\epsilon = 0}
-/// ```
-///
-/// $G$ is $J_r(\delta)$ with the right perturbation and $J_l(\delta)$ with the left; it is taken
-/// here by central differences of $\boxplus$, as the EKF does on $SO(3)$. The UKF has no setter
-/// for its belief, so the reset rebuilds it from the moved mean and covariance.
-#[derive(Clone, Debug)]
-struct ResetUkf<P: Perturbation>(Ukf<So3<f64, P>>);
-
-impl<P: Perturbation> Update<VectorSensor> for ResetUkf<P> {
-    type Report = GaussianReport<f64, U3>;
-
-    fn update(&mut self, sensor: &VectorSensor, reading: &Vector3<f64>) -> Result<Self::Report, FilterError> {
-        let prior = *self.0.belief().mean();
-        let mut updated = self.0.clone();
-        let report = updated.update(sensor, reading)?;
-        let posterior = *updated.belief().mean();
-        let reset = reset_jacobian(&prior, &posterior.boxminus(&prior));
-        let covariance = reset * updated.belief().covariance().dense() * reset.transpose();
-        self.0 = Ukf::new(posterior, Dense::new(covariance)?)?
-            .with_parameters(*updated.parameters())
-            .with_mean_options(*updated.mean_options());
-        Ok(report)
-    }
-}
-// --8<-- [end:reset_ukf]
-
-impl<P: Perturbation> Filter for ResetUkf<P> {
-    type State = So3<f64, P>;
-    type Belief = Gaussian<So3<f64, P>, Dense<f64, U3>>;
-
-    fn belief(&self) -> &Self::Belief {
-        self.0.belief()
-    }
-}
-
-impl<P: Perturbation> Predict<Gyroscope> for ResetUkf<P> {
-    fn predict(&mut self, gyroscope: &Gyroscope, rate: &Vector3<f64>) -> Result<(), FilterError> {
-        self.0.predict(gyroscope, rate)
-    }
-}
-
-/// The reset Jacobian $G$ at `correction` $\delta$ from `prior` $x^-$, by central differences:
-///
-/// ```math
-/// G_{:,j} = \frac{(x^- \boxplus (\delta + \epsilon e_j)) \boxminus (x^- \boxplus (\delta - \epsilon e_j))}
-///   {2 \epsilon}
-/// ```
-fn reset_jacobian<P: Perturbation>(prior: &So3<f64, P>, correction: &Vector3<f64>) -> Matrix3<f64> {
-    let step = f64::EPSILON.cbrt();
-    Matrix3::from_columns(&[Vector3::x(), Vector3::y(), Vector3::z()].map(|direction| {
-        let forward = prior.boxplus(&(correction + direction * step));
-        let backward = prior.boxplus(&(correction - direction * step));
-        forward.boxminus(&backward) / (2.0 * step)
-    }))
 }
 
 /// What makes one experiment's flights differ.
@@ -716,7 +650,7 @@ impl Side {
         // --8<-- [start:filters]
         let extended = Ekf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true);
         let unscented = Ukf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?;
-        let reset = ResetUkf(unscented.clone());
+        let reset = Ukf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true);
         // --8<-- [end:filters]
         Ok([
             track(extended, flight, models, &mut self.extended)?,

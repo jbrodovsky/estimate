@@ -37,8 +37,8 @@ $$
 $$
 
 After a large correction on a manifold, $P$ is still expressed at $x^-$. The opt-in covariance reset
-(`with_covariance_reset(true)`) moves it to $x$ with $P \leftarrow G P G^\top$; on $\mathbb{R}^n$
-it changes nothing. The UKF has the same switch.
+(`with_covariance_reset(true)`) moves it to $x$ with $P \leftarrow G P G^\top$, with $G$ taken at
+the correction $x \boxminus x^-$; on $\mathbb{R}^n$ it changes nothing. The UKF has the same switch.
 
 Covariance for the Gaussian filters is a type parameter: a dense representation first, with
 square-root and UD forms later. See [Design decisions](../design.md).
