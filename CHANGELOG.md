@@ -10,6 +10,11 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `UnscentedKalmanFilter::with_covariance_reset` and `UnscentedKalmanFilter::covariance_reset`:
+  the opt-in covariance reset $P \leftarrow G P G^\top$ after each update, the same as
+  `KalmanFilter`'s, off by default. On $SO(3)$ at large initial attitude errors the UKF without
+  it is overconfident and converges in fewer runs than the EKF with it; with it, the UKF matches
+  or beats the EKF (found by the attitude UKF example, #31).
 - Examples `tracking_ukf` and `tracking_eif` (#27). `tracking_ukf` runs a UKF beside the EKF on the
   v0.1 radar scenario, with the same seed and the same model `impl`s; only the filter type
   changes. Through the close pass the EKF's mean NEES reaches 232 within 25 m of the radar, and
