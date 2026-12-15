@@ -137,7 +137,7 @@ How the model above maps onto the crate.
 | Gyro propagation, $Q$ | `estimate_examples::attitude::Gyroscope`: `ProcessModel` (`Input` = the measured body rate) and `GaussianProcess` once for any `P: Perturbation`, and `LinearizeProcess` once per side with the analytic $F$ |
 | Accelerometer, magnetometer | `estimate_examples::attitude::VectorSensor`, one type with the reference vector as a field: `GaussianMeasurement` with `Z = Vector3<f64>` for any side, and `LinearizeMeasurement` per side with the analytic $H$ |
 | Gating on NIS | `update` commits the posterior before it returns its `GaussianReport`, so the update runs on a clone, which replaces the filter only if `report.nis()` is under the gate |
-| Covariance reset | `KalmanFilter::with_covariance_reset(true)` applies $P \leftarrow G P G^\top$ after each update |
+| Covariance reset | `with_covariance_reset(true)`, on `KalmanFilter` or `UnscentedKalmanFilter`, applies $P \leftarrow G P G^\top$ after each update |
 | Filter | `gaussian::Ekf<So3<f64, Right>>` and `gaussian::Ekf<So3<f64, Left>>`; for the comparison, `gaussian::Ukf<So3<f64, P>>` on either side |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md) |
 
@@ -315,8 +315,9 @@ is simulated once, and three filters run on it:
 - **EKF**: the filter above, with its covariance reset on;
 - **UKF**: `gaussian::Ukf` with the default scaling ($\alpha = 1$, $\beta = 2$, $\kappa = 0$, so
   the sigma points sit $\sqrt{3}$ standard deviations out);
-- **UKF+reset**: the same UKF, with the EKF's covariance reset applied after each update. The
-  [next section](#why-the-reset-decides-it) explains why it is there.
+- **UKF+reset**: the same UKF with its covariance reset on, `with_covariance_reset(true)`, the
+  reset the EKF applies after each update. The [next section](#why-the-reset-decides-it) explains
+  why it is there.
 
 ```sh
 cargo run --release -p estimate-examples --example attitude_ukf -- --figure
@@ -357,24 +358,17 @@ Each filter is one line, from the same prior:
 
 Everything else is written once, against a private trait that names what the example needs:
 `Filter` with a Gaussian belief on $SO(3)$, `Predict<Gyroscope>`,
-`Update<VectorSensor, Report = GaussianReport<f64, U3>>` and `Clone`. The EKF, the UKF and the
-wrapper all implement it. The epoch is the one above, with the filter type generic:
+`Update<VectorSensor, Report = GaussianReport<f64, U3>>` and `Clone`. The EKF and the UKF both
+implement it. The epoch is the one above, with the filter type generic:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude_ukf.rs:epoch"
 ```
 
-The UKF's posterior covariance lives in the tangent space at its prior mean; the
-`UnscentedKalmanFilter` docs say so. The wrapper moves it to the tangent space at the posterior
-mean, as the EKF's reset does. The UKF has no setter for its belief, so the wrapper rebuilds the
-filter:
-
-```rust
---8<-- "estimate-examples/examples/attitude_ukf.rs:reset_ukf"
-```
-
-An opt-in covariance reset for the UKF itself is being added to the library. Once it lands, this
-wrapper can be replaced by that method.
+The UKF's posterior covariance lives in the tangent space at its prior mean. With
+`with_covariance_reset(true)`, it is moved to the tangent space at the posterior mean after each
+update, by the same $P \leftarrow G P G^\top$ as the EKF's reset; the `UnscentedKalmanFilter`
+docs describe it. The reset is off by default on both filters, so the plain UKF runs without it.
 
 The UKF averages its sigma points on $SO(3)$ with `weighted_mean`, which gives up with
 `FilterError::NotConverged` after a bounded number of iterations. Every step goes through
@@ -495,11 +489,11 @@ the larger yaw error, and the filter becomes overconfident. The reset, $P \lefta
 turns it back.
 
 The EKF above has always applied it (`with_covariance_reset(true)`), because its first
-corrections are large. The UKF in the library does not, since for small corrections the difference
-is second order. From large initial errors the corrections are tens of degrees. Every filter is
-overconfident while it converges, but the plain UKF most of all. Its NEES over the first 5 s
-averages 52 from 30°, against 12 for the EKF and 9.5 for the UKF with the reset, and 990 against
-98 and 40 from 50°. From 30° it takes about 8 s to come into its bounds, against 4 to 5 s for the
+corrections are large. The plain UKF leaves it off, the library's default for both filters, since
+for small corrections the difference is second order. From large initial errors the corrections
+are tens of degrees. Every filter is overconfident while it converges, but the plain UKF most of
+all. Its NEES over the first 5 s averages 52 from 30°, against 12 for the EKF and 9.5 for the UKF
+with the reset, and 990 against 98 and 40 from 50°. From 30° it takes about 8 s to come into its bounds, against 4 to 5 s for the
 other two.
 
 The issue expected the UKF to hold up better than the EKF at large errors because it needs no
@@ -575,7 +569,7 @@ in the run above: the EKF takes 2.25 µs, the UKF 18.15 µs (8.1×) and the UKF 
 18.89 µs (8.4×). Timings vary by a few tenths with the machine's load; the ratio holds at about 8.
 A UKF prediction maps seven sigma points, each a quaternion product, and averages them on
 $SO(3)$, while the EKF's is one product $F P F^\top$. The reset adds a central-difference
-Jacobian, three pairs of $\boxplus$/$\boxminus$, per update.
+Jacobian of $\boxplus$, $2n + 1 = 7$ evaluations each of $\boxplus$ and $\boxminus$, per update.
 
 ### The manifold mean never failed
 
