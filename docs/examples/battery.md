@@ -64,8 +64,8 @@ not imposed.
 
 The OCV curve of common chemistries has a **flat region** in mid-SoC where
 $\operatorname{OCV}' \approx 0$. There, the voltage barely constrains SoC, the SoC variance grows as
-in coulomb counting, and linearization error dominates. That is where the UKF comparison in v0.2
-is made.
+in coulomb counting, and linearization error dominates. That is where
+[the UKF comparison](#the-ukf-in-the-flat-region) is made.
 
 ## Variant: parameter tracking (v0.2)
 
@@ -82,21 +82,49 @@ R_{0,k+1} = R_{0,k} + w^{R}_k, \qquad
 c_{k+1} = c_k + w^{c}_k.
 $$
 
-Using $c$ instead of $C_{\mathrm{cap}}$ keeps the SoC update bilinear rather than rational. $R_0$ is observable
-from the instantaneous voltage step when the current changes. $c$ is observable over long
-excursions in SoC, where the OCV curve has slope. The simulated cell loses 20 % of its capacity
-and gains 50 % in $R_0$ over the run.
+$V_1$ moves as before. Using $c$ instead of $C_{\mathrm{cap}}$ keeps the SoC update bilinear rather
+than rational. The process is no longer linear, since $c_k \tilde I_k$ is a product of a state and
+the input, so `AgingProcess` implements `GaussianProcess` and its Jacobian directly:
+
+$$
+F = \begin{bmatrix}
+  1 & 0 & 0 & -\eta\, \Delta t\, \tilde I_k \\
+  0 & a & 0 & 0 \\
+  0 & 0 & 1 & 0 \\
+  0 & 0 & 0 & 1
+\end{bmatrix}, \qquad
+Q_k = \sigma_I^2\, b b^\top + \operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2), \qquad
+b = \begin{bmatrix} -\eta\, \Delta t\, c_k \\ R_1 (1 - a) \\ 0 \\ 0 \end{bmatrix}.
+$$
+
+The terminal voltage now reads $R_0$ from the state, and so does its noise:
+
+$$
+z_k = \operatorname{OCV}(\text{SoC}_k) - V_{1,k} - R_{0,k} \tilde I_k + v_k, \qquad
+H = \begin{bmatrix} \operatorname{OCV}'(\text{SoC}_k) & -1 & -\tilde I_k & 0 \end{bmatrix}, \qquad
+R = \sigma_V^2 + R_{0,k}^2 \sigma_I^2.
+$$
+
+$R_0$ is observable from the instantaneous voltage step when the current changes. $c$ is
+observable over long excursions in SoC, where the OCV curve has slope. The simulated cell loses
+20 % of its capacity and gains 50 % in $R_0$ over 17 hours of cycling. A real cell takes hundreds
+of cycles to wear that far. The aging is compressed so that one run shows all of it, and the random
+walks are sized for that rate: over an hour they let $R_0$ move by 0.6 mΩ and the capacity by
+1.3 %, one standard deviation. For a real cell they would be far smaller, and the estimates
+steadier.
 
 ## The embedded target
 
-- `no_std`, `f32`, `Const<2>` dimensions, no allocation; every step returns a `Result`
+- `no_std`, `f32`, `Const<2>` and `Const<4>` dimensions, no allocation; every step returns a
+  `Result`
 - The model and filter live in one `no_std` crate, `estimate-battery`, compiled into both the
   desktop example and a bare-metal binary, `estimate-battery/firmware`
 - The binary runs under QEMU on an Arm MPS2 AN386 board, a Cortex-M4 with an FPU, with
   semihosting, so that CI can check its estimates against the same code on the host, on the same
   recording. (The `lm3s6965evb` first planned is a Cortex-M3 without an FPU, which cannot run a
   `thumbv7em-none-eabihf` binary.)
-- Reported: flash and RAM size, and instructions per filter step
+- Reported for the EKF, the UKF and both on the augmented state: flash and RAM size, and
+  instructions per filter step
 
 The `f32` desktop run is compared against an `f64` run to quantify the precision loss.
 
@@ -121,21 +149,48 @@ The pulse phase has four 600 s blocks: a 10 s 1C (3 A) discharge pulse, 40 s of 
 charge pulse, 40 s of rest, 6 minutes at 1C (10% of the charge), and rest. The drive cycle is
 three sinusoids on a 0.7 A mean, from 3.1 A of regeneration to 4.5 A of discharge.
 
+The v0.2 examples keep the cell, the sensors' noise and the sample period, and change the rest.
+
+The UKF comparison, `battery_ukf`, stays in the flat region:
+
+| Quantity | Value |
+|---|---|
+| Current profile | a charge-sustaining hybrid cycle: a 40-minute swing of 8% SoC either way about 40%, with the drive cycle's sinusoids on top at zero mean; about 6 A peak each way. The true SoC stays between 31.3% and 48.0% |
+| Initial state | true $(0.40, 0)$; filter $(0.60, 0)$ with deviations $(0.30, 2\ \text{mV})$ |
+| Current bias, $Q_0$ | none, and $Q_0 = 0$: the linearization is the filters' only approximation |
+| Monte Carlo | seed 34, 100 runs of 7200 samples (2 h) |
+
+The parameter-tracking run, `battery_aging`, cycles the cell as it wears:
+
+| Quantity | Value |
+|---|---|
+| Current profile | a cycler: the drive cycle on a 3 A mean down to 20%, 10 minutes of rest, a 1C (3 A) charge to 90%, 10 minutes of rest. It switches on the true SoC, so the cycles shorten as the capacity fades: 12 of them in run 0 |
+| Aging | the capacity falls 20% and $R_0$ rises 50%, linearly over 17 hours |
+| The cell | each run's initial $R_0$ and capacity are drawn from the filter's prior, about the datasheet's 30 mΩ and 3 Ah |
+| Initial state | true SoC 0.90; filter $(0.60, 0, 30\ \text{m}\Omega, 1/(3\ \text{Ah}))$ with deviations $(0.30, 2\ \text{mV}, 5\ \text{m}\Omega, 5\%\ \text{of}\ c)$ |
+| Random walks | $\sigma_R = 10\ \mu\Omega$, $\sigma_c = 2 \times 10^{-8}\ (\text{A·s})^{-1}$ per sample |
+| Current bias, $Q_0$ | as in v0.1: a 20 mA bias, and $Q_0 = \operatorname{diag}(3 \times 10^{-8}, 10^{-8})$ for SoC and $V_1$ |
+| Monte Carlo | seed 34, 100 runs of 61,200 samples (17 h) |
+
 ## Metrics
 
 - SoC error and $\pm 3\sigma$ envelope over time, compared with coulomb counting
 - Convergence time from the wrong initial SoC
-- NEES
+- NEES and NIS
+- With parameter tracking: the error in $R_0$ and the capacity, and its $\pm 3\sigma$ envelope
 - `f32` vs. `f64` difference
 - On target: flash, RAM, instructions per step
 
 ## Variants
 
-| Variant | Filter | Model capabilities | Milestone |
-|---|---|---|---|
-| SoC, desktop and MCU | EKF | `GaussianProcess`, `GaussianMeasurement`, linearization (analytic) | v0.1 |
-| Flat OCV region | UKF | `GaussianProcess`, `GaussianMeasurement` | v0.2 |
-| Capacity fade, $R_0$ growth | EKF / UKF on the augmented state | as above | v0.2 |
+| Variant | Example | Filter | Model capabilities | Milestone |
+|---|---|---|---|---|
+| SoC, desktop and MCU | `battery` | EKF | `GaussianProcess`, `GaussianMeasurement`, linearization (analytic) | v0.1 |
+| Flat OCV region | `battery_ukf` | UKF beside the EKF | `GaussianProcess`, `GaussianMeasurement` | v0.2 |
+| Capacity fade, $R_0$ growth | `battery_aging` | EKF and UKF on the augmented state | as above, with the Jacobians for the EKF | v0.2 |
+
+The filters of all three run on the microcontroller: the firmware replays one recording through
+four estimators, the EKF and the UKF with and without the parameters.
 
 ## Building blocks
 
@@ -147,7 +202,11 @@ How the model above maps onto the crate.
 | $\operatorname{OCV}$ and $\operatorname{OCV}'$ | `estimate_battery::Ocv`: a monotone piecewise cubic through the table, with its exact derivative, linear outside it |
 | Linear process $A$, $B$, $Q_k$ | `model::LinearProcess<T, U2, U1>`, built by `estimate_battery::process`, with the measured current as its one-element input |
 | Terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::TerminalVoltage`, implementing `GaussianMeasurement` (`Z = Vector1<T>`) and `LinearizeMeasurement` with the analytic $H$ |
-| Filter | `gaussian::Ekf<Vector2<T>>`, inside `estimate_battery::SocEstimator<T>` |
+| Filter | `gaussian::Ekf<Vector2<T>>` or `gaussian::Ukf<Vector2<T>>`, the `F` in `estimate_battery::SocEstimator<T, F>`, which defaults to the EKF. Both implement `estimate_battery::GaussianFilter`, which starts a filter from a mean and covariance |
+| Augmented state $(\text{SoC}, V_1, R_0, c) \in \mathbb{R}^4$ | `nalgebra::Vector4<T>` |
+| Augmented process $f(x, \tilde I)$, $F$, $Q_k$ | `estimate_battery::AgingProcess`, implementing `GaussianProcess` and `LinearizeProcess` |
+| Augmented terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::AgingVoltage`, implementing `GaussianMeasurement` and `LinearizeMeasurement` |
+| Augmented filter | `estimate_battery::AgingEstimator<T, F>`, with `F` = `Ekf<Vector4<T>>` by default or `Ukf<Vector4<T>>` |
 | `no_std` build | `estimate = { default-features = false, features = ["libm"] }`, `Const` dimensions only, no allocation, every step returns `Result` and never panics |
 
 ## Code
@@ -179,7 +238,36 @@ was. This is the code that runs on the microcontroller:
 The OCV curve is a monotone piecewise cubic with Fritsch–Butland slopes (PCHIP). Its source, in
 `estimate-battery/src/lib.rs`, has the details.
 
-### The desktop example
+`SocEstimator` is generic over its filter. Any `GaussianFilter` that can predict through the
+process and update on the terminal voltage will do, and both `Ekf` and `Ukf` can: `LinearProcess`
+and `TerminalVoltage` implement what the UKF needs, and their Jacobians are there for the EKF.
+Choosing the UKF is a type parameter, as in `SocEstimator<f32, Ukf<Vector2<f32>>>`.
+
+### The augmented model
+
+With $c$ in the state, the SoC update multiplies two estimated quantities, so the process is no
+longer a `LinearProcess`. `AgingProcess` writes out $f$, $Q_k$ and $F$:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:aging_process"
+```
+
+`AgingVoltage` is `TerminalVoltage` with $R_0$ taken from the state. The voltage depends on $R_0$
+through the current, so $H$ has $-\tilde I_k$ in its $R_0$ column, and the current noise that
+reaches the voltage is scaled by the estimated $R_0$:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:aging_voltage"
+```
+
+`AgingEstimator` is the same loop as `SocEstimator`, over four states. It starts from the
+datasheet's $R_0$ and capacity, with the uncertainty that `Aging` gives them:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:aging_estimator"
+```
+
+### The v0.1 desktop example
 
 The simulated sensors read the truth, with the bias on the current:
 
@@ -207,17 +295,80 @@ Coulomb counting, the baseline, integrates the measured current:
 `--figure` also writes run 0's measured current, measured voltage and true SoC, in `f32`, to
 `estimate-battery/data/drive.bin`. That is the firmware's input.
 
+### The flat-region example
+
+`battery_ukf` drives the cell around 40% SoC:
+
+```rust
+--8<-- "estimate-examples/examples/battery_ukf.rs:profile"
+```
+
+Its sensors have no bias, and its filters no $Q_0$:
+
+```rust
+--8<-- "estimate-examples/examples/battery_ukf.rs:sensors"
+```
+
+The two filters are the same `SocEstimator` with the same cell and sensors, so they share the
+process and measurement `impl`s. Only the filter type differs. A third runs the UKF in `f32`:
+
+```rust
+--8<-- "estimate-examples/examples/battery_ukf.rs:estimators"
+```
+
+```rust
+--8<-- "estimate-examples/examples/battery_ukf.rs:step"
+```
+
+### The aging example
+
+`battery_aging` cycles the cell between 20% and 90%, as a battery tester does:
+
+```rust
+--8<-- "estimate-examples/examples/battery_aging.rs:profile"
+```
+
+and wears it as it goes:
+
+```rust
+--8<-- "estimate-examples/examples/battery_aging.rs:aging"
+```
+
+Each run's cell starts away from the datasheet by the spread the filters assume. `AgingProcess`
+moves its SoC and $V_1$ with the true current, and `aged` sets its $R_0$ and $c$:
+
+```rust
+--8<-- "estimate-examples/examples/battery_aging.rs:truth"
+```
+
+```rust
+--8<-- "estimate-examples/examples/battery_aging.rs:advance"
+```
+
+The augmented state runs under the EKF and the UKF, and the UKF again in `f32`. The v0.1 estimator
+runs beside them on the same data. It believes the datasheet's capacity and $R_0$:
+
+```rust
+--8<-- "estimate-examples/examples/battery_aging.rs:estimators"
+```
+
 ### The firmware
 
-The firmware embeds the recording with `include_bytes!` and replays it through the same
-`SocEstimator<f32>`, timing each step:
+The firmware embeds the recording with `include_bytes!` and replays it through each estimator in
+turn, all in `f32`:
+
+```rust
+--8<-- "estimate-battery/firmware/src/main.rs:estimators"
+```
+
+Each replay times the filter step alone:
 
 ```rust
 --8<-- "estimate-battery/firmware/src/main.rs:replay"
 ```
 
-On the target, `main` sets up SysTick, runs the replay, and converts the time spent into an
-instruction count:
+On the target, `main` sets up SysTick, runs the replays, and converts the time spent into
+instruction counts:
 
 ```rust
 --8<-- "estimate-battery/firmware/src/main.rs:target"
@@ -225,11 +376,13 @@ instruction count:
 
 Built for the host, the same binary replays the recording with std, and `--compare FILE` checks a
 target run's rows against its own. Locally, `just qemu` runs both and compares them; it needs
-`qemu-system-arm`.
+`qemu-system-arm`. Built with `ESTIMATE_BATTERY_FILTER` set to `ekf`, `ukf`, `aging-ekf` or
+`aging-ukf`, the binary holds that estimator alone. `just firmware-footprint` builds each one that
+way and sizes it.
 
 ## Results
 
-### On the desktop
+### The EKF on the desktop (v0.1)
 
 With the defaults (seed 26, 100 runs, 7200 samples) and `--release`:
 
@@ -294,8 +447,8 @@ in every run, so its effect does not average out over runs. The NEES sits above 
 flat region and below it elsewhere, and only its mean is right. The example checks the mean. The
 voltage NIS stays white and right-sized, at 0.985 with 95% of steps inside: the bias hides in
 the state, where the innovations cannot see it. A better fix than inflating $Q_0$ is to estimate
-the bias, by augmenting the state as the parameter-tracking variant does with $R_0$ and the
-capacity ([#34](https://github.com/jbrodovsky/estimate/issues/34)).
+the bias, by augmenting the state as [the parameter-tracking variant](#parameter-tracking) does
+with $R_0$ and the capacity.
 
 #### `f32` against `f64`
 
@@ -305,67 +458,262 @@ agree to three decimals. Single precision costs this filter nothing measurable. 
 numbers near 1 and a covariance near $10^{-6}$, all well inside `f32`'s range, and the Joseph-form
 covariance update keeps $P$ symmetric and positive.
 
+### The UKF in the flat region
+
+With the defaults (seed 34, 100 runs, 7200 samples) and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF              0.0016   1.954 [1.627, 2.411]  93.1%        1.006 [0.742, 1.296]  94.5%       0.11
+UKF              0.0006   1.828 [1.627, 2.411]  91.9%        0.998 [0.742, 1.296]  94.9%       0.20
+UKF f32          0.0006   1.827 [1.627, 2.411]  91.6%        0.998 [0.742, 1.296]  94.9%       0.21
+true SoC between 31.3% and 48.0%; the flat region is 30% to 50%
+first 60 s:
+  EKF      NEES   12.374 (  0.0% in)
+  UKF      NEES    1.081 (  0.0% in)
+  UKF f32  NEES    1.081 (  0.0% in)
+after 60 s:
+  EKF      NEES    1.866 ( 93.8% in), NIS 0.998 (94.9% in), SoC RMSE 0.036%, largest 0.713%
+  UKF      NEES    1.835 ( 92.7% in), NIS 0.998 (94.9% in), SoC RMSE 0.033%, largest 0.480%
+  UKF f32  NEES    1.833 ( 92.3% in), NIS 0.998 (94.9% in), SoC RMSE 0.033%, largest 0.480%
+EKF after 180 s: NEES 1.850 (94.7% in)
+within 1% of the true SoC for good after:
+  EKF      25 s (median over runs), 43 s at worst
+  UKF      2 s (median over runs), 15 s at worst
+  UKF f32  2 s (median over runs), 15 s at worst
+f32 and f64 UKF SoC estimates differ by at most 1.53e-5
+```
+
+![Run 0: the true SoC, the EKF and the UKF over the hybrid cycle](figures/battery_ukf_soc.svg)
+
+Once they have converged, the two filters cannot be told apart. After the first minute their mean
+NEES is 1.87 and 1.84, both inside the bounds, and their SoC RMSE is 0.036% and 0.033%. With the
+SoC known to a tenth of a percent, the OCV curve is a straight line across the UKF's sigma points,
+and the unscented transform gives what the linearization does. The flat region costs both filters
+the same: the voltage says little about SoC there, for either of them.
+
+![Run 0: SoC error of both filters, with their 3σ envelopes, after the first minute](figures/battery_ukf_error.svg)
+
+The difference is in the first seconds, while the guess is 20% off:
+
+![Run 0: SoC error and 3σ envelope of both filters over the first two minutes](figures/battery_ukf_convergence.svg)
+
+The EKF linearizes the OCV curve at its guess of 60%, where the curve is steeper than at the true
+40%. It takes the slope there for the slope everywhere, so it believes the first voltage reading
+pins the SoC down: in run 0 its first update lands at 45.8% with a standard deviation of 0.72%, 5.8%
+off, eight of its own standard deviations. It then creeps in over tens of seconds, and its NIS of 16
+on the next readings flags what is wrong. The UKF's first sigma points lie 42% either side of the
+guess, across most of the curve, so it sees the slope averaged over everything it thinks possible.
+Its first update lands at 42.7% with a standard deviation of 10.3%, 2.7% off, and the second at
+39.3%, 0.7% off. Over the 100 runs the UKF is within 1% of the truth for good after 2 s at the
+median and 15 s at worst, and the EKF after 25 s and 43 s.
+
+![Run-averaged NEES of both filters over the first ten minutes](figures/battery_ukf_nees.svg)
+
+The NEES shows the same thing over all the runs. Over the first minute the EKF's mean NEES is 12.4:
+it is overconfident until about two and a half minutes in, when it rejoins the bounds. The UKF's is
+1.08, below the bounds: it is cautious while it converges, and joins the bounds from below. Being
+cautious is the safe side to err on. The example checks the UKF's mean NEES over the whole run and
+the EKF's from three minutes on.
+
+The UKF costs about twice the EKF's time per step on the desktop, and three and a half times its
+instructions on the microcontroller. The `f32` UKF stays within $1.5 \times 10^{-5}$ of the `f64`
+one. That is more than the v0.1 EKF's $7 \times 10^{-7}$, but well below the filter's own standard
+deviation.
+
+### Parameter tracking
+
+With the defaults (seed 34, 100 runs, 61,200 samples) and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+EKF aug.         0.0024   4.107 [3.465, 4.573]  51.8%        0.986 [0.742, 1.296]  94.9%       0.19
+UKF aug.         0.0021   4.065 [3.465, 4.573]  52.0%        0.985 [0.742, 1.296]  95.0%       0.40
+UKF aug. f32     0.0021   4.064 [3.465, 4.573]  52.0%        0.985 [0.742, 1.296]  95.0%       0.32
+EKF datasheet    0.0429  1260.523 [1.627, 2.411]   0.1%      5.355 [0.742, 1.296]  12.0%       0.11
+run 0: 12 cycles in 17.0 h; capacity 2.892 Ah to 2.313 Ah, R0 27.7 mΩ to 41.5 mΩ
+after 60 s:
+  EKF aug.       NEES  4.065 (51.8% in), NIS 0.985 (95.0% in), RMSE: SoC 0.203%, R0 0.248 mΩ, capacity 1.22%
+  UKF aug.       NEES  4.066 (52.0% in), NIS 0.984 (95.0% in), RMSE: SoC 0.203%, R0 0.247 mΩ, capacity 1.23%
+  UKF aug. f32   NEES  4.066 (52.0% in), NIS 0.984 (95.0% in), RMSE: SoC 0.203%, R0 0.247 mΩ, capacity 1.23%
+  EKF datasheet  NEES 1261.5 ( 0.1% in), NIS 5.356 (12.0% in), RMSE: SoC 4.287%, largest 25.880%
+at the end of the run, RMS over runs:
+  EKF aug.       capacity 1.38%, R0 0.241 mΩ
+  UKF aug.       capacity 1.39%, R0 0.241 mΩ
+  UKF aug. f32   capacity 1.39%, R0 0.241 mΩ
+f32 and f64 augmented UKF differ by at most 3.04e-6 in SoC and 1.49e-5 in capacity
+```
+
+The harness rows judge each filter against its own state: four dimensions for the augmented
+filters, two for the datasheet one.
+
+![Run 0: estimated capacity with its 3σ envelope, against the truth and the datasheet](figures/battery_aging_capacity.svg)
+
+![Run 0: estimated R0 with its 3σ envelope, against the truth and the datasheet](figures/battery_aging_resistance.svg)
+
+Run 0's cell starts at 2.89 Ah and 27.7 mΩ, off the datasheet's 3 Ah and 30 mΩ, and ends at 2.31 Ah
+and 41.5 mΩ. The augmented filters find $R_0$ within minutes and the capacity within the first
+cycle, and follow both as they move. After the first minute their RMS error over all runs is 1.2% in
+the capacity and 0.25 mΩ in $R_0$, under 1% of it. At the end of the run it is 1.4% and 0.24 mΩ.
+
+![Run 0: capacity and R0 error, as a percentage of the true value, with their 3σ envelopes](figures/battery_aging_error.svg)
+
+In run 0 the capacity estimate trails the fade by about 1%. A random walk expects no change, so a
+filter built on one lags a steady trend, by an amount set by how far the walk lets the parameter
+move per step against how much each cycle reveals about it. The lag stays inside the $\pm 3\sigma$
+envelope. The $R_0$ envelope is a sawtooth. It widens through the constant-current charge and the
+rests, when the current does not change and nothing separates $R_0$ from the OCV, and snaps back on
+the drive cycle, whose every change of current is a step in voltage of $R_0 \Delta I$.
+
+![Run 0: SoC error of the augmented UKF and of the EKF that believes the datasheet](figures/battery_aging_soc.svg)
+
+The v0.1 filter, which believes the datasheet, is the baseline. Its model of the cell is wrong from
+the start and grows worse every hour. With the capacity too large, it under-counts how far each half
+cycle moves the SoC. The voltage, read through the wrong $R_0$, pulls it back only part of the way.
+Its SoC error swings with the cycles and grows with the wear, to 8% in run 0 and 26% in the worst
+run, and its NEES is above 1000. Its NIS shows the trouble without the truth: 5.4 on average, inside
+the bounds on 12% of steps. The augmented filters keep the SoC within 0.2% RMS, close to the 0.18%
+of the v0.1 example, where the parameters are known.
+
+The augmented filters' NEES is inside its bounds on average, but on only half of the steps, for the
+same reason as in v0.1: the 20 mA bias is the same in every run, so its effect does not average
+out over the runs ([the bias and $Q_0$](#the-bias-and-q0)). The NIS stays at 0.985, with 95% of
+steps inside.
+
+The EKF and the UKF agree closely on the augmented state as well. The process is bilinear and the
+OCV curve is close to linear across the sigma points once the SoC has converged, so the UKF has
+nothing to add. It costs twice the time on the desktop and 2.4 times the instructions on the
+microcontroller. The `f32` UKF stays within $3 \times 10^{-6}$ of the `f64` one in SoC and $1.5
+\times 10^{-5}$ in relative capacity, although $c$ is near $10^{-4}$ and its variance near
+$10^{-12}$: both are well inside `f32`'s range.
+
 ### On the microcontroller
 
 The firmware, built with `--profile firmware` (`opt-level = "s"`, fat LTO), on QEMU's MPS2 AN386
-in CI:
+in CI, replays run 0 of the v0.1 desktop example through all four estimators:
 
 ```text
-estimate-battery firmware: SoC EKF in f32 on a Cortex-M4F
-row 0 0.9745041 0.007221371
-row 60 0.89950776 0.0009969762
+estimate-battery firmware: SoC estimators in f32 on a Cortex-M4F
+row ekf 0 0.9745041 0.007221371
+row ekf 60 0.89950776 0.0009969762
 ...
-row 7140 0.18428928 0.0011029842
-samples 7200
-settled from sample 30: SoC RMSE 0.1724%, largest error 0.4359%
-final SoC 0.1869 +/- 0.0011, true 0.1861
-estimator state 248 bytes
-SysTick: 244465 ticks for 7200 steps, 500000 for the delay loop
-instructions per step (QEMU -icount): 679
+row ekf 7140 0.18428928 0.0011029842
+ekf: samples 7200
+ekf: settled from sample 30: SoC RMSE 0.1724%, largest error 0.4359%
+ekf: final SoC 0.1869 +/- 0.0011, true 0.1861
+ekf: estimator state 248 bytes
+row ukf 0 0.85209 0.10292851
+row ukf 60 0.90036297 0.0009987598
+...
+row ukf 7140 0.18428738 0.0011029058
+ukf: samples 7200
+ukf: settled from sample 30: SoC RMSE 0.1725%, largest error 0.4364%
+ukf: final SoC 0.1869 +/- 0.0011, true 0.1861
+ukf: estimator state 264 bytes
+row aging-ekf 0 0.9728153 0.02139561 0.029581672 3
+row aging-ekf 60 0.90022385 0.0010881204 0.029112063 2.9696774
+...
+row aging-ekf 7140 0.18438265 0.0011625865 0.030034112 3.0121012
+aging-ekf: samples 7200
+aging-ekf: settled from sample 30: SoC RMSE 0.1767%, largest error 0.4525%
+aging-ekf: final SoC 0.1869 +/- 0.0011, true 0.1861; R0 30.02 mOhm, capacity 3.013 Ah
+aging-ekf: estimator state 344 bytes
+row aging-ukf 0 0.84164155 0.026738832 0.02983129 3
+row aging-ukf 60 0.8999097 0.0010830894 0.03062149 2.9914749
+...
+row aging-ukf 7140 0.18438059 0.0011624065 0.03003412 3.0120685
+aging-ukf: samples 7200
+aging-ukf: settled from sample 30: SoC RMSE 0.1813%, largest error 0.4529%
+aging-ukf: final SoC 0.1869 +/- 0.0011, true 0.1861; R0 30.02 mOhm, capacity 3.013 Ah
+aging-ukf: estimator state 360 bytes
+SysTick: 500000 ticks for the delay loop
+ekf: 253112 ticks for 7200 steps, instructions per step (QEMU -icount): 703
+ukf: 887340 ticks for 7200 steps, instructions per step (QEMU -icount): 2465
+aging-ekf: 1400099 ticks for 7200 steps, instructions per step (QEMU -icount): 3889
+aging-ukf: 3408898 ticks for 7200 steps, instructions per step (QEMU -icount): 9469
 ```
 
 and the host's replay of the same recording, compared row by row:
 
 ```text
-target matches host on 120 rows: SoC within 0.0e0, deviation within 0.0e0 (tolerance 1e-5)
+target matches host on 480 rows: largest difference 0.0e0 (tolerance 1e-5)
 ```
 
-The Cortex-M4F and the desktop agree exactly. Both do IEEE single-precision arithmetic, Rust does
-not fuse or reorder floating-point operations, and with `estimate` built without std both use the
-same `libm` for `exp` and `sqrt`. The CI job's tolerance of $10^{-5}$ leaves room for a different
-math library, but none is used here. The RMSE is a little lower than the Monte Carlo's 0.18%,
-because this is one run, run 0, rather than an average over 100.
+The Cortex-M4F and the desktop agree exactly, for every estimator. Both do IEEE single-precision
+arithmetic, Rust does not fuse or reorder floating-point operations, and with `estimate` built
+without std both use the same `libm` for `exp` and `sqrt`. The CI job's tolerance of $10^{-5}$,
+relative where a value exceeds 1, leaves room for a different math library, but none is used here.
+The EKF's RMSE is a little lower than the Monte Carlo's 0.18%, because this is one run, run 0,
+rather than an average over 100.
+
+The recording starts at 90% from a guess of 60%. The first row shows the flat-region story again
+from the other side: the EKF's first update overshoots to 97.5% with a standard deviation of
+0.7%, and the UKF's lands at 85.2% with 10.3%. By the second row, a minute in, all four are within
+0.2% of the truth. This cell does not age, and the augmented filters end at 30.02 mΩ and
+3.013 Ah, against the true 30 mΩ and 3 Ah. Estimating two more quantities costs them a little SoC
+accuracy: an RMSE of 0.177% and 0.181%, against 0.172%.
 
 #### Footprint
 
-| | Bytes | |
-|---|---|---|
-| Flash | 120,236 | `.vector_table` 1,024 + `.text` 27,944 + `.rodata` 91,268 |
-| of which the recording | 86,400 | 7200 samples of three `f32` |
-| RAM, static | 4 | `.bss`: no `.data`, no heap |
-| Estimator state | 248 | on the stack: the cell and its OCV table, the process matrices and the filter's mean and covariance |
+Each estimator built alone with `just firmware-footprint`, and all four as CI builds them:
 
-Without the recording, the binary is 34 KB of flash. Most of the code is the report rather than the
-filter. Float-to-decimal formatting is about 14 KB, other formatting 3.5 KB, and software `f64` for
-the summary statistics 4 KB. The filter, the replay loop and their math, `libm`'s `exp` and `sqrt`
-among it, are about 6 KB. A product would log the estimate as a fixed-point integer, not print it
-with `{}`, and would lose most of the rest.
+| Build | Flash | `.text` | `.rodata` | Estimator state |
+|---|---|---|---|---|
+| EKF | 121,160 | 28,588 | 91,548 | 248 |
+| UKF | 123,656 | 30,748 | 91,884 | 264 |
+| Augmented EKF | 130,432 | 37,516 | 91,892 | 344 |
+| Augmented UKF | 130,400 | 37,484 | 91,892 | 360 |
+| All four (CI) | 139,640 | 46,724 | 91,892 | |
+
+Sizes are in bytes. Flash is `.vector_table` (1,024) + `.text` + `.rodata`, with no `.data`, and
+includes the 86,400-byte recording: 7200 samples of three `f32`. Static RAM is the 4 bytes of
+`.bss` in every build, with no heap. The estimator lives on the stack: the cell and its OCV table,
+the process, and the filter's mean and covariance.
+
+The UKF adds 2.2 KB of code to the EKF's. The augmented state adds about 9 KB under either filter,
+and the augmented UKF is no bigger than the augmented EKF. The UKF needs no Jacobians, and the EKF
+on four states needs no sigma points or Cholesky factor, so each leaves out code the other carries.
+
+Without the recording, the EKF's build is 35 KB of flash. Most of the code is the report rather
+than the filter. Float-to-decimal formatting is about 14 KB, other formatting 3.5 KB, and software
+`f64` for the summary statistics 4 KB. The filter, the replay loop and their math, `libm`'s `exp`
+and `sqrt` among it, are about 6 KB. A product would log the estimate as a fixed-point integer, not
+print it with `{}`, and would lose most of the rest.
 
 #### Cost per step
 
 QEMU does not model the Cortex-M4's pipeline, so it cannot count cycles. With `-icount shift=0`,
-though, its clock advances by a fixed amount per instruction executed. The firmware times the
-whole replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of known length.
-The ratio gives **679 instructions per filter step**: one update, one prediction, and the copy of
-the filter that makes a failed step leave it unchanged. Most Cortex-M4 instructions take one or two
-cycles, so on hardware that is on the order of a thousand cycles. At typical clock rates that is a
-few microseconds per step, against a one-second sample period. On hardware the same SysTick
-measurement counts cycles, but the delay loop no longer runs at one instruction per cycle, so its
-calibration would need replacing.
+though, its clock advances by a fixed amount per instruction executed. The firmware times each
+replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of known length. The
+ratio gives instructions per filter step: one update, one prediction, and the copy of the filter
+that makes a failed step leave it unchanged.
+
+| Estimator | Instructions per step | Against the EKF |
+|---|---|---|
+| EKF | 703 | 1 |
+| UKF | 2,465 | 3.5 |
+| Augmented EKF | 3,889 | 5.5 |
+| Augmented UKF | 9,469 | 13.5 |
+
+The UKF pushes five sigma points (nine on the augmented state) through the process and the
+measurement, and factors the covariance to make them; the EKF evaluates each model and its
+Jacobian once. v0.1's binary, which held the EKF alone, measured 679 instructions for the same
+step code. SysTick ticks once per 20 instructions here, and the replay around the step compiles
+differently in a binary that holds four estimators.
+
+Most Cortex-M4 instructions take one or two cycles, so even the augmented UKF is under 20,000
+cycles per step on hardware: under a millisecond at 20 MHz, against a one-second sample period.
+On hardware the same SysTick measurement counts cycles, but the delay loop no longer runs at one
+instruction per cycle, so its calibration would need replacing.
 
 ## References
 
 - G. L. Plett. "Extended Kalman filtering for battery management systems of LiPB-based HEV
   battery packs. Part 2: Modeling and identification." *Journal of Power Sources* 134(2), 2004.
+- G. L. Plett. "Extended Kalman filtering for battery management systems of LiPB-based HEV
+  battery packs. Part 3: State and parameter estimation." *Journal of Power Sources* 134(2), 2004.
+- G. L. Plett. "Sigma-point Kalman filtering for battery management systems of LiPB-based HEV
+  battery packs. Part 1: Introduction and state estimation." *Journal of Power Sources* 161(2),
+  2006.
 - G. L. Plett. *Battery Management Systems, Volume II: Equivalent-Circuit Methods.* Artech House,
   2015.
