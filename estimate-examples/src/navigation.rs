@@ -1113,9 +1113,9 @@ fn count_to_f64(count: usize) -> f64 {
 }
 
 // --8<-- [start:grid]
-/// A grid over the pose, for the histogram filter: square cells over a [`Map`]'s room, and heading
-/// bins.
+/// A grid over the pose for the histogram filter: square cells and heading bins.
 ///
+/// The cells cover a [`Map`]'s room.
 /// The room is cut into $C \times R$ square cells of side $\Delta_{xy}$, and the heading into
 /// $N_\theta$ bins of width $\Delta_\theta = 2\pi / N_\theta$. Cell $j$ of the flattened grid has
 /// column $c$, row $r$ and heading bin $h$, with the heading outermost, and stands for the pose at
@@ -1729,9 +1729,9 @@ impl Kernel {
 }
 
 // --8<-- [start:grid_motion]
-/// The [`Unicycle`] on a [`Grid`], for one odometry reading: a
-/// [`TransitionDensity<usize>`](TransitionDensity) whose stencil wraps in heading.
+/// The [`Unicycle`] on a [`Grid`] for one odometry reading.
 ///
+/// It is a [`TransitionDensity<usize>`](TransitionDensity) whose stencil wraps in heading.
 /// A move from cell $i$ to cell $j$ is the tangent step between their centres,
 /// $\delta = x_j \boxminus x_i$: a whole number of cells in $x$ and $y$, and of bins in $\theta$.
 /// Its probability is a Gaussian about the unicycle's mean move from the source's heading bin
@@ -1967,9 +1967,9 @@ fn signed_bin_difference(target: usize, source: usize, headings: usize) -> Optio
 }
 
 // --8<-- [start:grid_range_finder]
-/// A [`RangeFinder`] on a [`Grid`]: the beam model at each cell's centre, a
-/// [`Likelihood<usize>`](Likelihood).
+/// A [`RangeFinder`] on a [`Grid`]: the beam model at each cell's centre.
 ///
+/// It is a [`Likelihood<usize>`](Likelihood).
 /// Ray casting is the expensive part of the beam model, and the map does not change, so every
 /// free cell's expected ranges $\hat r(x_j)$ are cast once, here, and stored. An update then
 /// evaluates only the beam model at every cell:

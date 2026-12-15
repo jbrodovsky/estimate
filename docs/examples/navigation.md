@@ -659,28 +659,28 @@ With the defaults, run 0 starts at cell 8 and goes from uniform to peaked:
 
 ```text
 cell            0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15  16  17  18  19
-door                D   D           D   D   D   D   D                       D   D   D        
-step  0 door    ·  10  10   ·   ·  10  10  10  10* 10   ·   ·   ·   ·   ·  10  10  10   ·   · 
-step  1 door    ·   1  13   ·   ·   1  13  14  14  14*  ·   ·   ·   ·   ·   1  13  14   ·   · 
-step  2 wall    ·   ·   ·  27   2   ·   ·   1   2   2  30*  2   ·   ·   ·   ·   ·   1  30   2 
-step  3 wall    4   ·   ·   2  26   ·   ·   ·   ·   ·   3  29*  4   ·   ·   ·   ·   ·   3  29 
-step  4 wall   37   ·   ·   ·   4   2   ·   ·   ·   ·   ·   6  37*  7   ·   ·   ·   ·   ·   6 
-step  5 wall   12   3   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  12  57* 13   ·   ·   ·   ·   1 
-step  6 wall    2   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   2  20  73*  1   ·   ·   ·   · 
-step  7 door    ·   2   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  89*  6   ·   ·   · 
-step  8 door    ·   ·   2   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   5  82* 10   ·   · 
-step  9 door    ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  10  88*  ·   · 
-step 10 wall    ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  93*  5 
-step 11 wall   10   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   5* 85 
+door                D   D           D   D   D   D   D                       D   D   D
+step  0 door    ·  10  10   ·   ·  10  10  10  10* 10   ·   ·   ·   ·   ·  10  10  10   ·   ·
+step  1 door    ·   1  13   ·   ·   1  13  14  14  14*  ·   ·   ·   ·   ·   1  13  14   ·   ·
+step  2 wall    ·   ·   ·  27   2   ·   ·   1   2   2  30*  2   ·   ·   ·   ·   ·   1  30   2
+step  3 wall    4   ·   ·   2  26   ·   ·   ·   ·   ·   3  29*  4   ·   ·   ·   ·   ·   3  29
+step  4 wall   37   ·   ·   ·   4   2   ·   ·   ·   ·   ·   6  37*  7   ·   ·   ·   ·   ·   6
+step  5 wall   12   3   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  12  57* 13   ·   ·   ·   ·   1
+step  6 wall    2   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   2  20  73*  1   ·   ·   ·   ·
+step  7 door    ·   2   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  89*  6   ·   ·   ·
+step  8 door    ·   ·   2   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   5  82* 10   ·   ·
+step  9 door    ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  10  88*  ·   ·
+step 10 wall    ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  93*  5
+step 11 wall   10   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   5* 85
 step 12 wall   88   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  10*
-step 13 wall   72* 21   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   4 
-step 14 door    ·  74* 26   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
-step 15 door    ·   5  94*  1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
-step 16 wall    ·   ·   1  93*  6   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
-step 17 wall    ·   ·   ·   6  94*  1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
-step 18 door    ·   ·   ·   ·   ·  94*  6   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
-step 19 door    ·   ·   ·   ·   ·   5  85* 10   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
-step 20 door    ·   ·   ·   ·   ·   ·   9  77* 13   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   · 
+step 13 wall   72* 21   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   4
+step 14 door    ·  74* 26   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 15 door    ·   5  94*  1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 16 wall    ·   ·   1  93*  6   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 17 wall    ·   ·   ·   6  94*  1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 18 door    ·   ·   ·   ·   ·  94*  6   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 19 door    ·   ·   ·   ·   ·   5  85* 10   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 20 door    ·   ·   ·   ·   ·   ·   9  77* 13   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
 over 1000 runs from uniform starts, the final belief puts 0.698 on the true cell (uniform: 0.050; calibrated: Σ P(j)² averages 0.700), and its peak is within one cell of the truth in 98% of runs
 ```
 
@@ -835,12 +835,12 @@ The particle filter needs more only for its first scan.
 **Accuracy.** Once both are localized, the particle filter is closer in position, 0.21 m against
 0.29 m. Most of the grid's error is its own blur: a cell is 0.5 m across, and the prediction
 spreads each pose by 0.2 m a step. The heading errors are the same. Both filters are consistent.
-The grid's NEES is below 3 because its covariance includes the spread of a pose within a cell,
-which errors measured from cell centres do not show in full.
+The grid's NEES is the lower of the two because its covariance adds the spread of a pose within a
+cell, $S$, to the spread over cells, which errs on the side of caution.
 
 **Robustness.** The grid keeps every hypothesis, which is what makes it slow. In 19 of 20 runs it
-held both the truth and its half-turned twin, with at least 20% each, before the block on the south
-wall decided between them. It localized for good in every run. The particle filter held both in 8
+held both the truth and its half-turned twin at some point, with at least 20% on each, and it
+localized for good in every run. The particle filter held both in 8
 runs. In the others its cloud settled on one mode early, right or wrong, and in two runs it was
 not localized at the end. Run 0 shows the difference:
 
