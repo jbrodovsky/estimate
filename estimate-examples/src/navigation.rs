@@ -14,6 +14,9 @@
 //! | [`Map`] | a known occupancy map of rectangular walls and obstacles, with a ray caster |
 //! | [`RangeFinder`] | $B$ beams cast into the [`Map`]: a [`Likelihood`] only, with no Gaussian form |
 //! | [`Weave`] | the v0.1 scenario's commanded drive, a westward weave across $\pm\pi$ |
+//! | [`Grid`] | cells over the room and heading bins, for the histogram filter |
+//! | [`GridMotion`] | the [`Unicycle`] on the grid, a [`TransitionDensity<usize>`](TransitionDensity) stencil that wraps in heading |
+//! | [`GridRangeFinder`] | the [`RangeFinder`] at each cell's centre, a [`Likelihood<usize>`](Likelihood) |
 //!
 //! The models are shared by every navigation example: the EKF here (#24) and the UKF, particle,
 //! histogram, delayed-GNSS and RBPF variants that follow (#28, #29, #30, #39).
@@ -51,17 +54,19 @@ use core::borrow::Borrow;
 use core::f64::consts::PI;
 
 use estimate::FilterError;
+use estimate::discrete::Neighbourhood;
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, Likelihood, LinearizeMeasurement, LinearizeProcess, MeasurementModel,
-    ProcessModel, StateMatrix,
+    ProcessModel, StateMatrix, TransitionDensity,
 };
 use nalgebra::allocator::Allocator;
 use nalgebra::{
     DefaultAllocator, Matrix1, Matrix1x3, Matrix2, Matrix2x3, Matrix3, Matrix3x2, OMatrix, SVector, U2, U3, Vector1,
     Vector2, Vector3,
 };
+use num_traits::ToPrimitive;
 use rand::Rng;
 use rand_distr::{Distribution, StandardNormal, StandardUniform};
 
@@ -1102,13 +1107,1041 @@ where
     covariance
 }
 
+/// A count as a float, for grid arithmetic; exact below $2^{53}$.
+fn count_to_f64(count: usize) -> f64 {
+    count.to_f64().unwrap_or(f64::NAN)
+}
+
+// --8<-- [start:grid]
+/// A grid over the pose, for the histogram filter: square cells over a [`Map`]'s room, and heading
+/// bins.
+///
+/// The room is cut into $C \times R$ square cells of side $\Delta_{xy}$, and the heading into
+/// $N_\theta$ bins of width $\Delta_\theta = 2\pi / N_\theta$. Cell $j$ of the flattened grid has
+/// column $c$, row $r$ and heading bin $h$, with the heading outermost, and stands for the pose at
+/// its centre:
+///
+/// ```math
+/// j = (h R + r)\, C + c, \qquad
+/// x_j = \left(l + \Delta_{xy} \begin{bmatrix} c + \tfrac{1}{2} \\ r + \tfrac{1}{2} \end{bmatrix},\
+///   h \Delta_\theta \right)
+/// ```
+///
+/// A cell is free when its centre is in the map's free space; the others are impossible states.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::nalgebra::Vector2;
+/// use estimate_examples::navigation::{Grid, Map};
+///
+/// let room = Map { lower: Vector2::zeros(), upper: Vector2::new(4.0, 2.0), obstacles: vec![] };
+/// let grid = Grid::new(&room, 0.5, 8)?;
+/// // 8 columns, 4 rows and 8 heading bins.
+/// assert_eq!(grid.cell_count(), 8 * 4 * 8);
+/// let centre = grid.centre(0).ok_or(FilterError::Degenerate)?;
+/// assert_eq!(centre.position, Vector2::new(0.25, 0.25));
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grid {
+    /// The room's lower-left corner $l$, in metres.
+    lower: Vector2<f64>,
+    /// The side $\Delta_{xy}$ of a cell, in metres.
+    cell_size: f64,
+    /// The number of columns $C$.
+    columns: usize,
+    /// The number of rows $R$.
+    rows: usize,
+    /// The number of heading bins $N_\theta$.
+    headings: usize,
+    /// $C R N_\theta$.
+    cell_count: usize,
+    /// Whether each $(x, y)$ cell's centre is free, row by row.
+    free: Vec<bool>,
+}
+// --8<-- [end:grid]
+
+impl Grid {
+    /// A grid over a map's room.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map; its room is covered by whole cells.
+    /// * `cell_size` - The side $\Delta_{xy}$ of a cell, in metres; it should divide the room.
+    /// * `headings` - The number of heading bins $N_\theta$, at least 3.
+    ///
+    /// # Returns
+    ///
+    /// The grid, with the free cells marked.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] for a cell size that is not positive and finite, and
+    /// [`FilterError::Degenerate`] for fewer than 3 heading bins or a grid too large to index.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// assert_eq!((grid.columns(), grid.rows(), grid.headings()), (40, 24, 36));
+    /// assert!(Grid::new(&Map::localization_room(), 0.0, 36).is_err());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(map: &Map, cell_size: f64, headings: usize) -> Result<Self, FilterError> {
+        if !(cell_size.is_finite() && cell_size > 0.0) {
+            return Err(FilterError::NonFinite);
+        }
+        if headings < 3 {
+            return Err(FilterError::Degenerate);
+        }
+        let extent = (map.upper - map.lower) / cell_size;
+        let columns = extent.x.round().to_usize().ok_or(FilterError::Degenerate)?;
+        let rows = extent.y.round().to_usize().ok_or(FilterError::Degenerate)?;
+        let positions = columns.checked_mul(rows).ok_or(FilterError::Degenerate)?;
+        let cell_count = positions.checked_mul(headings).ok_or(FilterError::Degenerate)?;
+        if cell_count == 0 {
+            return Err(FilterError::Degenerate);
+        }
+        let mut free = Vec::with_capacity(positions);
+        for row in 0..rows {
+            for column in 0..columns {
+                let offset = Vector2::new(count_to_f64(column) + 0.5, count_to_f64(row) + 0.5) * cell_size;
+                free.push(map.is_free(&(map.lower + offset)));
+            }
+        }
+        Ok(Self {
+            lower: map.lower,
+            cell_size,
+            columns,
+            rows,
+            headings,
+            cell_count,
+            free,
+        })
+    }
+
+    /// The number of cells $C R N_\theta$.
+    ///
+    /// # Returns
+    ///
+    /// The length of the histogram filter's belief.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// assert_eq!(Grid::new(&Map::localization_room(), 0.5, 36)?.cell_count(), 40 * 24 * 36);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn cell_count(&self) -> usize {
+        self.cell_count
+    }
+
+    /// The number of columns $C$, along $x$.
+    ///
+    /// # Returns
+    ///
+    /// $C$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// assert_eq!(Grid::new(&Map::localization_room(), 0.25, 36)?.columns(), 80);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// The number of rows $R$, along $y$.
+    ///
+    /// # Returns
+    ///
+    /// $R$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// assert_eq!(Grid::new(&Map::localization_room(), 0.25, 36)?.rows(), 48);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The number of heading bins $N_\theta$.
+    ///
+    /// # Returns
+    ///
+    /// $N_\theta$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// assert_eq!(Grid::new(&Map::localization_room(), 0.5, 36)?.headings(), 36);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn headings(&self) -> usize {
+        self.headings
+    }
+
+    /// The width of a heading bin, $\Delta_\theta = 2\pi / N_\theta$.
+    fn heading_step(&self) -> f64 {
+        2.0 * PI / count_to_f64(self.headings)
+    }
+
+    /// The variance of a pose spread uniformly over one cell,
+    /// $S = \operatorname{diag}(\Delta_{xy}^2, \Delta_{xy}^2, \Delta_\theta^2) / 12$.
+    fn cell_variance(&self) -> Matrix3<f64> {
+        Matrix3::from_diagonal(&Vector3::new(
+            self.cell_size.powi(2),
+            self.cell_size.powi(2),
+            self.heading_step().powi(2),
+        )) / 12.0
+    }
+
+    /// The cell at a column, row and heading bin, if they are inside the grid.
+    fn index(&self, column: usize, row: usize, heading: usize) -> Option<usize> {
+        if column >= self.columns || row >= self.rows || heading >= self.headings {
+            return None;
+        }
+        heading
+            .checked_mul(self.rows)?
+            .checked_add(row)?
+            .checked_mul(self.columns)?
+            .checked_add(column)
+    }
+
+    /// The column $c$, row $r$ and heading bin $h$ of a cell.
+    ///
+    /// # Arguments
+    ///
+    /// * `cell` - The cell $j = (h R + r) C + c$.
+    ///
+    /// # Returns
+    ///
+    /// $(c, r, h)$, or `None` for a cell outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// // One full heading layer of 40 × 24 cells, then 41 more: row 1, column 1, heading 1.
+    /// assert_eq!(grid.coordinates(40 * 24 + 41), Some((1, 1, 1)));
+    /// assert_eq!(grid.coordinates(grid.cell_count()), None);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn coordinates(&self, cell: usize) -> Option<(usize, usize, usize)> {
+        if cell >= self.cell_count {
+            return None;
+        }
+        let column = cell.checked_rem(self.columns)?;
+        let layer_row = cell.checked_div(self.columns)?;
+        let row = layer_row.checked_rem(self.rows)?;
+        let heading = layer_row.checked_div(self.rows)?;
+        Some((column, row, heading))
+    }
+
+    /// The $(x, y)$ cell of a cell, $r C + c$, whatever its heading.
+    ///
+    /// For the marginal over position, with
+    /// [`HistogramFilter::marginal`](estimate::discrete::HistogramFilter::marginal).
+    ///
+    /// # Arguments
+    ///
+    /// * `cell` - The cell $j$.
+    ///
+    /// # Returns
+    ///
+    /// $r C + c$, below $C R$, or `None` for a cell outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// assert_eq!(grid.position_cell(40 * 24 + 41), Some(41));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn position_cell(&self, cell: usize) -> Option<usize> {
+        let (column, row, _) = self.coordinates(cell)?;
+        row.checked_mul(self.columns)?.checked_add(column)
+    }
+
+    /// Whether a cell's centre is in free space.
+    ///
+    /// # Arguments
+    ///
+    /// * `cell` - The cell $j$.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the vehicle could be in the cell; `false` inside an obstacle or outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// // Column 20, row 12: (10.25, 6.25), inside the central pillar.
+    /// assert!(grid.is_free(0) && !grid.is_free(12 * 40 + 20));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn is_free(&self, cell: usize) -> bool {
+        self.position_cell(cell)
+            .and_then(|position| self.free.get(position))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The pose at a cell's centre.
+    ///
+    /// # Arguments
+    ///
+    /// * `cell` - The cell $j$.
+    ///
+    /// # Returns
+    ///
+    /// $x_j$, or `None` for a cell outside the grid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate::nalgebra::Vector2;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// let centre = grid.centre(40 * 24 + 41).ok_or(FilterError::Degenerate)?;
+    /// assert_eq!(centre.position, Vector2::new(0.75, 0.75));
+    /// assert!((centre.heading.degrees() - 10.0).abs() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn centre(&self, cell: usize) -> Option<Pose> {
+        let (column, row, heading) = self.coordinates(cell)?;
+        let offset = Vector2::new(count_to_f64(column) + 0.5, count_to_f64(row) + 0.5) * self.cell_size;
+        Some(Pose {
+            position: self.lower + offset,
+            heading: So2::from_radians(count_to_f64(heading) * self.heading_step()),
+        })
+    }
+
+    /// The cell a pose falls in.
+    ///
+    /// # Arguments
+    ///
+    /// * `pose` - The pose $x$.
+    ///
+    /// # Returns
+    ///
+    /// The cell whose square holds $p$ and whose heading bin is nearest $\theta$, or `None` for a
+    /// position outside the room.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate::manifold::so2::So2;
+    /// use estimate::nalgebra::Vector2;
+    /// use estimate_examples::navigation::{Grid, Map, Pose};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// // Heading -1° rounds to bin 0, not bin 35.
+    /// let pose = Pose { position: Vector2::new(0.7, 0.7), heading: So2::from_degrees(-1.0) };
+    /// assert_eq!(grid.cell_of(&pose), Some(41));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn cell_of(&self, pose: &Pose) -> Option<usize> {
+        let offset = (pose.position - self.lower) / self.cell_size;
+        let column = offset.x.floor().to_usize()?;
+        let row = offset.y.floor().to_usize()?;
+        let bin = (pose.heading.radians() / self.heading_step()).round();
+        let heading = bin.rem_euclid(count_to_f64(self.headings)).to_usize()?;
+        // A heading a hair under 2π rounds up to N_θ, which is bin 0.
+        self.index(column, row, heading.checked_rem(self.headings)?)
+    }
+
+    /// The uniform prior over the free cells, as log-probabilities up to a constant.
+    ///
+    /// # Returns
+    ///
+    /// $0$ for every free cell and $-\infty$ for every other, to pass to
+    /// [`HistogramFilter::new`](estimate::discrete::HistogramFilter::new).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// let prior = grid.uniform_prior();
+    /// assert_eq!(prior.len(), grid.cell_count());
+    /// assert!(prior.iter().any(|log_probability| log_probability.is_infinite()));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn uniform_prior(&self) -> Vec<f64> {
+        (0..self.cell_count)
+            .map(|cell| if self.is_free(cell) { 0.0 } else { f64::NEG_INFINITY })
+            .collect()
+    }
+
+    /// The mean and covariance of a belief over the grid, in the tangent space at the mean.
+    ///
+    /// Each cell stands for a pose spread uniformly over the cell, so the covariance is that of
+    /// the centres, plus the variance $S$ of one cell. The mean is taken in the tangent space at
+    /// the most probable cell $x_m$, so the heading averages the short way round:
+    ///
+    /// ```math
+    /// \hat x = x_m \boxplus \sum_j P(j) \left(x_j \boxminus x_m\right), \qquad
+    /// P = \sum_j P(j) \left(x_j \boxminus \hat x\right) \left(x_j \boxminus \hat x\right)^\top + S,
+    /// \qquad S = \tfrac{1}{12} \operatorname{diag}\left(\Delta_{xy}^2, \Delta_{xy}^2, \Delta_\theta^2\right)
+    /// ```
+    ///
+    /// Only meaningful for a unimodal belief: the mean of two modes lies between them.
+    ///
+    /// # Arguments
+    ///
+    /// * `log_probabilities` - $\log P(j)$ for every cell, normalized: the histogram filter's
+    ///   belief.
+    ///
+    /// # Returns
+    ///
+    /// $(\hat x, P)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::DimensionMismatch`] if there is not one log-probability per cell.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::nalgebra::Vector2;
+    /// use estimate_examples::navigation::{Grid, Map};
+    ///
+    /// let room = Map { lower: Vector2::zeros(), upper: Vector2::new(2.0, 1.0), obstacles: vec![] };
+    /// let grid = Grid::new(&room, 0.5, 4)?;
+    /// // Half the mass on each of the first two cells, side by side.
+    /// let mut belief = vec![f64::NEG_INFINITY; grid.cell_count()];
+    /// belief[0] = 0.5_f64.ln();
+    /// belief[1] = 0.5_f64.ln();
+    /// let (mean, covariance) = grid.mean_and_covariance(&belief)?;
+    /// assert!((mean.position - Vector2::new(0.5, 0.25)).norm() < 1e-12);
+    /// // 0.25² from the two centres, plus 0.5² / 12 for the cells' own width.
+    /// assert!((covariance.m11 - (0.0625 + 0.25 / 12.0)).abs() < 1e-12);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn mean_and_covariance(&self, log_probabilities: &[f64]) -> Result<(Pose, Matrix3<f64>), FilterError> {
+        // Cells with less than this probability are left out: they move nothing.
+        const NEGLIGIBLE: f64 = 1e-15;
+        if log_probabilities.len() != self.cell_count {
+            return Err(FilterError::DimensionMismatch {
+                expected: self.cell_count,
+                found: log_probabilities.len(),
+            });
+        }
+        let weighted: Vec<(Pose, f64)> = log_probabilities
+            .iter()
+            .enumerate()
+            .filter_map(|(cell, log_probability)| {
+                let probability = log_probability.exp();
+                (probability > NEGLIGIBLE)
+                    .then(|| self.centre(cell).map(|centre| (centre, probability)))
+                    .flatten()
+            })
+            .collect();
+        let most_probable = weighted
+            .iter()
+            .max_by(|first, second| first.1.total_cmp(&second.1))
+            .map(|(centre, _)| *centre)
+            .ok_or(FilterError::Degenerate)?;
+        let step = weighted.iter().fold(Vector3::zeros(), |sum, (centre, probability)| {
+            sum + centre.boxminus(&most_probable) * *probability
+        });
+        let mean = most_probable.boxplus(&step);
+        let covariance = weighted_covariance(&mean, weighted.iter().map(|(centre, weight)| (centre, *weight)));
+        Ok((mean, covariance + self.cell_variance()))
+    }
+}
+
+/// Sources within this Mahalanobis distance of the stencil's mean are kept: $d^2 \le 9$, three
+/// standard deviations, which leaves out 3% of a 3-D Gaussian's mass. Normalizing over the
+/// stencil gives it back; $d^2 \le 16$ costs twice as much and moved the example's errors by
+/// under 1%.
+const STENCIL_MAHALANOBIS_SQUARED: f64 = 9.0;
+
+/// One source of a target cell's stencil: where it sits relative to the target, and its heading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source {
+    /// The source's column minus the target's.
+    column: isize,
+    /// The source's row minus the target's.
+    row: isize,
+    /// The source's heading bin.
+    heading: usize,
+}
+
+/// The transitions from one source heading bin, $\log T$ tabulated over a box of whole-cell
+/// moves that holds the bin's stencil.
+#[derive(Clone, Debug, PartialEq)]
+struct Kernel {
+    /// The box's smallest move: columns, rows and heading bins.
+    lowest: [isize; 3],
+    /// The box's size along each axis.
+    extent: [usize; 3],
+    /// $\log T$ for every move in the box, columns fastest, then rows, then turns; $-\infty$
+    /// outside the stencil.
+    log_transitions: Vec<f64>,
+}
+
+impl Kernel {
+    /// Tabulates a Gaussian over the moves, normalized over those within the stencil.
+    ///
+    /// The box holds every whole-cell move $\delta$ within $d^2 \le$
+    /// `STENCIL_MAHALANOBIS_SQUARED` of the mean, where $d^2 = (\delta - \mu_h)^\top \Sigma_h^{-1}
+    /// (\delta - \mu_h)$; it fails with [`FilterError::Degenerate`] if its turns reach `half_ring`
+    /// bins either way.
+    fn tabulate(
+        mean: &Vector3<f64>,
+        covariance: &Matrix3<f64>,
+        scale: &Vector3<f64>,
+        half_ring: isize,
+    ) -> Result<Self, FilterError> {
+        let information = covariance.try_inverse().ok_or(FilterError::NotPositiveDefinite)?;
+        // Every move within the stencil's ellipsoid lies within this box of whole cells.
+        let reach = covariance
+            .diagonal()
+            .map(|variance| (STENCIL_MAHALANOBIS_SQUARED * variance).sqrt());
+        let lowest = (mean - reach).component_div(scale).map(f64::floor);
+        let highest = (mean + reach).component_div(scale).map(f64::ceil);
+        let mut kernel = Self {
+            lowest: [0; 3],
+            extent: [0; 3],
+            log_transitions: Vec::new(),
+        };
+        for (axis, (low, extent)) in kernel.lowest.iter_mut().zip(&mut kernel.extent).enumerate() {
+            let bound = |value: Option<&f64>| value.and_then(ToPrimitive::to_isize).ok_or(FilterError::NonFinite);
+            let (first, last) = (bound(lowest.get(axis))?, bound(highest.get(axis))?);
+            *low = first;
+            *extent = last
+                .checked_sub(first)
+                .and_then(|span| usize::try_from(span).ok())
+                .and_then(|span| span.checked_add(1))
+                .ok_or(FilterError::Degenerate)?;
+            if axis == 2 && (first.saturating_neg() >= half_ring || last >= half_ring) {
+                return Err(FilterError::Degenerate);
+            }
+        }
+        let distances: Vec<f64> = kernel
+            .moves()
+            .map(|offset| {
+                let error = Vector3::from(offset.map(signed_to_f64)).component_mul(scale) - mean;
+                (error.transpose() * information * error).x
+            })
+            .collect();
+        let within = |distance: &&f64| **distance <= STENCIL_MAHALANOBIS_SQUARED;
+        // log Z_h, over the stencil.
+        let log_normalizer = distances
+            .iter()
+            .filter(within)
+            .map(|distance| (-0.5 * distance).exp())
+            .sum::<f64>()
+            .ln();
+        kernel.log_transitions = distances
+            .iter()
+            .map(|distance| {
+                if within(&distance) {
+                    (-0.5f64).mul_add(*distance, -log_normalizer)
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+        Ok(kernel)
+    }
+
+    /// Every move in the box, in the table's order.
+    fn moves(&self) -> impl Iterator<Item = [isize; 3]> + '_ {
+        let [width, height, depth] = self.extent;
+        let [first_column, first_row, first_turn] = self.lowest;
+        let offset =
+            |first: isize, place: usize| isize::try_from(place).ok().and_then(|place| first.checked_add(place));
+        (0..depth).flat_map(move |turn| {
+            (0..height).flat_map(move |row| {
+                (0..width).filter_map(move |column| {
+                    Some([
+                        offset(first_column, column)?,
+                        offset(first_row, row)?,
+                        offset(first_turn, turn)?,
+                    ])
+                })
+            })
+        })
+    }
+
+    /// $\log T$ for a move of `offset` columns, rows and heading bins; $-\infty$ outside the box.
+    fn log_transition(&self, offset: [isize; 3]) -> f64 {
+        self.position(offset)
+            .and_then(|position| self.log_transitions.get(position))
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY)
+    }
+
+    /// Where a move sits in the table, if it is in the box.
+    fn position(&self, offset: [isize; 3]) -> Option<usize> {
+        let mut along = [0_usize; 3];
+        for (((place, offset), lowest), extent) in along.iter_mut().zip(offset).zip(self.lowest).zip(self.extent) {
+            *place = usize::try_from(offset.checked_sub(lowest)?)
+                .ok()
+                .filter(|place| *place < extent)?;
+        }
+        let [column, row, turn] = along;
+        let [width, height, _] = self.extent;
+        turn.checked_mul(height)?
+            .checked_add(row)?
+            .checked_mul(width)?
+            .checked_add(column)
+    }
+}
+
+// --8<-- [start:grid_motion]
+/// The [`Unicycle`] on a [`Grid`], for one odometry reading: a
+/// [`TransitionDensity<usize>`](TransitionDensity) whose stencil wraps in heading.
+///
+/// A move from cell $i$ to cell $j$ is the tangent step between their centres,
+/// $\delta = x_j \boxminus x_i$: a whole number of cells in $x$ and $y$, and of bins in $\theta$.
+/// Its probability is a Gaussian about the unicycle's mean move from the source's heading bin
+/// $h$, normalized over the stencil:
+///
+/// ```math
+/// T(j \mid i, \tilde u) = \frac{1}{Z_h} \exp\left(-\tfrac{1}{2}
+///   (\delta - \mu_h)^\top \Sigma_h^{-1} (\delta - \mu_h)\right), \qquad
+/// \mu_h = f(x_h, \tilde u) \boxminus x_h, \qquad
+/// \Sigma_h = F_h S F_h^\top + Q_h + S
+/// ```
+///
+/// where $x_h$ is a pose with heading $h \Delta_\theta$, and $F_h$ and $Q_h$ are the unicycle's
+/// Jacobian and process noise there. $S$ is the variance of a pose spread over one cell
+/// ([`Grid::mean_and_covariance`]): a cell stands for anywhere in its square and bin, so the
+/// source's spread, carried through $F_h$, and the target's both widen the unicycle's Gaussian.
+/// $Z_h$ sums the weights of every move within $d^2 \le 9$ of $\mu_h$, so each source passes on
+/// all its probability. A target inside an obstacle has no sources, and probability that would
+/// move into one is lost and taken back by the filter's normalization.
+///
+/// The mean move, the covariance and the stencil depend on the heading bin and the reading
+/// only, not on $(x, y)$, so building the model tabulates $\log T$ over $N_\theta$ small
+/// stencils, which the prediction then looks up; build one per reading. Heading bins are a ring: the source of a target in bin 0 turning left by one bin is
+/// in bin $N_\theta - 1$.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::discrete::HistogramFilter;
+/// use estimate::filter::Predict;
+/// use estimate::manifold::so2::So2;
+/// use estimate::nalgebra::{Matrix3, Vector2};
+/// use estimate_examples::navigation::{Grid, GridMotion, Map, Odometry, Pose, Unicycle};
+///
+/// let room = Map { lower: Vector2::zeros(), upper: Vector2::new(6.0, 6.0), obstacles: vec![] };
+/// let grid = Grid::new(&room, 0.5, 36)?;
+/// let unicycle = Unicycle { time_step: 1.0, speed_deviation: 0.01, turn_rate_deviation: 0.01, slip: Matrix3::zeros() };
+/// // Start in the cell at (1.25, 3.25), heading east.
+/// let start = Pose { position: Vector2::new(1.25, 3.25), heading: So2::identity() };
+/// let mut belief = vec![f64::NEG_INFINITY; grid.cell_count()];
+/// belief[grid.cell_of(&start).ok_or(FilterError::Degenerate)?] = 0.0;
+/// let mut filter = HistogramFilter::new(belief)?;
+/// // Drive 2 m east.
+/// filter.predict(&GridMotion::new(&grid, &unicycle, &Odometry { speed: 2.0, turn_rate: 0.0 })?, &())?;
+/// let moved = Pose { position: Vector2::new(3.25, 3.25), heading: So2::identity() };
+/// assert!(filter.probability(grid.cell_of(&moved).ok_or(FilterError::Degenerate)?)? > 0.5);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridMotion<'grid> {
+    /// The grid.
+    grid: &'grid Grid,
+    /// One kernel per source heading bin.
+    kernels: Vec<Kernel>,
+    /// For each target heading bin, the sources that can reach a cell in it.
+    stencils: Vec<Vec<Source>>,
+}
+// --8<-- [end:grid_motion]
+
+impl<'grid> GridMotion<'grid> {
+    /// The unicycle's transition on the grid for one odometry reading.
+    ///
+    /// # Arguments
+    ///
+    /// * `grid` - The grid.
+    /// * `unicycle` - The process model; its $f$, $F$ and $Q$ give each heading bin's Gaussian.
+    /// * `reading` - The odometry reading $\tilde u$.
+    ///
+    /// # Returns
+    ///
+    /// The model, with the stencil of every heading bin built.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if a covariance $\Sigma_h$ cannot be inverted,
+    /// [`FilterError::NonFinite`] for a NaN in the model or the reading, and
+    /// [`FilterError::Degenerate`] if the stencil spans half the heading ring or more, where a
+    /// turn left and a turn right would be the same move.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::discrete::Neighbourhood;
+    /// use estimate::manifold::so2::So2;
+    /// use estimate::nalgebra::{Matrix3, Vector2};
+    /// use estimate_examples::navigation::{Grid, GridMotion, Map, Odometry, Pose, Unicycle};
+    ///
+    /// let grid = Grid::new(&Map::localization_room(), 0.5, 36)?;
+    /// let unicycle = Unicycle { time_step: 0.4, speed_deviation: 0.05, turn_rate_deviation: 0.02, slip: Matrix3::zeros() };
+    /// let motion = GridMotion::new(&grid, &unicycle, &Odometry { speed: 2.0, turn_rate: 0.5 })?;
+    /// // A free cell has a few dozen sources, out of 34 560 cells.
+    /// let open_floor = Pose { position: Vector2::new(6.0, 6.0), heading: So2::identity() };
+    /// let cell = grid.cell_of(&open_floor).ok_or(FilterError::Degenerate)?;
+    /// let sources = motion.sources(cell, grid.cell_count(), &()).count();
+    /// assert!(sources > 0 && sources < 100);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(grid: &'grid Grid, unicycle: &Unicycle, reading: &Odometry) -> Result<Self, FilterError> {
+        let steps = (grid.cell_size, grid.heading_step());
+        let scale = Vector3::new(steps.0, steps.0, steps.1);
+        let cell = grid.cell_variance();
+        let mut kernels = Vec::with_capacity(grid.headings);
+        let mut stencils = vec![Vec::new(); grid.headings];
+        let half_ring = grid
+            .headings
+            .checked_div(2)
+            .and_then(|half| isize::try_from(half).ok())
+            .ok_or(FilterError::Degenerate)?;
+        // --8<-- [start:grid_motion_kernels]
+        for heading in 0..grid.headings {
+            let centre = Pose {
+                position: Vector2::zeros(),
+                heading: So2::from_radians(count_to_f64(heading) * steps.1),
+            };
+            // μ_h = f(x_h, ũ) ⊟ x_h and Σ_h = F S Fᵀ + Q + S.
+            let mean = unicycle.transition(&centre, reading).boxminus(&centre);
+            let jacobian = unicycle.transition_jacobian(&centre, reading)?;
+            let covariance = jacobian * cell * jacobian.transpose() + unicycle.process_noise(&centre, reading) + cell;
+            if !(mean.iter().all(|value| value.is_finite()) && covariance.iter().all(|value| value.is_finite())) {
+                return Err(FilterError::NonFinite);
+            }
+            let kernel = Kernel::tabulate(&mean, &covariance, &scale, half_ring)?;
+            for (offset, log_transition) in kernel.moves().zip(&kernel.log_transitions) {
+                let [column, row, turn] = offset;
+                if log_transition.is_finite() {
+                    let target_heading = wrap_bin(heading, turn, grid.headings).ok_or(FilterError::Degenerate)?;
+                    stencils
+                        .get_mut(target_heading)
+                        .ok_or(FilterError::Degenerate)?
+                        .push(Source {
+                            column: column.checked_neg().ok_or(FilterError::Degenerate)?,
+                            row: row.checked_neg().ok_or(FilterError::Degenerate)?,
+                            heading,
+                        });
+                }
+            }
+            kernels.push(kernel);
+        }
+        // --8<-- [end:grid_motion_kernels]
+        Ok(Self {
+            grid,
+            kernels,
+            stencils,
+        })
+    }
+}
+
+// --8<-- [start:grid_motion_density]
+impl ProcessModel<usize> for GridMotion<'_> {
+    type Input = ();
+}
+
+impl TransitionDensity<usize> for GridMotion<'_> {
+    type Scalar = f64;
+
+    /// $\log T(j \mid i) = -\frac{1}{2} d^2 - \log Z_h$ inside the stencil, $-\infty$ outside it.
+    fn log_transition(&self, next: &usize, cell: &usize, _input: &()) -> Result<f64, FilterError> {
+        if !self.grid.is_free(*next) {
+            return Ok(f64::NEG_INFINITY);
+        }
+        let mismatch = || FilterError::DimensionMismatch {
+            expected: self.grid.cell_count,
+            found: (*next).max(*cell),
+        };
+        let (target_column, target_row, target_heading) = self.grid.coordinates(*next).ok_or_else(mismatch)?;
+        let (source_column, source_row, source_heading) = self.grid.coordinates(*cell).ok_or_else(mismatch)?;
+        let offset = signed_difference(target_column, source_column)
+            .zip(signed_difference(target_row, source_row))
+            .zip(signed_bin_difference(
+                target_heading,
+                source_heading,
+                self.grid.headings,
+            ))
+            .map(|((column, row), turn)| [column, row, turn])
+            .ok_or(FilterError::Degenerate)?;
+        let kernel = self.kernels.get(source_heading).ok_or(FilterError::Degenerate)?;
+        Ok(kernel.log_transition(offset))
+    }
+}
+
+impl Neighbourhood for GridMotion<'_> {
+    /// The cells whose stencil reaches `cell`; none for a cell inside an obstacle.
+    fn sources(&self, cell: usize, _cell_count: usize, _input: &()) -> impl Iterator<Item = usize> {
+        let target = self.grid.coordinates(cell).filter(|_| self.grid.is_free(cell));
+        let stencil = target
+            .and_then(|(_, _, heading)| self.stencils.get(heading))
+            .map_or_else(Default::default, Vec::as_slice);
+        stencil.iter().filter_map(move |source| {
+            let (column, row, _) = target?;
+            let column = column.checked_add_signed(source.column)?;
+            let row = row.checked_add_signed(source.row)?;
+            self.grid.index(column, row, source.heading)
+        })
+    }
+}
+// --8<-- [end:grid_motion_density]
+
+/// $a - b$ for two counts, as a signed number.
+fn signed_difference(first: usize, second: usize) -> Option<isize> {
+    isize::try_from(first).ok()?.checked_sub(isize::try_from(second).ok()?)
+}
+
+/// A signed whole number as a float.
+fn signed_to_f64(value: isize) -> f64 {
+    value.to_f64().unwrap_or(f64::NAN)
+}
+
+/// Heading bin $h + k$ on a ring of `headings` bins.
+fn wrap_bin(heading: usize, turn: isize, headings: usize) -> Option<usize> {
+    let ring = isize::try_from(headings).ok()?;
+    let moved = isize::try_from(heading)
+        .ok()?
+        .checked_add(turn)?
+        .checked_rem_euclid(ring)?;
+    usize::try_from(moved).ok()
+}
+
+/// The turn $k$ from bin $h_i$ to bin $h_j$ on a ring of `headings` bins, the short way round:
+/// $k \equiv h_j - h_i$, in $(-N_\theta / 2, N_\theta / 2]$.
+fn signed_bin_difference(target: usize, source: usize, headings: usize) -> Option<isize> {
+    let ring = isize::try_from(headings).ok()?;
+    let difference = isize::try_from(target)
+        .ok()?
+        .checked_sub(isize::try_from(source).ok()?)?
+        .checked_rem_euclid(ring)?;
+    if difference.checked_mul(2)? > ring {
+        difference.checked_sub(ring)
+    } else {
+        Some(difference)
+    }
+}
+
+// --8<-- [start:grid_range_finder]
+/// A [`RangeFinder`] on a [`Grid`]: the beam model at each cell's centre, a
+/// [`Likelihood<usize>`](Likelihood).
+///
+/// Ray casting is the expensive part of the beam model, and the map does not change, so every
+/// free cell's expected ranges $\hat r(x_j)$ are cast once, here, and stored. An update then
+/// evaluates only the beam model at every cell:
+///
+/// ```math
+/// p(z \mid j) = p(z \mid x_j) = \prod_{i=1}^{B} \left[ w_{\mathrm{hit}}\,
+///   \mathcal{N}\!\left(z_i;\ \hat r_i(x_j), \sigma_{\mathrm{hit}}^2\right)
+///   + \frac{1 - w_{\mathrm{hit}}}{r_{\max}} \right]
+/// ```
+///
+/// That is [`RangeFinder`]'s density, but evaluated as the product it is, with one logarithm per
+/// cell: the update visits every cell, and taking each beam's logarithm by log-sum-exp, as the
+/// particle filter's few hundred evaluations can afford to, tripled its cost. Each factor is at
+/// least the clutter density $(1 - w_{\mathrm{hit}}) / r_{\max}$, so the product stays far from
+/// underflow; it is moved into the logarithm whenever it gets small, and a factor that underflows
+/// (only without clutter) is taken in logs. A cell inside an obstacle has likelihood zero.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::Likelihood;
+/// use estimate::nalgebra::Vector2;
+/// use estimate_examples::navigation::{Grid, GridRangeFinder, Map, RangeFinder};
+///
+/// let room = Map { lower: Vector2::zeros(), upper: Vector2::new(6.0, 4.0), obstacles: vec![] };
+/// let finder: RangeFinder<4> =
+///     RangeFinder { map: room.clone(), beam_angles: RangeFinder::<4>::evenly_spaced(), max_range: 8.0, hit_deviation: 0.1, hit_weight: 0.9 };
+/// let grid = Grid::new(&room, 0.5, 4)?;
+/// let on_grid = GridRangeFinder::new(&finder, &grid);
+/// // A scan taken at cell 9's centre is likelier there than at cell 0's.
+/// let centre = grid.centre(9).ok_or(FilterError::Degenerate)?;
+/// let scan = finder.expected_ranges(&centre);
+/// assert!(on_grid.log_likelihood(&9, &scan)? > on_grid.log_likelihood(&0, &scan)?);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridRangeFinder<const BEAMS: usize> {
+    /// The hit noise $\sigma_{\mathrm{hit}}$.
+    hit_deviation: f64,
+    /// The hit term's scale $w_{\mathrm{hit}} / (\sigma_{\mathrm{hit}} \sqrt{2\pi})$.
+    hit_scale: f64,
+    /// The clutter density $(1 - w_{\mathrm{hit}}) / r_{\max}$.
+    clutter: f64,
+    /// $\hat r(x_j)$ for every cell; `None` inside an obstacle.
+    expected: Vec<Option<SVector<f64, BEAMS>>>,
+}
+// --8<-- [end:grid_range_finder]
+
+impl<const BEAMS: usize> GridRangeFinder<BEAMS> {
+    /// Casts every free cell's expected ranges.
+    ///
+    /// # Arguments
+    ///
+    /// * `range_finder` - The range finder; its map should be the grid's.
+    /// * `grid` - The grid.
+    ///
+    /// # Returns
+    ///
+    /// The model, with $B$ ranges stored per free cell.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::nalgebra::{SVector, Vector2};
+    /// use estimate_examples::navigation::{Grid, GridRangeFinder, Map, RangeFinder};
+    ///
+    /// let room = Map { lower: Vector2::zeros(), upper: Vector2::new(6.0, 4.0), obstacles: vec![] };
+    /// let finder: RangeFinder<4> =
+    ///     RangeFinder { map: room.clone(), beam_angles: RangeFinder::<4>::evenly_spaced(), max_range: 8.0, hit_deviation: 0.1, hit_weight: 0.9 };
+    /// let on_grid = GridRangeFinder::new(&finder, &Grid::new(&room, 0.5, 4)?);
+    /// // 12 × 8 cells, 4 heading bins.
+    /// assert_eq!(on_grid.table_bytes(), 12 * 8 * 4 * core::mem::size_of::<Option<SVector<f64, 4>>>());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(range_finder: &RangeFinder<BEAMS>, grid: &Grid) -> Self {
+        let expected = (0..grid.cell_count())
+            .map(|cell| {
+                grid.centre(cell)
+                    .filter(|_| grid.is_free(cell))
+                    .map(|centre| range_finder.expected_ranges(&centre))
+            })
+            .collect();
+        Self {
+            hit_deviation: range_finder.hit_deviation,
+            hit_scale: range_finder.hit_weight / (range_finder.hit_deviation * (2.0 * PI).sqrt()),
+            clutter: (1.0 - range_finder.hit_weight) / range_finder.max_range,
+            expected,
+        }
+    }
+
+    /// The memory the stored ranges take.
+    ///
+    /// # Returns
+    ///
+    /// The size of the table of $\hat r(x_j)$, in bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::navigation::{Grid, GridRangeFinder, Map, RangeFinder};
+    ///
+    /// let room = Map::localization_room();
+    /// let finder: RangeFinder<2> =
+    ///     RangeFinder { map: room.clone(), beam_angles: [0.0, 3.0], max_range: 4.0, hit_deviation: 0.3, hit_weight: 0.9 };
+    /// let on_grid = GridRangeFinder::new(&finder, &Grid::new(&room, 1.0, 4)?);
+    /// assert!(on_grid.table_bytes() > 20 * 12 * 4 * 2 * 8);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn table_bytes(&self) -> usize {
+        self.expected
+            .len()
+            .saturating_mul(core::mem::size_of::<Option<SVector<f64, BEAMS>>>())
+    }
+}
+
+impl<const BEAMS: usize> MeasurementModel<usize> for GridRangeFinder<BEAMS> {
+    type Z = SVector<f64, BEAMS>;
+}
+
+// --8<-- [start:grid_range_finder_likelihood]
+impl<const BEAMS: usize> Likelihood<usize> for GridRangeFinder<BEAMS> {
+    type Scalar = f64;
+
+    /// $\log p(z \mid j)$ from the stored $\hat r(x_j)$; $-\infty$ inside an obstacle.
+    fn log_likelihood(&self, cell: &usize, ranges: &SVector<f64, BEAMS>) -> Result<f64, FilterError> {
+        /// Below this the running product is moved into the logarithm, long before it underflows.
+        const SMALL: f64 = 1e-150;
+        let expected = match self.expected.get(*cell) {
+            Some(Some(expected)) => expected,
+            Some(None) => return Ok(f64::NEG_INFINITY),
+            None => {
+                return Err(FilterError::DimensionMismatch {
+                    expected: self.expected.len(),
+                    found: *cell,
+                });
+            }
+        };
+        let (mut log_total, mut product) = (0.0, 1.0);
+        for (reading, expected) in ranges.iter().zip(expected.iter()) {
+            let squared = ((reading - expected) / self.hit_deviation).powi(2);
+            // w N(z_i; r̂_i, σ²) + (1 − w) / r_max.
+            let factor = self.hit_scale.mul_add((-0.5 * squared).exp(), self.clutter);
+            if factor < f64::MIN_POSITIVE {
+                log_total += (-0.5f64).mul_add(squared, self.hit_scale.ln());
+            } else {
+                product *= factor;
+                if product < SMALL {
+                    log_total += product.ln();
+                    product = 1.0;
+                }
+            }
+        }
+        let total = log_total + product.ln();
+        if total.is_nan() {
+            Err(FilterError::NonFinite)
+        } else {
+            Ok(total)
+        }
+    }
+}
+// --8<-- [end:grid_range_finder_likelihood]
+
 #[cfg(test)]
 mod tests {
     use core::f64::consts::PI;
 
     use estimate::manifold::so2::So2;
     use estimate::manifold::{Manifold, axioms};
-    use estimate::model::{GaussianProcess, LinearizeProcess, ProcessModel};
+    use estimate::model::{GaussianProcess, LinearizeProcess, ProcessModel, TransitionDensity};
     use nalgebra::{Matrix3, Vector2, Vector3};
     use proptest::prelude::*;
 
@@ -1189,6 +2222,171 @@ mod tests {
             let mapped = model.input_jacobian(&state) * nalgebra::Vector2::new(speed_noise, turn_noise);
             prop_assert!((noisy.boxminus(&nominal) - mapped).norm() < 1e-9);
         }
+    }
+
+    /// An open 6 m × 6 m room on a 0.5 m, 36-bin grid, and a unicycle with little noise.
+    fn open_grid() -> (super::Grid, Unicycle) {
+        let room = super::Map {
+            lower: Vector2::zeros(),
+            upper: Vector2::new(6.0, 6.0),
+            obstacles: vec![],
+        };
+        let unicycle = Unicycle {
+            time_step: 1.0,
+            speed_deviation: 0.01,
+            turn_rate_deviation: 0.01,
+            slip: Matrix3::zeros(),
+        };
+        (super::Grid::new(&room, 0.5, 36).unwrap(), unicycle)
+    }
+
+    /// The cell at a position and heading in degrees.
+    fn cell_at(grid: &super::Grid, east: f64, north: f64, degrees: f64) -> usize {
+        grid.cell_of(&Pose {
+            position: Vector2::new(east, north),
+            heading: So2::from_degrees(degrees),
+        })
+        .unwrap()
+    }
+
+    /// Turning on the spot moves probability from bin 35 (350°) to bin 0 and from bin 0 to bin 35:
+    /// the heading bins are a ring.
+    #[test]
+    fn grid_motion_wraps_in_heading() {
+        use estimate::discrete::HistogramFilter;
+        use estimate::filter::Predict;
+
+        let (grid, unicycle) = open_grid();
+        for (start, turn, end) in [(350.0, 10.0, 0.0), (0.0, -10.0, 350.0), (180.0, 10.0, 190.0)] {
+            let mut belief = vec![f64::NEG_INFINITY; grid.cell_count()];
+            belief[cell_at(&grid, 3.25, 3.25, start)] = 0.0;
+            let mut filter = HistogramFilter::new(belief).unwrap();
+            let reading = Odometry {
+                speed: 0.0,
+                turn_rate: f64::to_radians(turn),
+            };
+            let motion = super::GridMotion::new(&grid, &unicycle, &reading).unwrap();
+            filter.predict(&motion, &()).unwrap();
+            let landed = filter.probability(cell_at(&grid, 3.25, 3.25, end)).unwrap();
+            assert!(landed > 0.6, "{start}° turning {turn}°: {landed} in {end}°");
+            let mut headings = vec![0.0; 36];
+            filter
+                .marginal(|cell| grid.coordinates(cell).unwrap().2, &mut headings)
+                .unwrap();
+            // The rest is in the bins either side of the target, not spread round the ring.
+            let target = grid.coordinates(cell_at(&grid, 3.25, 3.25, end)).unwrap().2;
+            let near: f64 = [35, 0, 1].iter().map(|offset| headings[(target + offset) % 36]).sum();
+            assert!(near > 0.999, "{start}° turning {turn}°: {near}");
+        }
+    }
+
+    /// Each source passes on all of its probability: its transitions sum to one over the targets.
+    #[test]
+    fn grid_motion_transitions_sum_to_one() {
+        let (grid, unicycle) = open_grid();
+        for reading in [
+            Odometry {
+                speed: 1.3,
+                turn_rate: 0.3,
+            },
+            Odometry {
+                speed: 0.7,
+                turn_rate: -0.2,
+            },
+        ] {
+            let motion = super::GridMotion::new(&grid, &unicycle, &reading).unwrap();
+            for degrees in [0.0, 50.0, 180.0, 350.0] {
+                let source = cell_at(&grid, 3.25, 3.25, degrees);
+                let total: f64 = (0..grid.cell_count())
+                    .map(|target| motion.log_transition(&target, &source, &()).unwrap().exp())
+                    .sum();
+                assert!((total - 1.0).abs() < 1e-12, "{degrees}°: {total}");
+            }
+        }
+    }
+
+    /// The stencil names exactly the sources with a non-zero transition.
+    #[test]
+    fn grid_motion_sources_match_its_density() {
+        use estimate::discrete::Neighbourhood;
+
+        let (grid, unicycle) = open_grid();
+        let reading = Odometry {
+            speed: 1.1,
+            turn_rate: 0.25,
+        };
+        let motion = super::GridMotion::new(&grid, &unicycle, &reading).unwrap();
+        for target in (0..grid.cell_count()).step_by(97) {
+            let mut stencil: Vec<usize> = motion.sources(target, grid.cell_count(), &()).collect();
+            stencil.sort_unstable();
+            let reachable: Vec<usize> = (0..grid.cell_count())
+                .filter(|source| motion.log_transition(&target, source, &()).unwrap().is_finite())
+                .collect();
+            assert_eq!(stencil, reachable, "target {target}");
+        }
+    }
+
+    /// The grid's model matches the pose model it is built from at a cell's centre.
+    #[test]
+    fn grid_range_finder_matches_the_range_finder_at_cell_centres() {
+        use estimate::model::Likelihood;
+
+        let room = super::Map::localization_room();
+        let finder: super::RangeFinder<8> = super::RangeFinder {
+            map: room.clone(),
+            beam_angles: super::RangeFinder::<8>::evenly_spaced(),
+            max_range: 4.0,
+            hit_deviation: 0.3,
+            hit_weight: 0.9,
+        };
+        let grid = super::Grid::new(&room, 1.0, 12).unwrap();
+        let on_grid = super::GridRangeFinder::new(&finder, &grid);
+        let scan = finder.expected_ranges(&Pose {
+            position: Vector2::new(6.3, 6.1),
+            heading: So2::from_degrees(20.0),
+        });
+        for cell in 0..grid.cell_count() {
+            let on_grid = on_grid.log_likelihood(&cell, &scan).unwrap();
+            if grid.is_free(cell) {
+                let direct = finder.log_likelihood(&grid.centre(cell).unwrap(), &scan).unwrap();
+                assert!(
+                    (on_grid - direct).abs() <= 1e-12 * direct.abs().max(1.0),
+                    "{on_grid} != {direct}"
+                );
+            } else {
+                assert_eq!(on_grid, f64::NEG_INFINITY);
+            }
+        }
+    }
+
+    #[test]
+    fn grid_range_finder_matches_without_clutter_far_from_the_expected_ranges() {
+        use estimate::model::Likelihood;
+
+        let room = super::Map::localization_room();
+        let finder: super::RangeFinder<4> = super::RangeFinder {
+            map: room.clone(),
+            beam_angles: super::RangeFinder::<4>::evenly_spaced(),
+            max_range: 4.0,
+            hit_deviation: 0.01,
+            hit_weight: 1.0,
+        };
+        let grid = super::Grid::new(&room, 1.0, 4).unwrap();
+        let on_grid = super::GridRangeFinder::new(&finder, &grid);
+        let cell = grid.cell_of(&Pose {
+            position: Vector2::new(6.5, 6.5),
+            heading: So2::identity(),
+        });
+        let cell = cell.unwrap();
+        // Every reading 2 m (200 σ) from its expected range: each Gaussian factor underflows.
+        let scan = finder.expected_ranges(&grid.centre(cell).unwrap()).add_scalar(2.0);
+        let direct = finder.log_likelihood(&grid.centre(cell).unwrap(), &scan).unwrap();
+        let on_grid = on_grid.log_likelihood(&cell, &scan).unwrap();
+        assert!(direct.is_finite() && direct < -1e4);
+        assert!(
+            (on_grid - direct).abs() <= 1e-12 * direct.abs(),
+            "{on_grid} != {direct}"
+        );
     }
 
     #[test]
