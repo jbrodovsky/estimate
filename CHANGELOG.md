@@ -40,7 +40,7 @@ minor version bump (0.x) may contain breaking changes.
   failed to converge.
 - Example `epidemic_delayed` (#33): case reports by onset day arrive over two weeks, most of them
   after a report for a later day, and `fusion::Rollback` applies each increment to the unchanged
-  particle filter at its onset day. Against treating the counts so far as complete, fusing only
+  particle filter at its onset day, one `update_batch` a day. Against treating the counts so far as complete, fusing only
   complete days, and a filter given every report on its onset day: once the reports are in,
   rollback matches that oracle bit for bit, and its nowcast of the last two weeks is close to the
   oracle's, while the counts so far read growth as decline and complete days lag the intervention.
@@ -71,6 +71,20 @@ minor version bump (0.x) may contain breaking changes.
   the nominal 0.25 m are in the user guide.
 - `navigation::Grid`, `GridMotion` and `GridRangeFinder`, and `figure::HeatMap`, in
   `estimate-examples`.
+- `fusion::Rollback::update_batch`: fuses several measurements, in any order and each stamped at
+  the current time or earlier, with one rollback to the oldest stamp and one replay, instead of
+  one per measurement. The filter and history end exactly as `update` one at a time in order of
+  time would leave them, and on any error none of the batch is fused. No allocation. In
+  `epidemic_delayed` one batch a day cuts rollback from 20 ms to 3.5 ms a day, with identical
+  results.
+
+### Changed
+
+- `fusion::Rollback` keeps a filter snapshot only for stored predicts, not for updates, which
+  never needed one: a late measurement always restarts at a predict. An update no longer clones
+  the filter, a replay clones it once per predict instead of once per step, and a filter that
+  keeps its data on the heap (`ParticleVec`) holds heap memory for the stored predicts alone:
+  15 particle sets instead of 120 in `epidemic_delayed`.
 
 ## [0.3.0] - 2026-12-14
 

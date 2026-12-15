@@ -140,7 +140,8 @@ $$
 
 with all increments mutually independent given $C_k$. Each increment is a separate measurement of
 the state on day $k$ that arrives on day $k + d$. The rollback wrapper restores the belief at day
-$k$, applies $\Delta z_{k,d}$ and re-predicts to the present, which is exact.
+$k$, applies $\Delta z_{k,d}$ and re-predicts to the present, which is exact. The increments
+arriving on one day share one restore and one replay.
 
 **Why not the negative binomial.** The negative binomial of the main example is a Poisson count
 whose rate $\lambda_k \sim \operatorname{Gamma}(\phi, \mu_k / \phi)$ is drawn once per day and
@@ -358,8 +359,9 @@ All four strategies start from the same particles, random number generator inclu
 ```
 
 Each day, the oracle gets the day's reports in order of delay. Rollback predicts to the present,
-then takes each report as it arrives, stamped with its onset day. A late report rolls the filter
-back to that day, applies it and replays the steps since:
+then takes the day's reports as one batch, each stamped with its onset day. `update_batch` rolls
+the filter back to the oldest of those days and replays the steps since once, applying each
+report at its onset day:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic_delayed.rs:daily"
@@ -600,10 +602,10 @@ xoshiro256++. The example fails if either difference is not exactly zero.
 
 ```text
 filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
-as reported      0.8484  70202518524395601920.000 [3.236, 7.142]  11.3% -                                  2499.35
-complete days    0.4118  11.879 [3.236, 7.142]  11.1%       -                                  2577.98
-rollback         0.1981  69.794 [3.236, 7.142]  12.8%       -                                  24407.31
-oracle           0.1719  1642.137 [3.236, 7.142]  15.6%     -                                  408.53
+as reported      0.8484  70202518524395601920.000 [3.236, 7.142]  11.3% -                                  2229.10
+complete days    0.4118  11.879 [3.236, 7.142]  11.1%       -                                  2291.61
+rollback         0.1981  69.794 [3.236, 7.142]  12.8%       -                                  3477.16
+oracle           0.1719  1642.137 [3.236, 7.142]  15.6%     -                                  357.84
   as reported: particles collapsed onto one state on 647 days, left out of the NEES and RMSE
 ```
 
@@ -627,21 +629,23 @@ nowcast intervals must cover at least 80% of days (they cover 96% and 92%). Roll
 error must also be below both naive strategies', and as reported must underestimate
 $\mathcal{R}_t$ in the growth phase.
 
-**What rollback costs.** Being exact is not cheap:
+**What rollback costs.** Being exact is not free:
 
 ```text
-rollback: history N = 119 steps (longest held: 119); 120 particle sets of 500 × 56 B = 3.36 MB, and 15.5 kB of wrapper; a plain filter holds one set, 28.0 kB
-rollback: 24407 µs a day against the oracle's 409 µs (60×), replaying 99.4 predicts a day on average
+rollback: history N = 119 steps (longest held: 119), D = 14 of them predicts with a snapshot; 15 particle sets of 500 × 56 B = 0.42 MB, and 11.7 kB of wrapper; a plain filter holds one set, 28.0 kB
+rollback: 3477 µs a day against the oracle's 358 µs (10×), replaying 13.4 predicts a day on average
 ```
 
-The memory is the history, $N = D(D + 3)/2 = 119$ snapshots of the particle set: 120 copies of
-what a plain filter holds. The time is the replays. Each report for day $k$ arriving on day $t$
-replays the $t - k$ predicts since, and with about 15 reports arriving a day, rollback re-runs
-about 99 predicts a day. A chain-binomial predict costs about 0.4 ms per 1000 particles, against
-0.03 ms for an update and a microsecond for a snapshot, so the predicts are the cost: 24 ms a day
-here, and 39 ms at 1000 particles. A batch update for the rollback wrapper is in progress. It
-restores once for all of a day's late reports and replays once, at most $D = 14$ predicts a day,
-which should cut the cost several-fold.
+The history holds $N = D(D + 3)/2 = 119$ steps: the $D$ predicts since day $t - D$ and the
+increments in since then. Only the predicts keep a snapshot of the particle set, because a late
+report always restarts at a predict. So the memory is $D + 1 = 15$ copies of what a plain filter
+holds, counting the filter itself. The time is the replay. A chain-binomial predict costs about
+0.4 ms per 1000 particles, against 0.03 ms for an update, so the predicts are the cost. One batch
+a day replays the predicts since the oldest onset day among the day's reports, 13 on average and
+at most $D = 14$: 3.5 ms a day, ten times the oracle's one predict and 15 updates. Fused one at a
+time with `update`, each report for day $k$ arriving on day $t$ replays the $t - k$ predicts since
+on its own. That is about 99 predicts a day, 20 ms a day (60× the oracle) on the same machine, and
+the same results to the last bit.
 
 The memory is computed from the types:
 
@@ -649,7 +653,7 @@ The memory is computed from the types:
 --8<-- "estimate-examples/examples/epidemic_delayed.rs:memory"
 ```
 
-CI runs 10 runs of 100 days in the dev profile, which takes about 40 seconds.
+CI runs 10 runs of 100 days in the dev profile, which takes about 13 seconds.
 
 ### Ensemble forecasting (#37)
 

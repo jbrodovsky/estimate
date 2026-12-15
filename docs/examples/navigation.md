@@ -1144,7 +1144,7 @@ reference        0.4230   2.998 [2.539, 3.499]  98.0%       -                   
   delayed horizon: after 5 s, position RMSE 0.377 m, heading RMSE 0.432°, mean along-track error -0.019 m
   reference: after 5 s, position RMSE 0.366 m, heading RMSE 0.420°, mean along-track error -0.018 m
   -v τ̄ = -1.150 m, the distance driven during the mean delay
-memory: EKF 112 B; rollback, N = 36: 5440 B; delayed horizon, D = 30, K = 6: 2496 B
+memory: EKF 112 B; rollback, N = 36: 5152 B; delayed horizon, D = 30, K = 6: 2496 B
 rollback ends every run on the reference's belief: largest difference 0.0e0
 the delayed EKF is the reference 300 ms earlier: largest difference 0.0e0
 ```
@@ -1183,15 +1183,15 @@ shows it.
 For its first $\tau_{\max}$ the delayed horizon has fused nothing. Its output is the prior,
 dead-reckoned, which is the green spike at the start. After that it sits on rollback's curve.
 
-**Memory and time.** Rollback keeps 36 snapshots of the EKF with their readings, 5.4 kB. The
-delayed horizon keeps 30 odometry readings and output poses and 6 buffered readings, 2.5 kB. They
-cost 4.3 µs and 4.8 µs an epoch, against 1.3 µs for the plain EKF. Rollback replays 16 to 30 predictions
-when a fix arrives. The delayed horizon moves all 30 stored output poses at every tick, because its
-correction shifts the whole output trajectory. So the delayed horizon is no faster on average
-here, but its cost is the same every tick. Rollback's comes in bursts, a replay of up to $N$ steps
-in one tick, and that burst is what a real-time loop has to budget for. With a bigger filter, a
-particle filter for example, each rollback snapshot is a copy of the whole particle set. That is
-where the delayed horizon's memory pays off.
+**Memory and time.** Rollback keeps its last 36 steps, with a snapshot of the EKF before each
+prediction, in 5.2 kB. The delayed horizon keeps 30 odometry readings and output poses and 6
+buffered readings, 2.5 kB. They cost 4.3 µs and 4.8 µs an epoch, against 1.3 µs for the plain EKF.
+Rollback replays 16 to 30 predictions when a fix arrives. The delayed horizon moves all 30 stored
+output poses at every tick, because its correction shifts the whole output trajectory. So the
+delayed horizon is no faster on average here, but its cost is the same every tick. Rollback's comes
+in bursts, a replay of up to $N$ steps in one tick, and that burst is what a real-time loop has to
+budget for. With a bigger filter, a particle filter for example, each rollback snapshot is a copy of
+the whole particle set. That is where the delayed horizon's memory pays off.
 
 ### When is the delayed horizon good enough?
 
@@ -1201,9 +1201,9 @@ The sweep repeats the scenario with $\tau_{\max}$ = 1 s and 3 s (delays $\mathca
 ```text
 sweep: position RMSE after 5 s for each strategy; memory and time per epoch for the two wrappers
 τ_max    on arrival  rollback  delayed horizon  reference    rollback B  horizon B    rollback µs  horizon µs
- 0.3 s      0.841 m   0.376 m          0.377 m    0.366 m          5440       2496           4.28        4.76
- 1.0 s      2.480 m   0.394 m          0.402 m    0.366 m         17536       7536          11.14       11.05
- 3.0 s      7.326 m   0.440 m          0.481 m    0.366 m         52096      21936          29.05       27.20
+ 0.3 s      0.841 m   0.376 m          0.377 m    0.366 m          5152       2496           4.28        4.76
+ 1.0 s      2.480 m   0.394 m          0.402 m    0.366 m         16576       7536          11.14       11.05
+ 3.0 s      7.326 m   0.440 m          0.481 m    0.366 m         49216      21936          29.05       27.20
 ```
 
 ![Position RMSE against the longest delay](figures/navigation_delayed_sweep.svg)

@@ -171,7 +171,10 @@ decisions that shape the code.
     decentralized fusion in any order. `InformationReport::log_likelihood()` is `Option<T>`:
     `None` under an improper prior, where `log_marginal_likelihood()` returns $0$.
 25. **Rollback:** `fusion::Rollback<F, M, Time, const N: usize>` wraps any `F: Clone` with a
-    ring of `N` entries `(time, step, filter before the step)`, so it builds without `alloc`.
+    ring of `N` entries `(time, step)`, where a predict also holds the filter before it, so it
+    builds without `alloc`. Updates hold no snapshot: an update shares its time with the step
+    before it (or, as the oldest entry, with the horizon), so a late measurement always restarts
+    at a predict.
     **Time** is a user type `Time: PartialOrd + Copy`. A late measurement must be stamped with a
     time the filter was at (a stored step or the horizon); splitting a predict interval is left
     to the model. **Models** are not stored: the user implements `fusion::Models<F>` once, with
@@ -181,7 +184,11 @@ decisions that shape the code.
     and it would be the oldest entry, it is folded into the snapshots and not kept. On a failed
     replay the overwritten snapshots are recomputed from the original, so `Models` must be
     deterministic (a filter's RNG is part of its snapshot). New errors: `OutsideHorizon`,
-    `UnalignedTime`.
+    `UnalignedTime`. `update_batch(&[(measurement, time)])` fuses several late measurements with
+    one restore and one replay from the oldest, applying each as the replay passes its time
+    (equal times in the order given), and ends exactly where `update` one at a time in that
+    order would. It is atomic, checks every stamp before fusing any, and takes a slice
+    (`Measurement: Clone`) because ordering and storing need two passes and there is no `alloc`.
 26. **Delayed horizon:** `fusion::DelayedHorizon<F, M, Time, const D: usize, const K: usize>`
     runs `F` (an `Estimate` with a `Manifold` state) `D` steps behind: a `D`-slot ring of
     `(time, input, output state)` and `K` unordered measurement slots (arrival-ordered), no
