@@ -1,46 +1,42 @@
 # Filters
 
-| Filter | Family | Belief | Model capabilities | Milestone |
-|---|---|---|---|---|
-| Kalman filter (KF / EKF / ESKF) | Gaussian | mean on $\mathcal{M}$, covariance in tangent space | `GaussianProcess` + `LinearizeProcess`, `GaussianMeasurement` + `LinearizeMeasurement` | [v0.1](https://github.com/jbrodovsky/estimate/issues/10) |
-| Unscented KF (UKF) | Gaussian | sigma points through $\boxplus$/$\boxminus$ | `GaussianProcess`, `GaussianMeasurement` | [v0.2](https://github.com/jbrodovsky/estimate/issues/14) |
-| Information filter (IF/EIF) | Gaussian | $Y = P^{-1}$, $y = P^{-1}x$ | + linearization for EIF | [v0.2](https://github.com/jbrodovsky/estimate/issues/15) |
-| Particle filter (SIR) | Sampling | weighted particles | `SampleProcess`, `Likelihood` | [v0.2](https://github.com/jbrodovsky/estimate/issues/16) |
-| Histogram / grid filter | Discrete | probability per cell | `TransitionDensity`, `Likelihood` | [v0.2](https://github.com/jbrodovsky/estimate/issues/17) |
-| Rollback fusion | Wrapper | any | any | [v0.2](https://github.com/jbrodovsky/estimate/issues/18) |
-| Delayed-horizon fusion | Wrapper | any | any | [v0.2](https://github.com/jbrodovsky/estimate/issues/19) |
-| Ensemble KF (EnKF) | Gaussian / sampling | ensemble | `SampleProcess`, `GaussianMeasurement` | [v0.3](https://github.com/jbrodovsky/estimate/issues/20) |
-| Rao-Blackwellized PF | Sampling + Gaussian | particles, each with a KF | conditionally linear substructure | [v0.3](https://github.com/jbrodovsky/estimate/issues/21) |
-
-## KF, EKF and ESKF are one filter
-
-!!! note "One type, three names"
-    There is no separate EKF or ESKF type. `gaussian::KalmanFilter` is the only Kalman filter, and
-    `Kf<X>` and `Ekf<X>` (and `EkfDyn`) are type aliases of it with a dense covariance. Which name
-    you write documents your model, not a different algorithm.
-
-- **KF:** a linear model on $\mathbb{R}^n$, such as `model::LinearProcess` and
-  `model::LinearMeasurement`. The Jacobians are the model's own matrices and $\boxplus$,
-  $\boxminus$ are $+$, $-$, so the equations are the textbook KF and the result is exact.
-- **EKF:** a nonlinear model. The same code, with $F$ and $H$ from `transition_jacobian` and
-  `observation_jacobian` at the current estimate (finite differences unless you override them).
-  The result is a first-order approximation.
-- **ESKF:** a state on a manifold, such as `So3<f64, Right>`. The covariance lives in the tangent
-  space, so the tangent vector is the error state and $x^- \boxplus K y$ is the error injection.
+Every filter in `estimate` approximates the same recursion, the Bayes filter (see
+[Bayesian estimation](../concepts/bayesian-estimation.md)):
 
 $$
-\begin{aligned}
-\text{predict:}\quad & x^- = f(x, u), \qquad P^- = F P F^\top + Q \\
-\text{update:}\quad & y = z \boxminus h(x^-), \qquad S = H P^- H^\top + R, \qquad K = P^- H^\top S^{-1} \\
-& x = x^- \boxplus K y, \qquad P = (I - K H) P^- (I - K H)^\top + K R K^\top
-\end{aligned}
+\text{predict:}\quad p(x_k \mid z_{1:k-1}) = \int p(x_k \mid x_{k-1}, u_k)\, p(x_{k-1} \mid z_{1:k-1})\, dx_{k-1},
+\qquad
+\text{update:}\quad p(x_k \mid z_{1:k}) \propto p(z_k \mid x_k)\, p(x_k \mid z_{1:k-1}).
 $$
 
-After a large correction on a manifold, $P$ is still expressed at $x^-$. The opt-in covariance reset
-(`with_covariance_reset(true)`) moves it to $x$ with $P \leftarrow G P G^\top$, with $G$ taken at
-the correction $x \boxminus x^-$; on $\mathbb{R}^n$ it changes nothing. The UKF has the same switch.
+They differ in how they represent the belief and what they assume about the models. Each page
+starts with that theory, then shows the implementation.
 
-Covariance for the Gaussian filters is a type parameter: a dense representation first, with
-square-root and UD forms later. See [Design decisions](../design.md).
+| Filter | Belief | Assumes | Model capabilities |
+|---|---|---|---|
+| [Kalman filter (KF / EKF / ESKF)](kalman.md) | mean on $\mathcal{M}$, covariance in tangent space | Gaussian noise; linear or linearizable | `GaussianProcess` + `LinearizeProcess`, `GaussianMeasurement` + `LinearizeMeasurement` |
+| [Unscented KF (UKF)](ukf.md) | mean and covariance, via sigma points | Gaussian noise; no Jacobians | `GaussianProcess`, `GaussianMeasurement` |
+| [Information filter (IF / EIF)](information.md) | $Y = P^{-1}$, $y = P^{-1}x$ | as the KF, on $\mathbb{R}^n$ | as the KF |
+| [Particle filter (SIR)](particle.md) | weighted samples | can sample and evaluate a likelihood | `SampleProcess`, `Likelihood` |
+| [Histogram / grid filter](histogram.md) | probability per cell | finite state set | `TransitionDensity`, `Likelihood` |
+| [Ensemble KF (EnKF)](enkf.md) | ensemble of members | Gaussian update, large state | `SampleProcess`, `GaussianMeasurement` |
+| [Rao-Blackwellized PF](rbpf.md) | particles, each with a KF | conditionally linear substructure | `ConditionallyLinearProcess`, `ConditionallyLinearMeasurement` |
+| [Delayed measurements](fusion.md) | wraps any filter | measurements stamped with a past step | `fusion::Models` |
 
-Each filter has at least one worked [example](../examples/index.md).
+## Choosing one
+
+- **Linear, Gaussian:** the [KF](kalman.md). It is exact.
+- **Mildly nonlinear, Gaussian:** the [EKF](kalman.md) if Jacobians are easy, the [UKF](ukf.md) if
+  not or if the EKF is overconfident. Both run on manifolds such as SO(3).
+- **No prior, or many independent sensors to fuse:** the [information filter](information.md).
+- **Multimodal or non-Gaussian, low dimension:** the [particle filter](particle.md), or the
+  [histogram filter](histogram.md) if the state is discrete or fits on a grid.
+- **Large state (hundreds or more), nonlinear dynamics:** the [EnKF](enkf.md).
+- **A few hard dimensions plus a linear-Gaussian rest:** the [RBPF](rbpf.md).
+- **Late or out-of-order measurements:** wrap any of the above with [Rollback or the delayed
+  horizon](fusion.md).
+
+Because models declare capabilities rather than target a filter, one model usually runs in several
+filters unchanged: every Gaussian model is also a sampler and a likelihood. See
+[Models](../concepts/models.md) and, for the shared `Predict` / `Update` traits and error handling,
+[Filters (concepts)](../concepts/filters.md).
