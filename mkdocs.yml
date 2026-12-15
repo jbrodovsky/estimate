@@ -67,7 +67,16 @@ nav:
       - Manifolds: concepts/manifolds.md
       - Models: concepts/models.md
       - Filters: concepts/filters.md
-  - Filters: filters/index.md
+  - Filters:
+      - filters/index.md
+      - Kalman filter (KF / EKF / ESKF): filters/kalman.md
+      - Unscented Kalman filter: filters/ukf.md
+      - Information filter: filters/information.md
+      - Particle filter: filters/particle.md
+      - Histogram / grid filter: filters/histogram.md
+      - Ensemble Kalman filter: filters/enkf.md
+      - Rao-Blackwellized particle filter: filters/rbpf.md
+      - Delayed measurements: filters/fusion.md
   - Examples:
       - examples/index.md
       - Example harness: examples/harness.md

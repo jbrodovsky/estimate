@@ -53,7 +53,7 @@ What to notice:
 - `LinearizeProcess` and `LinearizeMeasurement` are empty: the Jacobians default to central
   differences through $\boxplus$ / $\boxminus$. Override `transition_jacobian` and
   `observation_jacobian` when you have analytic ones.
-- `Kf` and `Ekf` are the same type. See [KF, EKF and ESKF are one filter](filters/index.md).
+- `Kf` and `Ekf` are the same type. See [KF, EKF and ESKF are one filter](filters/kalman.md).
 - `update` returns a report: NIS for consistency checks, and $\log p(z_k \mid z_{1:k-1})$ for
   comparing models.
 
