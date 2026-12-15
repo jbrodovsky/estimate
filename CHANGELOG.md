@@ -10,6 +10,11 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `UnscentedKalmanFilter::with_covariance_reset` and `UnscentedKalmanFilter::covariance_reset`:
+  the opt-in covariance reset $P \leftarrow G P G^\top$ after each update, the same as
+  `KalmanFilter`'s, off by default. On $SO(3)$ at large initial attitude errors the UKF without
+  it is overconfident and converges in fewer runs than the EKF with it; with it, the UKF matches
+  or beats the EKF (found by the attitude UKF example, #31).
 - Examples `tracking_ukf` and `tracking_eif` (#27). `tracking_ukf` runs a UKF beside the EKF on the
   v0.1 radar scenario, with the same seed and the same model `impl`s; only the filter type
   changes. Through the close pass the EKF's mean NEES reaches 232 within 25 m of the radar, and
@@ -33,6 +38,17 @@ minor version bump (0.x) may contain breaking changes.
   filters are identical at any rate; a nutating tumble breaks both together at 25 rad/s, through
   coning error in the model. The UKF costs about 8× the EKF per step, and its manifold mean never
   failed to converge.
+- Example `epidemic_delayed` (#33): case reports by onset day arrive over two weeks, most of them
+  after a report for a later day, and `fusion::Rollback` applies each increment to the unchanged
+  particle filter at its onset day. Against treating the counts so far as complete, fusing only
+  complete days, and a filter given every report on its onset day: once the reports are in,
+  rollback matches that oracle bit for bit, and its nowcast of the last two weeks is close to the
+  oracle's, while the counts so far read growth as decline and complete days lag the intervention.
+  Nowcast error by lag, $\mathcal{R}_t$ by phase, and rollback's runtime and memory. The variant
+  uses Poisson reports, whose increments are independent by delay.
+- `epidemic::ReportingDelay`, `epidemic::Reports`, `epidemic::DelayedReports` and
+  `epidemic::log_poisson` in `estimate-examples`: a discretized gamma reporting delay and the
+  Poisson likelihood of report increments.
 - `figure::Corner` and `Figure::legend` in `estimate-examples`, to move a figure's legend out of
   the way of the data.
 - Examples `battery_ukf` and `battery_aging` (#34). In the flat part of the OCV curve, the UKF

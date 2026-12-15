@@ -154,7 +154,10 @@ decisions that shape the code.
     no allocator and no type-level $2n + 1$. Means use `manifold::weighted_mean`
     (`NotConverged` when the bound is hit). `UnscentedParameters { spread α, distribution_correction
     β, secondary_scaling κ }`, default $\alpha = 1$, $\beta = 2$, $\kappa = 0$ (a tiny $\alpha$
-    makes $w_0$ large and negative). No covariance transport after the update (second order).
+    makes $w_0$ large and negative). The covariance reset after the update is opt-in
+    (`with_covariance_reset`) and off by default, the same reset as the Kalman filter's (13).
+    It was left out at first as second order; the attitude UKF example (#31) showed that
+    without it the UKF is overconfident after large corrections on $SO(3)$.
 24. **Information filter:** `gaussian::InformationFilter<T, N>` on `OVector` states only
     ($y = Y x$ needs a vector space), needing `Gaussian` + `Linearize` models like the EKF.
     Belief `Information { vector, matrix }`, where $Y = 0$ is valid; `mean()`/`covariance()`

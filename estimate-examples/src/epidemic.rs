@@ -11,11 +11,13 @@
 //! | [`ExpectedCases`] | the same | [`GaussianMeasurement`], moment-matched | UKF, EnKF, EAKF |
 //! | [`SeirChain`], [`SirChain`] | $(S, E, I, R, \beta, C)$ on $\mathbb{R}^6$ (SIR: $\mathbb{R}^5$) | [`SampleProcess`] | particle filter |
 //! | [`CaseCounts`] | the same | [`Likelihood`], the exact negative binomial | particle filter |
+//! | [`DelayedReports`] | the same | [`Likelihood`], Poisson report increments by delay | particle filter under rollback |
 //!
 //! [`Positive`] is the positive-reals manifold, $x \boxplus \delta = x \odot e^{\delta}$: no
 //! update can make a compartment negative, so nothing is clamped. [`Scenario`] draws the truth
 //! from the chain-binomial model and is shared by every epidemic example: the particle filter,
-//! UKF and model comparison (#32) and the EnKF forecasting variant (#37).
+//! UKF and model comparison (#32), the delayed-reports variant (#33), whose reporting delay is a
+//! [`ReportingDelay`], and the EnKF forecasting variant (#37).
 //!
 //! # Examples
 //!
@@ -935,6 +937,448 @@ impl Likelihood<Vector5<f64>> for CaseCounts {
         self.log_probability(state.a, *cases)
     }
 }
+
+/// The Poisson log-probability of a count with mean $\mu$.
+///
+/// ```math
+/// \log p(z) = z \log\mu - \mu - \log\Gamma(z + 1)
+/// ```
+///
+/// At $\mu = 0$ only $z = 0$ is possible: $\log p(0) = 0$ and $\log p(z > 0) = -\infty$.
+///
+/// # Arguments
+///
+/// * `count` - The count $z \ge 0$.
+/// * `mean` - The mean $\mu \ge 0$.
+///
+/// # Returns
+///
+/// $\log p(z \mid \mu)$.
+///
+/// # Examples
+///
+/// ```
+/// use estimate_examples::epidemic::log_poisson;
+///
+/// // The probabilities of every count sum to one.
+/// let total: f64 = (0..200).map(|count| log_poisson(f64::from(count), 20.0).exp()).sum();
+/// assert!((total - 1.0).abs() < 1e-9);
+/// assert_eq!(log_poisson(0.0, 0.0), 0.0);
+/// assert_eq!(log_poisson(3.0, 0.0), f64::NEG_INFINITY);
+/// ```
+pub fn log_poisson(count: f64, mean: f64) -> f64 {
+    if mean <= 0.0 {
+        return if count == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+    }
+    count * mean.ln() - mean - log_gamma(count + 1.0)
+}
+
+// --8<-- [start:delay]
+/// The reporting delay: the probability $\pi_d$ that a case is reported $d$ days after onset.
+///
+/// A reported case with onset on day $k$ is reported on day $k + d$, for $d = 0, \dots, D$. A
+/// gamma delay with integer shape $a$ and scale $\theta$, rounded to whole days and truncated
+/// at $D$ days:
+///
+/// ```math
+/// \pi_d = \frac{G(d + \tfrac12) - G(d - \tfrac12)}{G(D + \tfrac12)}, \qquad
+/// G(x) = 1 - e^{-x/\theta} \sum_{i=0}^{a-1} \frac{(x/\theta)^i}{i!}, \qquad G(x \le 0) = 0
+/// ```
+///
+/// $G$ is the gamma CDF, in closed form for an integer shape. Each case is reported once, after
+/// a delay drawn independently of every other case's, so the reports for one onset day split
+/// into $D + 1$ increments by delay ([`draw`](Self::draw)).
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate_examples::epidemic::ReportingDelay;
+///
+/// // Shape 2 and scale 2 days: a mean of 4 days, truncated at 14.
+/// let delay = ReportingDelay::discretized_gamma(2, 2.0, 14)?;
+/// assert_eq!(delay.longest(), 14);
+/// assert!((delay.fraction(0, 14) - 1.0).abs() < 1e-12);
+/// assert!((delay.mean() - 4.0).abs() < 0.1);
+/// // Few cases are reported on the day of onset; half are in by day 3.
+/// assert!(delay.probability(0) < 0.05);
+/// assert!(delay.fraction(0, 3) > 0.5);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportingDelay {
+    /// $\pi_0, \dots, \pi_D$, summing to one.
+    probabilities: Vec<f64>,
+}
+
+impl ReportingDelay {
+    /// A gamma delay with integer shape, rounded to whole days and truncated at `longest` days.
+    ///
+    /// # Arguments
+    ///
+    /// * `shape` - The gamma shape $a \ge 1$, an integer.
+    /// * `scale` - The gamma scale $\theta > 0$, in days. The mean is $a \theta$ before rounding.
+    /// * `longest` - The longest delay $D$, in days.
+    ///
+    /// # Returns
+    ///
+    /// $\pi_0, \dots, \pi_D$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if `shape` is zero or `scale` is not finite and positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::epidemic::ReportingDelay;
+    ///
+    /// // Shape 1 is the exponential: each day's probability is a fixed fraction of the last's.
+    /// let delay = ReportingDelay::discretized_gamma(1, 2.0, 14)?;
+    /// let ratio = delay.probability(2) / delay.probability(1);
+    /// assert!((ratio - (-0.5_f64).exp()).abs() < 1e-12);
+    /// assert!(ReportingDelay::discretized_gamma(0, 2.0, 14).is_err());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn discretized_gamma(shape: u32, scale: f64, longest: usize) -> Result<Self, FilterError> {
+        if shape == 0 || !(scale.is_finite() && scale > 0.0) {
+            return Err(FilterError::NonFinite);
+        }
+        let cumulative = |days: f64| {
+            if days <= 0.0 {
+                return 0.0;
+            }
+            let ratio = days / scale;
+            let (sum, _) = (1..shape).fold((1.0, 1.0), |(sum, term), index| {
+                let term = term * ratio / f64::from(index);
+                (sum + term, term)
+            });
+            1.0 - (-ratio).exp() * sum
+        };
+        let mut lower = 0.0;
+        let mut probabilities = Vec::with_capacity(longest.saturating_add(1));
+        for _ in 0..=longest {
+            let upper = lower + 1.0;
+            probabilities.push(cumulative(upper - 0.5) - cumulative(lower - 0.5));
+            lower = upper;
+        }
+        let total: f64 = probabilities.iter().sum();
+        if !(total.is_finite() && total > 0.0) {
+            return Err(FilterError::NonFinite);
+        }
+        for probability in &mut probabilities {
+            *probability /= total;
+        }
+        Ok(Self { probabilities })
+    }
+
+    /// The longest delay $D$, in days.
+    ///
+    /// # Returns
+    ///
+    /// $D$: every case is reported within $D$ days of its onset.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::epidemic::ReportingDelay;
+    ///
+    /// assert_eq!(ReportingDelay::discretized_gamma(2, 2.0, 7)?.longest(), 7);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn longest(&self) -> usize {
+        self.probabilities.len().saturating_sub(1)
+    }
+
+    /// The probability $\pi_d$ of a delay of $d$ days.
+    ///
+    /// # Arguments
+    ///
+    /// * `delay` - The delay $d$, in days.
+    ///
+    /// # Returns
+    ///
+    /// $\pi_d$, or zero past $D$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::epidemic::ReportingDelay;
+    ///
+    /// let delay = ReportingDelay::discretized_gamma(2, 2.0, 14)?;
+    /// assert!(delay.probability(3) > delay.probability(10));
+    /// assert_eq!(delay.probability(15), 0.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn probability(&self, delay: usize) -> f64 {
+        self.probabilities.get(delay).copied().unwrap_or(0.0)
+    }
+
+    /// The fraction of the reports that arrive with delays $d_1$ through $d_2$.
+    ///
+    /// That is $\sum_{d = d_1}^{d_2} \pi_d$.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The shortest delay $d_1$, in days.
+    /// * `last` - The longest delay $d_2$, in days.
+    ///
+    /// # Returns
+    ///
+    /// The fraction; one for $d_1 = 0$ and $d_2 \ge D$, zero for an empty range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::epidemic::ReportingDelay;
+    ///
+    /// let delay = ReportingDelay::discretized_gamma(2, 2.0, 14)?;
+    /// // The reports in by day 2 and those still to come add up to all of them.
+    /// assert!((delay.fraction(0, 2) + delay.fraction(3, 14) - 1.0).abs() < 1e-12);
+    /// assert_eq!(delay.fraction(5, 4), 0.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn fraction(&self, first: usize, last: usize) -> f64 {
+        let last = last.min(self.longest());
+        self.probabilities
+            .get(first..=last)
+            .map_or(0.0, |probabilities| probabilities.iter().sum())
+    }
+
+    /// The mean delay, $\sum_d d \pi_d$, in days.
+    ///
+    /// # Returns
+    ///
+    /// The mean of the rounded, truncated delay.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::epidemic::ReportingDelay;
+    ///
+    /// // A delay that is always zero days.
+    /// let delay = ReportingDelay::discretized_gamma(1, 1e-3, 14)?;
+    /// assert!(delay.mean() < 1e-9);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn mean(&self) -> f64 {
+        let (mean, _) = self.probabilities.iter().fold((0.0, 0.0), |(sum, days), probability| {
+            (sum + days * probability, days + 1.0)
+        });
+        mean
+    }
+
+    /// Draws the reports for one onset day, split by delay.
+    ///
+    /// Each of the day's reported cases is delayed independently, so by Poisson thinning the
+    /// increments are independent Poisson counts:
+    ///
+    /// ```math
+    /// \Delta z_d \sim \operatorname{Poisson}\!\left(\pi_d\, \mu\right), \qquad d = 0, \dots, D,
+    /// \qquad \sum_d \Delta z_d \sim \operatorname{Poisson}(\mu)
+    /// ```
+    ///
+    /// # Arguments
+    ///
+    /// * `expected` - The expected number of reports for the day, $\mu = \rho C_k$.
+    /// * `rng` - The random number generator to draw from.
+    ///
+    /// # Returns
+    ///
+    /// $\Delta z_0, \dots, \Delta z_D$: the reports that arrive 0 to $D$ days after onset.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if `expected` is negative or not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate_examples::epidemic::ReportingDelay;
+    /// use rand::SeedableRng;
+    /// use rand::rngs::StdRng;
+    ///
+    /// let delay = ReportingDelay::discretized_gamma(2, 2.0, 14)?;
+    /// let mut rng = StdRng::seed_from_u64(4);
+    /// let increments = delay.draw(1000.0, &mut rng)?;
+    /// assert_eq!(increments.len(), 15);
+    /// // About a thousand reports in all, most of them a few days after onset.
+    /// assert!((increments.iter().sum::<f64>() - 1000.0).abs() < 120.0);
+    /// assert!(increments[3] > increments[0]);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn draw<R: Rng + ?Sized>(&self, expected: f64, rng: &mut R) -> Result<Vec<f64>, FilterError> {
+        if !expected.is_finite() || expected < 0.0 {
+            return Err(FilterError::NonFinite);
+        }
+        self.probabilities
+            .iter()
+            .map(|probability| {
+                let mean = probability * expected;
+                if mean <= 0.0 {
+                    return Ok(0.0);
+                }
+                Ok(Poisson::new(mean).map_err(|_| FilterError::NonFinite)?.sample(rng))
+            })
+            .collect()
+    }
+}
+// --8<-- [end:delay]
+
+/// Reports for one onset day: the count that arrived with delays $d_1$ through $d_2$.
+///
+/// A single increment $\Delta z_{k,d}$ has $d_1 = d_2 = d$
+/// ([`increment`](Self::increment)); a day's count as reported $t$ days after onset has $d_1 = 0$
+/// and $d_2 = t$ ([`through`](Self::through)), and is complete once $d_2 \ge D$.
+///
+/// # Examples
+///
+/// ```
+/// use estimate_examples::epidemic::Reports;
+///
+/// let late = Reports::increment(3, 12.0);
+/// assert_eq!((late.first_delay, late.last_delay), (3, 3));
+/// assert_eq!(Reports::through(14, 40.0).first_delay, 0);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reports {
+    /// The number of reports, $z$.
+    pub count: f64,
+    /// The shortest delay $d_1$ the count includes, in days.
+    pub first_delay: usize,
+    /// The longest delay $d_2$ the count includes, in days.
+    pub last_delay: usize,
+}
+
+impl Reports {
+    /// The reports that arrived exactly `delay` days after onset, $\Delta z_{k,d}$.
+    ///
+    /// # Arguments
+    ///
+    /// * `delay` - The delay $d$, in days.
+    /// * `count` - The number of reports, $\Delta z_{k,d}$.
+    ///
+    /// # Returns
+    ///
+    /// The increment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_examples::epidemic::Reports;
+    ///
+    /// assert_eq!(Reports::increment(2, 5.0).count, 5.0);
+    /// ```
+    pub const fn increment(delay: usize, count: f64) -> Self {
+        Self {
+            count,
+            first_delay: delay,
+            last_delay: delay,
+        }
+    }
+
+    /// The reports that arrived within `last_delay` days of onset, $\sum_{d \le d_2} \Delta z_{k,d}$.
+    ///
+    /// # Arguments
+    ///
+    /// * `last_delay` - The longest delay $d_2$ included, in days: $D$ or more for a complete count.
+    /// * `count` - The number of reports.
+    ///
+    /// # Returns
+    ///
+    /// The cumulative count.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate_examples::epidemic::Reports;
+    ///
+    /// assert_eq!(Reports::through(14, 40.0).last_delay, 14);
+    /// ```
+    pub const fn through(last_delay: usize, count: f64) -> Self {
+        Self {
+            count,
+            first_delay: 0,
+            last_delay,
+        }
+    }
+}
+
+// --8<-- [start:reports]
+/// Reported cases by reporting delay, as Poisson counts of the day's onsets.
+///
+/// This is the measurement model of the particle filter under rollback. A fraction $\rho$ of the onsets $C_k$ is reported, a fraction $\pi_d$ of those $d$ days late.
+/// A count of the reports with delays $d_1$ through $d_2$ ([`Reports`]) is Poisson:
+///
+/// ```math
+/// z \sim \operatorname{Poisson}\!\left(\rho\, C_k \sum_{d = d_1}^{d_2} \pi_d\right), \qquad
+/// \Delta z_{k,d} \sim \operatorname{Poisson}\!\left(\rho\, \pi_d\, C_k\right)
+/// ```
+///
+/// By Poisson thinning the increments $\Delta z_{k,0}, \dots, \Delta z_{k,D}$ are independent
+/// given $C_k$, so each is a separate measurement of the state on day $k$, and their likelihoods
+/// multiply to the complete count's, $\operatorname{Poisson}(\rho C_k)$, up to a constant. A
+/// negative binomial ([`CaseCounts`]) does not split this way: its increments share one gamma
+/// rate, so they are dependent given $C_k$.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::model::Likelihood;
+/// use estimate_examples::epidemic::{DelayedReports, Parameters, ReportingDelay, Reports};
+/// use nalgebra::Vector6;
+///
+/// let sensor = DelayedReports {
+///     parameters: Parameters::NOMINAL,
+///     delay: ReportingDelay::discretized_gamma(2, 2.0, 14)?,
+/// };
+/// let increments = [1.0, 6.0, 9.0, 7.0, 4.0, 2.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+/// let complete = Reports::through(14, increments.iter().sum());
+/// // The increments carry exactly the complete count's information: the gap is the same at any C.
+/// let gap = |onsets: f64| -> Result<f64, FilterError> {
+///     let state = Vector6::new(999_000.0, 500.0, 400.0, 100.0, 0.36, onsets);
+///     let mut sum = 0.0;
+///     for (delay, count) in increments.iter().enumerate() {
+///         sum += sensor.log_likelihood(&state, &Reports::increment(delay, *count))?;
+///     }
+///     Ok(sum - sensor.log_likelihood(&state, &complete)?)
+/// };
+/// assert!((gap(60.0)? - gap(150.0)?).abs() < 1e-9);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct DelayedReports {
+    /// The disease and reporting parameters; the overdispersion is unused.
+    pub parameters: Parameters,
+    /// The reporting delay $\pi_d$.
+    pub delay: ReportingDelay,
+}
+
+impl MeasurementModel<Vector6<f64>> for DelayedReports {
+    type Z = Reports;
+}
+
+impl Likelihood<Vector6<f64>> for DelayedReports {
+    type Scalar = f64;
+
+    fn log_likelihood(&self, state: &Vector6<f64>, reports: &Reports) -> Result<f64, FilterError> {
+        let fraction = self.delay.fraction(reports.first_delay, reports.last_delay);
+        let value = log_poisson(reports.count, self.parameters.reporting_fraction * fraction * state.b);
+        if value.is_nan() {
+            Err(FilterError::NonFinite)
+        } else {
+            Ok(value)
+        }
+    }
+}
+// --8<-- [end:reports]
 
 /// One simulated day: the true chain-binomial state at its end and the cases reported for it.
 ///
