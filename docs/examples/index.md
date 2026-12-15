@@ -17,8 +17,8 @@ so swapping the filter is a one-line change. That is the point to demonstrate.
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | KF               | ✓ | | | | | | |
 | EKF / ESKF       | ✓ | ✓ | ✓ | | ✓ | ✓ | |
-| UKF              | ● | ✓ | ● | ✓ | ● | ✓ | |
-| Information      | ● | | | | | | |
+| UKF              | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | |
+| Information      | ✓ | | | | | | |
 | Particle         | | ✓ | | ✓ | | ○ | |
 | Histogram        | | ● | | | | | ✓ |
 | Rollback fusion  | | ✓ | | ● | | | |
@@ -40,7 +40,8 @@ a range finder. Covers the most filters: EKF, UKF, global and grid localization,
 an RBPF that learns odometry biases. Also the walkthrough for writing your own `Manifold`.
 
 [**Attitude on SO(3)**](attitude.md): gyro propagation with accelerometer and magnetometer
-updates. Left vs. right perturbations, the quaternion double cover, and the observability of yaw.
+updates. Left vs. right perturbations, the quaternion double cover, the observability of yaw, and
+the UKF against the EKF at large initial errors and high rates.
 
 [**Epidemic (SEIR)**](epidemic.md): an outbreak tracked from noisy, delayed case counts while
 learning the transmission rate. Count likelihoods, a positive-reals manifold, model comparison by

@@ -74,6 +74,12 @@ bare-metal:
     cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
     size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
 
+# Not a CI job: the battery firmware's footprint with each estimator built alone, for the table in
+# docs/examples/battery.md. Rebuilds the full firmware last, so that `just qemu` runs all four.
+firmware-footprint:
+    for filter in ekf ukf aging-ekf aging-ukf; do ESTIMATE_BATTERY_FILTER=$filter cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf && echo "$filter:" && size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware | grep -E '^[.](vector_table|text|rodata|data|bss) ' || exit 1; done
+    cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
+
 # The battery firmware under QEMU (Cortex-M4F, `-icount` so its cycle report counts instructions),
 # compared with the same code on the host. Needs `qemu-system-arm`.
 qemu: bare-metal
