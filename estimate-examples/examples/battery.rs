@@ -194,7 +194,7 @@ impl Experiment {
         let (cell, sensors) = (&self.cell, &self.sensors);
         let truth_process = process(cell, sensors)?;
         // --8<-- [start:estimators]
-        let mut estimator = SocEstimator::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
+        let mut estimator = SocEstimator::<f64>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
         let mut single = SocEstimator::<f32>::new(
             Cell::nmc_3ah()?,
             &Sensors::nominal(),
@@ -205,7 +205,7 @@ impl Experiment {
             model_error: Matrix2::zeros(),
             ..*sensors
         };
-        let mut unallowed = SocEstimator::new(cell.clone(), &unallowed_sensors, GUESS.0, GUESS.1)?;
+        let mut unallowed = SocEstimator::<f64>::new(cell.clone(), &unallowed_sensors, GUESS.0, GUESS.1)?;
         // --8<-- [end:estimators]
         let mut truth = Vector2::new(TRUE_INITIAL_SOC, 0.0);
         let mut counted = (GUESS.0, TRUE_INITIAL_SOC);

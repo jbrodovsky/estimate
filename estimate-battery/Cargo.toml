@@ -1,6 +1,6 @@
 [package]
 name = "estimate-battery"
-description = "Battery state of charge with an EKF: one no_std model and filter for the desktop and for microcontrollers."
+description = "Battery state of charge with an EKF or a UKF, optionally tracking R0 and capacity: one no_std model and filter for the desktop and for microcontrollers."
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
