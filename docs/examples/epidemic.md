@@ -140,11 +140,30 @@ $$
 
 with all increments mutually independent given $C_k$. Each increment is a separate measurement of
 the state on day $k$ that arrives on day $k + d$. The rollback wrapper restores the belief at day
-$k$, applies $\Delta z_{k,d}$ and re-predicts to the present, which is exact. Negative-binomial
-increments are not independent, which is why this variant switches to Poisson.
+$k$, applies $\Delta z_{k,d}$ and re-predicts to the present, which is exact.
 
-Baselines: ignoring the incomplete recent days (no nowcast), and a filter fed the complete data in
-order (the unattainable best case).
+**Why not the negative binomial.** The negative binomial of the main example is a Poisson count
+whose rate $\lambda_k \sim \operatorname{Gamma}(\phi, \mu_k / \phi)$ is drawn once per day and
+shared by every report for that day. Split by delay, the increments are Poisson given
+$\lambda_k$, but $\lambda_k$ is not part of the state. Integrated out, it couples them: a high
+early increment means a high $\lambda_k$, so the later ones will be high too. The likelihood of
+$\Delta z_{k,d}$ given $x_k$ then depends on the increments already in for day $k$, so it is not a
+separate measurement of $x_k$, and a filter cannot apply the increments one at a time. Poisson
+thinning avoids this. If the day's reports are $\operatorname{Poisson}(\rho\, C_k)$ and each
+report is delayed independently, the increments are independent
+$\operatorname{Poisson}(\rho\, \pi_d\, C_k)$, and their likelihoods multiply to the complete
+count's, up to a constant. Keeping the overdispersion would mean putting $\lambda_k$ in the
+state. The price of Poisson is a sharper likelihood, which the
+[results](#nowcasting-from-delayed-reports-33) show the particle filter feels.
+
+Four strategies see the same reports:
+
+- **As reported** treats each recent day's count so far as complete: the naive reading of a
+  surveillance dashboard.
+- **Complete days** fuses only the days whose reports are complete, $t - D$ and earlier, and
+  forecasts the last $D$ days with no reports.
+- **Rollback** fuses every increment exactly, as it arrives.
+- **Oracle** gets every report for day $k$ on day $k$. That is the unattainable best case.
 
 ## Variant: model comparison
 
@@ -192,9 +211,9 @@ in Shaman and Karspeck (2012). Both are parameters of the same model code (`with
 | Overdispersion | $\phi$ | 10 |
 | Initial state (medians) | $E_0, I_0, R_0$ | 20, 10, 5, log-normal with $\sigma = 0.3$ |
 | Initial transmission rate | $\beta_0$ | $2.5\,\gamma$, log-normal with $\sigma = 0.05$ |
-| Reporting delay (#33) | $\pi_d$ | discretized gamma, mean 4 days, $D = 14$ |
-| Particles / ensemble | | 2000 particles; 50 members (and 50 particles to compare) |
-| Runs, days | | 20 runs of 180 days |
+| Reporting delay (#33) | $\pi_d$ | discretized gamma, mean 4 days, $D = 14$: shape 2 and scale 2 days, rounded to whole days and truncated (mean 3.9 days) |
+| Particles / ensemble | | 2000 particles; 50 members (and 50 particles to compare); 500 particles for delayed reports |
+| Runs, days | | 20 runs of 180 days; 10 runs for delayed reports |
 
 Each run's truth is a draw from the prior, run through the chain binomial with $\beta$ constant
 except for the intervention, which the filters are not told about. The first plan was an
@@ -211,7 +230,8 @@ already removed keeps every compartment of the truth inside $\mathbb{R}_{>0}$ fr
   mean and log-space covariance), and the UKF's NIS
 - The one-step-ahead log predictive score, $\log p(z_k \mid z_{1:k-1})$, by phase
 - Log marginal likelihood for the model comparison
-- Nowcast error over the last $D$ days in the delay variant
+- Nowcast error over the last $D$ days in the delay variant, and the rollback's runtime and
+  memory
 - Forecast: interval coverage and error of the reported cases, peak timing and peak height error,
   and peak interval coverage
 
@@ -227,13 +247,14 @@ already removed keeps every compartment of the truth inside $\mathbb{R}_{>0}$ fr
 
 ## Code
 
-The examples are `estimate-examples/examples/epidemic.rs` (#32) and
+The examples are `estimate-examples/examples/epidemic.rs` (#32),
+`estimate-examples/examples/epidemic_delayed.rs` (#33) and
 `estimate-examples/examples/epidemic_enkf.rs` (#37). The models are in the
-`estimate_examples::epidemic` module, so the delayed-reports variant
-([#33](https://github.com/jbrodovsky/estimate/issues/33)) can import them unchanged.
+`estimate_examples::epidemic` module, and every variant imports them unchanged.
 
 ```sh
 cargo run -p estimate-examples --example epidemic -- --figure
+cargo run --release -p estimate-examples --example epidemic_delayed -- --figure
 cargo run -p estimate-examples --example epidemic_enkf -- --figure
 ```
 
@@ -297,6 +318,83 @@ The model comparison is a sum over the reports every update returns:
 --8<-- "estimate-examples/examples/epidemic.rs:evidence"
 ```
 
+### Delayed and backfilled reports (#33)
+
+The reporting delay is a discretized gamma, truncated at $D$ days, that draws each day's
+increments by thinning:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:delay"
+```
+
+A measurement is the count for one onset day over a range of delays: one increment
+$\Delta z_{k,d}$, or everything reported so far. Its likelihood is Poisson, with the mean
+scaled by the share of reports in that range:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:reports"
+```
+
+The rollback wrapper takes the filter and a `Models` impl that says how to predict and update
+it. Here that is the #32 chain binomial and one report per update, with no rollback logic
+inside:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:models"
+```
+
+Each run draws every increment from the delay distribution and files it under the day it
+arrives. The increments arriving on one day come in a random order, so a report for an old
+onset day often follows one for a newer day:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:simulate"
+```
+
+All four strategies start from the same particles, random number generator included:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:strategies"
+```
+
+Each day, the oracle gets the day's reports in order of delay. Rollback predicts to the present,
+then takes each report as it arrives, stamped with its onset day. A late report rolls the filter
+back to that day, applies it and replays the steps since:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:daily"
+```
+
+The two strategies that ignore the delay share one filter, which fuses each day once its reports
+are complete. From there, one forecasts the last $D$ days and the other updates on their counts
+so far:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:naive"
+```
+
+The history must reach back to the oldest day that can still get a report. On day $t$, that is
+the state just after day $t - D$, and every predict and increment since then has to be held:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:sizing"
+```
+
+Rollback's snapshots are its own, so the nowcast of each recent day comes from a re-filter: the
+complete-days filter, carried forward with the increments in by today. It replays the same
+steps, and the example checks that its present is rollback's, bit for bit:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:refilter"
+```
+
+After the last day the example delivers the remaining $D$ days of reports, and checks that
+rollback ends where the oracle does:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:backfill"
+```
+
 ### Ensemble forecasting (#37)
 
 The ensemble filters take the same models, and start from the same 50 prior draws as the particle
@@ -326,8 +424,8 @@ drawing 20 counts per member and day.
 
 ## Results
 
-All numbers are from the defaults (seed 42, 20 runs of 180 days) and reproduce exactly. Timings
-are from a `--release` build.
+All numbers are from the defaults (seed 42, 20 runs of 180 days, except for delayed reports) and
+reproduce exactly. Timings are from a `--release` build.
 
 ### Particle filter and UKF (#32)
 
@@ -420,6 +518,138 @@ The data favor the true model, SEIR, in every run, by a log Bayes factor of abou
 the latent delay, which shows when the intervention bends the curve. The UKF gives the same
 verdict from Gaussian densities. The example fails if the particle filter's mean log Bayes factor
 is not positive.
+
+### Nowcasting from delayed reports (#33)
+
+The delayed-reports numbers are from its defaults: seed 33, 10 runs of 180 days, with 500
+particles. The delay has mean 3.9 days. Only 2.7% of cases are reported on the day of onset,
+53% within 3 days and 89% within a week, so the last week's counts are mostly incomplete:
+
+```text
+reporting delay: mean 3.92 days, 2.7% reported on the day of onset, 53% within 3 days, 89% within 7; D = 14
+24159 of 27000 report increments arrived after a report for a later onset day (89%)
+```
+
+Run 0 on day 60, in the growth phase. The grey dots are the counts reported by day 60, which
+fall away over the last week. Rollback's nowcast follows the true onsets, scaled by $\rho$,
+almost as closely as the oracle's:
+
+![Run 0 on day 60: reported counts falling off over the last week, and each strategy's nowcast of the onsets against the truth](figures/epidemic_delayed_nowcast.svg)
+
+```text
+Nowcast of the onsets C_k over the last D = 14 days, by days before the present: mean log error (bias), RMS log error and 95% interval coverage
+  days before present               as reported           complete days                rollback                  oracle
+  0                      -0.576 0.633   2.2%  +0.066 0.266  92.0%  +0.004 0.112  94.0%  +0.007 0.086  91.3%
+  1                      -0.498 0.540   4.2%  +0.061 0.252  92.3%  +0.002 0.105  93.8%  +0.007 0.088  91.3%
+  3                      -0.331 0.360  12.8%  +0.049 0.225  92.7%  +0.003 0.103  92.7%  +0.007 0.093  91.4%
+  7                      -0.072 0.136  39.6%  +0.031 0.191  93.1%  +0.007 0.112  92.1%  +0.008 0.111  91.5%
+  13                     +0.010 0.157  91.8%  +0.015 0.189  92.7%  +0.011 0.157  91.5%  +0.011 0.157  91.6%
+  all                    -0.178 0.305  45.0%  +0.036 0.207  93.0%  +0.007 0.121  92.4%  +0.008 0.115  91.4%
+```
+
+The example prints every lag; the figure shows them all:
+
+![RMS log error of the onset nowcast by days before the present, for each strategy](figures/epidemic_delayed_lag.svg)
+
+Read as complete, the latest day's count is about 44% low (log error −0.58), and the error only
+fades once the reports are nearly in, after about ten days. Complete days is unbiased but
+uncertain over the whole window, since it forecasts two weeks blind (RMS 0.21). Rollback is
+within 0.03 of the oracle on the latest day and matches it from a week back. Over the window
+it is 0.121 against the oracle's 0.115.
+
+$\mathcal{R}_t$ at the present tells the same story:
+
+![R_t in run 0: the truth, and each strategy's median, with rollback's 95% interval](figures/epidemic_delayed_rt.svg)
+
+```text
+R_t at the present by phase: mean log error (bias), RMS log error and 95% interval coverage
+  phase                             as reported           complete days                rollback                  oracle
+  early (days 1-30)      -0.138 0.209  88.7%  +0.027 0.071 100.0%  +0.029 0.078 100.0%  +0.030 0.082 100.0%
+  growth (31-69)         -0.487 0.505   3.6%  +0.007 0.081 100.0%  -0.011 0.076 100.0%  -0.003 0.067 100.0%
+  intervention (70-90)   -0.118 0.291  12.4%  +0.483 0.507  23.8%  +0.132 0.267  68.1%  +0.085 0.223  65.7%
+  late (91+)             -0.522 0.540   0.0%  -0.012 0.052 100.0%  -0.010 0.051  99.9%  -0.005 0.046 100.0%
+  all days               -0.403 0.467  17.0%  +0.056 0.183  91.1%  +0.013 0.109  96.2%  +0.012 0.095  96.0%
+```
+
+The two naive strategies fail in opposite ways. As reported sees a decline that isn't there: in
+the growth phase it puts $\mathcal{R}_t$ 40% low (log error −0.49) and covers the truth on 4% of
+days. Its cloud also collapses onto a single state on 647 of the 1800 days. Complete days is
+right while $\mathcal{R}_t$ is steady, but two weeks late when it changes: through the three
+weeks after the intervention it is 60% high and covers the truth on 24% of days. Rollback is as
+good as the oracle everywhere except in those three weeks, where it lags a little, because the
+reports that would show the drop are still coming in.
+
+**Rollback ends on the oracle exactly.** Once the last reports are in, rollback holds every
+increment at its onset day, in order of delay: the oracle's sequence of steps. It ends every run
+on the oracle's particles to the last bit, and on every day it equals the re-filter of the last
+$D$ days:
+
+```text
+rollback equals the re-filter of the last D days on every day: largest difference 0.0e0
+rollback ends every run on the oracle's particles: largest difference 0.0e0
+  for scale, an oracle with another random number generator ends 0.015 away in log R_t (RMS over runs)
+```
+
+The acceptance criterion was a match to Monte Carlo tolerance, and the reseeded oracle shows that
+scale: 0.015 in log $\mathcal{R}_t$. The match is exact instead because the particle filter owns
+its random number generator, so a snapshot carries the generator's state, and a replay draws the
+same numbers for its predicts and resampling. `StdRng` is not `Clone`, so the filter uses
+xoshiro256++. The example fails if either difference is not exactly zero.
+
+**Why NEES isn't the check.** Here is the harness table, in log space as for #32:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+as reported      0.8484  70202518524395601920.000 [3.236, 7.142]  11.3% -                                  2499.35
+complete days    0.4118  11.879 [3.236, 7.142]  11.1%       -                                  2577.98
+rollback         0.1981  69.794 [3.236, 7.142]  12.8%       -                                  24407.31
+oracle           0.1719  1642.137 [3.236, 7.142]  15.6%     -                                  408.53
+  as reported: particles collapsed onto one state on 647 days, left out of the NEES and RMSE
+```
+
+No strategy is consistent. The cause is the Poisson likelihood, not the delay or rollback.
+Without overdispersion each count is sharp, so the weights concentrate on a few particles, and
+after resampling the cloud is too narrow in the compartments. The more complete and timely a
+strategy's data, the sharper its cloud. So among the three whose cloud survives, the oracle scores
+worst and complete days, which forecasts its last two weeks, scores best. Trial runs of the oracle
+alone show the effect:
+
+- With more particles the NEES falls, but slowly: about 40 at 1000 and 2000 particles, and 15 at
+  4000, still well above 5.
+- Fusing each day as one complete count, instead of as 15 increments, is no better (about 100 at
+  1000 particles).
+- The negative binomial of #32 at 1000 particles gives 4.5.
+- At 1000 particles the transmission rate $\beta$ is calibrated: its normalized squared error is
+  0.7, against about 1.5 to 5 for the compartments.
+
+So the example checks what the particle filter does get right: rollback's $\mathcal{R}_t$ and
+nowcast intervals must cover at least 80% of days (they cover 96% and 92%). Rollback's nowcast
+error must also be below both naive strategies', and as reported must underestimate
+$\mathcal{R}_t$ in the growth phase.
+
+**What rollback costs.** Being exact is not cheap:
+
+```text
+rollback: history N = 119 steps (longest held: 119); 120 particle sets of 500 × 56 B = 3.36 MB, and 15.5 kB of wrapper; a plain filter holds one set, 28.0 kB
+rollback: 24407 µs a day against the oracle's 409 µs (60×), replaying 99.4 predicts a day on average
+```
+
+The memory is the history, $N = D(D + 3)/2 = 119$ snapshots of the particle set: 120 copies of
+what a plain filter holds. The time is the replays. Each report for day $k$ arriving on day $t$
+replays the $t - k$ predicts since, and with about 15 reports arriving a day, rollback re-runs
+about 99 predicts a day. A chain-binomial predict costs about 0.4 ms per 1000 particles, against
+0.03 ms for an update and a microsecond for a snapshot, so the predicts are the cost: 24 ms a day
+here, and 39 ms at 1000 particles. A batch update for the rollback wrapper is in progress. It
+restores once for all of a day's late reports and replays once, at most $D = 14$ predicts a day,
+which should cut the cost several-fold.
+
+The memory is computed from the types:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_delayed.rs:memory"
+```
+
+CI runs 10 runs of 100 days in the dev profile, which takes about 40 seconds.
 
 ### Ensemble forecasting (#37)
 

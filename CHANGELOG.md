@@ -38,6 +38,17 @@ minor version bump (0.x) may contain breaking changes.
   filters are identical at any rate; a nutating tumble breaks both together at 25 rad/s, through
   coning error in the model. The UKF costs about 8× the EKF per step, and its manifold mean never
   failed to converge.
+- Example `epidemic_delayed` (#33): case reports by onset day arrive over two weeks, most of them
+  after a report for a later day, and `fusion::Rollback` applies each increment to the unchanged
+  particle filter at its onset day. Against treating the counts so far as complete, fusing only
+  complete days, and a filter given every report on its onset day: once the reports are in,
+  rollback matches that oracle bit for bit, and its nowcast of the last two weeks is close to the
+  oracle's, while the counts so far read growth as decline and complete days lag the intervention.
+  Nowcast error by lag, $\mathcal{R}_t$ by phase, and rollback's runtime and memory. The variant
+  uses Poisson reports, whose increments are independent by delay.
+- `epidemic::ReportingDelay`, `epidemic::Reports`, `epidemic::DelayedReports` and
+  `epidemic::log_poisson` in `estimate-examples`: a discretized gamma reporting delay and the
+  Poisson likelihood of report increments.
 - `figure::Corner` and `Figure::legend` in `estimate-examples`, to move a figure's legend out of
   the way of the data.
 - Examples `battery_ukf` and `battery_aging` (#34). In the flat part of the OCV curve, the UKF
