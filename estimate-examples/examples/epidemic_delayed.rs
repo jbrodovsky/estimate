@@ -12,8 +12,9 @@
 //! - **as reported** treats each recent day's count so far as complete;
 //! - **complete days** fuses only the days whose reports are complete, $t - D$ and earlier, and
 //!   forecasts the last $D$ days with no reports;
-//! - **rollback** (`fusion::Rollback`, unchanged) restores the belief at day $k$ when
-//!   $\Delta z_{k,d}$ arrives, applies it and replays every later step;
+//! - **rollback** (`fusion::Rollback`) takes each day's increments as one batch: it restores the
+//!   belief at the oldest onset day among them, and replays every later step, applying each
+//!   $\Delta z_{k,d}$ at day $k$;
 //! - **oracle** gets every report for day $k$ on day $k$, the unattainable best case.
 //!
 //! See `docs/examples/epidemic.md`.
@@ -234,6 +235,15 @@ impl Reporting {
         day.checked_sub(1)
             .and_then(|index| self.arrivals.get(index))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The increments that arrive on day `day`, each stamped with its onset day, in the order
+    /// they arrive: one batch for `Rollback::update_batch`.
+    fn batch(&self, day: usize) -> Result<Vec<(Reports, usize)>, Box<dyn Error>> {
+        self.arriving(day)
+            .iter()
+            .map(|&(onset, delay)| Ok((self.increment(onset, delay)?, onset)))
+            .collect()
     }
 }
 
@@ -699,12 +709,11 @@ impl Filters {
             }
             Ok(())
         })?;
-        // Rollback: predict to day t, then each report as it arrives, stamped with its onset day.
+        // Rollback: predict to day t, then the day's reports as one batch, each stamped with its
+        // onset day. It restores the oldest onset day among them and replays once.
         experiment.rollback.harness.time(|| -> Result<(), Box<dyn Error>> {
             rollback.predict((), day)?;
-            for &(onset, delay) in reporting.arriving(day) {
-                rollback.update(reporting.increment(onset, delay)?, onset)?;
-            }
+            rollback.update_batch(&reporting.batch(day)?)?;
             Ok(())
         })?;
         // --8<-- [end:daily]
@@ -713,12 +722,13 @@ impl Filters {
             reseeded.update(&models.reports, &reporting.increment(day, delay)?)?;
         }
         experiment.longest_history = experiment.longest_history.max(rollback.len());
-        // A report for day k replays the predicts to days k + 1, ..., t.
-        let replayed: usize = reporting
+        // The batch replays the predicts to days k + 1, ..., t, for the oldest onset day k in it.
+        let replayed = reporting
             .arriving(day)
             .iter()
             .map(|&(onset, _)| day.saturating_sub(onset))
-            .sum();
+            .max()
+            .unwrap_or(0);
         experiment.replayed.0 = experiment.replayed.0.saturating_add(replayed);
         experiment.replayed.1 = experiment.replayed.1.saturating_add(1);
         Ok(())
@@ -814,9 +824,7 @@ impl Filters {
         // After the last day the reports for the last D days keep arriving. Once they are all in,
         // rollback has every report at its onset day, in order of delay, as the oracle had.
         for day in last.saturating_add(1)..=last.saturating_add(LONGEST_DELAY) {
-            for &(onset, delay) in reporting.arriving(day) {
-                self.rollback.update(reporting.increment(onset, delay)?, onset)?;
-            }
+            self.rollback.update_batch(&reporting.batch(day)?)?;
         }
         experiment.final_difference = experiment
             .final_difference
@@ -1030,8 +1038,10 @@ fn print_table<'scores>(
 /// Prints rollback's memory and runtime, and how exactly it matches the re-filter and the oracle.
 fn print_cost(experiment: &Experiment) {
     // --8<-- [start:memory]
+    // Only predicts keep a snapshot of the particles, and the history holds the D predicts since
+    // day t - D. With the filter itself, that is D + 1 particle sets.
     let particle = size_of::<Particle<Vector6<f64>, f64>>();
-    let particle_sets = HISTORY
+    let particle_sets = LONGEST_DELAY
         .saturating_add(1)
         .saturating_mul(PARTICLES)
         .saturating_mul(particle);
@@ -1046,10 +1056,11 @@ fn print_cost(experiment: &Experiment) {
     };
     let (replayed, days) = experiment.replayed;
     println!(
-        "\nrollback: history N = {HISTORY} steps (longest held: {}); {} particle sets of {PARTICLES} × {particle} B = \
-         {:.2} MB, and {:.1} kB of wrapper; a plain filter holds one set, {:.1} kB",
+        "\nrollback: history N = {HISTORY} steps (longest held: {}), D = {LONGEST_DELAY} of them predicts with a \
+         snapshot; {} particle sets of {PARTICLES} × {particle} B = {:.2} MB, and {:.1} kB of wrapper; a plain filter \
+         holds one set, {:.1} kB",
         experiment.longest_history,
-        HISTORY.saturating_add(1),
+        LONGEST_DELAY.saturating_add(1),
         as_float(particle_sets) / 1e6,
         as_float(wrapper) / 1e3,
         as_float(PARTICLES.saturating_mul(particle)) / 1e3,
