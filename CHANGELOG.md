@@ -61,6 +61,16 @@ minor version bump (0.x) may contain breaking changes.
   and the augmented `Aging`, `AgingProcess`, `AgingVoltage`, `AgingEstimator` and `AgingEstimate`.
   The firmware replays its recording through the EKF, the UKF and both augmented filters, and
   reports flash, RAM and instructions per step for each.
+- Example `navigation_grid` (#29): the histogram filter for localization. First a 1-D ring
+  corridor of doors, checked for calibration over 1000 runs: the probability on the true cell
+  averages what the filter expects, 0.698 against 0.700. Then the particle-filter example's room on
+  a grid of 0.5 m cells and 36 heading bins, with the `Unicycle` as a stencil that wraps in heading
+  and the `RangeFinder` cast once per cell, against the particle filter on the same drives and
+  scans. The grid costs ten times as much per epoch and is less accurate (0.29 m against 0.21 m),
+  but it holds every hypothesis and localized in all 20 runs, against 18. The cost and accuracy at
+  the nominal 0.25 m are in the user guide.
+- `navigation::Grid`, `GridMotion` and `GridRangeFinder`, and `figure::HeatMap`, in
+  `estimate-examples`.
 - `fusion::Rollback::update_batch`: fuses several measurements, in any order and each stamped at
   the current time or earlier, with one rollback to the oldest stamp and one replay, instead of
   one per measurement. The filter and history end exactly as `update` one at a time in order of

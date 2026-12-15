@@ -220,19 +220,16 @@ The first draft of this page left $Q_0$ open. A smaller slip, 1 mm per step, mad
 over nearly a minute, so the errors of one run were correlated over the whole run. 1 cm per step
 is a more honest figure for wheel odometry and shortens that to a few seconds.
 
-!!! note "Nominal values for the later variants"
-    These are starting points for the variants not yet written, and will be tuned when they are.
-    The landmark and particle-filter examples list their own values below.
-
-    | Quantity | Symbol | Value |
-    |---|---|---|
-    | Grid | $\Delta_{xy}, N_\theta$ | 0.25 m, 36 bins |
+The landmark, particle-filter and grid examples list their own values below. The grid's nominal
+0.25 m and 36 heading bins became 0.5 m and 36 bins, for the reason given there.
 
 ## Metrics
 
 - Position RMSE and heading error $\lvert \hat\theta \boxminus \theta \rvert$
 - NEES on the 3-D tangent space
 - Global localization: time to converge, and time to recover after the kidnapping
+- Grid localization: runtime per step, memory, position RMSE and heading error, against the
+  particle filter on the same drives and scans
 - Delayed fusion: error, runtime per step and memory for each strategy
 - RBPF: bias convergence, and estimator variance against a bootstrap PF over the full
   5-dimensional state at equal particle count
@@ -260,7 +257,8 @@ How the model above maps onto the crate.
 | Compass | `estimate_examples::navigation::Compass`, a `GaussianMeasurement` with `Z = So2<f64>`, so the innovation wraps |
 | Landmark range and bearing | `estimate_examples::navigation::Landmark`, a `GaussianMeasurement` with `Z = RangeBearing`, an $\mathbb{R} \times SO(2)$ manifold, and the default (central-difference) `LinearizeMeasurement` |
 | Map and range finder | `estimate_examples::navigation::Map` (walls and rectangular obstacles, with a ray caster) and `RangeFinder<B>`, a `Likelihood` only, with `expected_ranges` and a matching `scan` |
-| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases; `fusion::Rollback` and `fusion::DelayedHorizon` around the `Ekf<Pose>` for delayed GNSS, through a `fusion::Models` impl |
+| Grid | `estimate_examples::navigation::Grid` (cells over the room and a ring of heading bins), `GridMotion` (the `Unicycle` as a `TransitionDensity<usize>` with a `Neighbourhood` stencil that wraps in heading) and `GridRangeFinder<B>` (the beam model as a `Likelihood<usize>`, from ranges cast once) |
+| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization; `discrete::HistogramFilter` over a `HistogramVec` for grid localization, and over a `HistogramArray` for the 1-D corridor; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases; `fusion::Rollback` and `fusion::DelayedHorizon` around the `Ekf<Pose>` for delayed GNSS, through a `fusion::Models` impl |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
 
 ## Code
@@ -616,6 +614,293 @@ resamplings. That costs a little accuracy and keeps the filter able to recover.
 
 The runtime is dominated by ray casting: 500 particles × 16 beams per epoch, about 0.7 ms in
 release.
+
+## Grid localization with the histogram filter
+
+`estimate-examples/examples/navigation_grid.rs` runs the histogram filter twice. First comes the
+textbook case, a robot in a corridor of doors. Then it runs the particle-filter example's room on a
+grid of poses, on the same drives and scans as a particle filter beside it.
+
+```sh
+cargo run --release -p estimate-examples --example navigation_grid -- --figure
+```
+
+### The corridor
+
+The corridor is a ring of 20 cells: driving off the end leads back to the start. Ten cells have a
+door. The robot moves one cell per step and can slip a cell either way. Its detector reports a door
+or a wall at every step:
+
+| Quantity | Symbol | Value |
+|---|---|---|
+| Cells | $N$ | 20, in a ring |
+| Doors | | cells 1, 2, 5 to 9 and 15 to 17 |
+| Move | $u$ | 1 cell: 0.05 short, 0.9 exact, 0.05 past |
+| Door detector | | $p(\text{door} \mid \text{at a door}) = 0.95$, $p(\text{door} \mid \text{elsewhere}) = 0.02$ |
+| Drive | | 20 moves, once around the ring |
+| Monte Carlo | $M$ | 1000 runs, each starting at a cell drawn from the filter's uniform prior |
+
+The motion is a `TransitionDensity` with a `Neighbourhood`. A move lands on one of three cells, so
+each target cell has three sources, and the prediction costs $3N$ terms instead of $N^2$. The door
+detector is a `Likelihood`:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_grid.rs:corridor_models"
+```
+
+The filter keeps 20 log-probabilities in a fixed-size array, with no allocation. It predicts with
+each move and updates with each reading:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_grid.rs:corridor_filter"
+```
+
+With the defaults, run 0 starts at cell 8 and goes from uniform to peaked:
+
+```text
+cell            0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15  16  17  18  19
+door                D   D           D   D   D   D   D                       D   D   D
+step  0 door    ·  10  10   ·   ·  10  10  10  10* 10   ·   ·   ·   ·   ·  10  10  10   ·   ·
+step  1 door    ·   1  13   ·   ·   1  13  14  14  14*  ·   ·   ·   ·   ·   1  13  14   ·   ·
+step  2 wall    ·   ·   ·  27   2   ·   ·   1   2   2  30*  2   ·   ·   ·   ·   ·   1  30   2
+step  3 wall    4   ·   ·   2  26   ·   ·   ·   ·   ·   3  29*  4   ·   ·   ·   ·   ·   3  29
+step  4 wall   37   ·   ·   ·   4   2   ·   ·   ·   ·   ·   6  37*  7   ·   ·   ·   ·   ·   6
+step  5 wall   12   3   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  12  57* 13   ·   ·   ·   ·   1
+step  6 wall    2   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   2  20  73*  1   ·   ·   ·   ·
+step  7 door    ·   2   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  89*  6   ·   ·   ·
+step  8 door    ·   ·   2   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   5  82* 10   ·   ·
+step  9 door    ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  10  88*  ·   ·
+step 10 wall    ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   1  93*  5
+step 11 wall   10   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   5* 85
+step 12 wall   88   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  10*
+step 13 wall   72* 21   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   4
+step 14 door    ·  74* 26   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 15 door    ·   5  94*  1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 16 wall    ·   ·   1  93*  6   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 17 wall    ·   ·   ·   6  94*  1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 18 door    ·   ·   ·   ·   ·  94*  6   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 19 door    ·   ·   ·   ·   ·   5  85* 10   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+step 20 door    ·   ·   ·   ·   ·   ·   9  77* 13   1   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+over 1000 runs from uniform starts, the final belief puts 0.698 on the true cell (uniform: 0.050; calibrated: Σ P(j)² averages 0.700), and its peak is within one cell of the truth in 98% of runs
+```
+
+The first reading, a door, leaves ten equal hypotheses, one per door. Two doors in a row narrow
+them to doors that follow a door. The first wall leaves the three cells just past a run of doors:
+3, 10 and 18, about 30% each. Four more walls rule out 3 and 18, which reach a door within three
+cells. By step 7 the belief is 89% on cell 15, the first door after the long wall. At step 11 the
+robot slips a cell short, and for two steps the peak sits one cell ahead of the truth. The wall
+read at step 13 pulls it back, because one cell further on is a door. The drive ends with 77% on
+the true cell.
+
+![Corridor belief at every step of run 0, with the truth and the door readings](figures/navigation_grid_corridor.svg)
+
+A corridor with walls at both ends did worse. A robot driving into an end wall stays there, so
+every hypothesis that would have driven past the end piles up on the last cell. A run of wall
+readings near the end fits them all, and some seeds ended peaked on the wall cell, far from the
+truth. A ring has no ends. It is also a 1-D preview of the heading dimension below.
+
+One run ending peaked does not show that the filter is right. The averages over 1000 runs do. When
+the truth is drawn from the filter's prior and the model is exact, the probability the filter puts
+on the true cell is, on average, what it expects to put there:
+
+$$
+\mathbb{E}\!\left[P(x_{\mathrm{true}})\right] = \mathbb{E}\!\left[\sum_j P(j)^2\right].
+$$
+
+The run fails unless the two averages agree to within 0.04, about four standard errors. It also
+fails unless the true cell holds at least 0.5 of the final belief on average, ten times uniform,
+and unless the peak is within one cell of the truth in 95% of runs. The first check is about
+calibration and the other two are about sharpness. A filter with the wrong model can pass the
+second and third. The averages are 0.698 against 0.700, and every seed tried gives between 0.69 and
+0.71.
+
+### The grid
+
+The room, map, drive, odometry, range finder and particle filter are those of
+[the particle-filter example](#global-localization-with-the-particle-filter). Every run simulates
+one drive, and both filters see its odometry and scans. The particle filter has 500 particles,
+seeded from 20 000 at the first scan, with augmented MCL. The grid replaces the particles with
+every pose at once:
+
+| Quantity | Symbol | Value |
+|---|---|---|
+| Cell | $\Delta_{xy}$ | 0.5 m, twice the nominal 0.25 m |
+| Heading bins | $N_\theta$ | 36 of 10° |
+| Cells | | 40 × 24 × 36 = 34 560, of which 30 744 are free |
+| Stencil | | moves within $d^2 \le 9$ of the mean move |
+| Monte Carlo | $M$ | 20 runs of 60 s (150 epochs) |
+
+A cell stands for the pose at its centre. The heading bins form a ring, as the corridor did:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:grid"
+```
+
+The motion is the `Unicycle` of the EKF example, carried onto the grid:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:grid_motion"
+```
+
+Each heading bin gets its own Gaussian, built from the unicycle's $f$, $F$ and $Q$ at the bin's
+centre. A move's probability depends only on the offset between cells and on the source's heading
+bin. So `new` tabulates $\log T$ over each bin's stencil once per odometry reading. A stencil holds
+about ten moves, and the prediction looks values up instead of evaluating a Gaussian for each of
+its few hundred thousand pairs of cells. Each move also records which target bin it reaches. That bin's list of sources is
+what `Neighbourhood` returns, and it wraps: a target in bin 0 that turned left has its source in
+bin 35.
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:grid_motion_kernels"
+```
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:grid_motion_density"
+```
+
+The covariance adds the cell's own spread $S$ twice: once carried through $F$ for the source, and
+once for the target. A cell stands for anywhere in its square and bin, and the probability of
+moving from cell $i$ to cell $j$ is the Gaussian integrated over both, which the extra $S$
+approximates. The cost is a blur the particle filter does not have. At 0.5 m, $S$ alone spreads a
+pose by 0.2 m a step, three times the 0.07 m of slip. The unit tests check the stencil
+(`grid_motion_*` in `navigation.rs`). Transitions from every source sum to one, `sources` matches
+the density, and a turn across 0°, from 350° to 0° or back, lands on its bin as surely as a turn
+from 180° to 190°.
+
+The range finder on the grid casts every free cell's expected ranges once, 4.7 MB in about 30 ms,
+and evaluates only the beam model in the update:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:grid_range_finder"
+```
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:grid_range_finder_likelihood"
+```
+
+Building the models, the filter, and one epoch:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_grid.rs:grid_models"
+```
+
+```rust
+--8<-- "estimate-examples/examples/navigation_grid.rs:grid_filter"
+```
+
+```rust
+--8<-- "estimate-examples/examples/navigation_grid.rs:grid_update"
+```
+
+`GridMotion` borrows the grid and lives for one prediction. It is built from each odometry reading,
+as the RBPF example builds its models.
+
+### Results
+
+With the defaults and `--release`:
+
+```text
+2-D grid: 40 × 24 cells of 0.5 m, 36 heading bins of 10°: 34560 cells, 30744 of them free
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+grid             0.2990   2.663 [2.024, 4.165]   NaN%       -                                  7329.66
+PF R²×SO(2)      0.2255   3.274 [2.024, 4.165]   NaN%       -                                  743.76
+  grid position RMSE 0.287 m, heading RMSE 4.74°; localized for good in 20 of 20 runs, median 2.2 s, slowest 57.6 s; two modes in 19 runs
+  PF   position RMSE 0.210 m, heading RMSE 4.72°; localized for good in 18 of 20 runs, median 1.8 s, slowest 26.8 s; two modes in 8 runs
+  errors and NEES over the 1855 epochs where both filters are localized and settled; 0 with a collapsed particle cloud
+  memory: grid belief 0.28 MB (and a copy while predicting), ranges cast once 4.7 MB in 25 ms; PF 20.0 kB for 500 particles, 800 kB for the first 20000
+```
+
+The filter is **localized** when 90% of its probability is within 1 m and 15° of the truth, the
+particle-filter example's test, applied to both filters. It stays localized until less than 10% is
+near the truth. The gap between the two thresholds keeps the grid's spread over neighbouring cells
+from restarting the count. With a single threshold of 90%, the median time to localize for good
+was 55 s of a 60 s run, though the grid first localized by 2.8 s in every run. The errors and NEES are over the epochs where
+*both* filters have been localized for at least five epochs, so the two are scored on the same
+epochs. The per-epoch NEES column prints NaN for the reason given for the particle filter.
+
+| | Grid, 0.5 m | Particle filter, 500 |
+|---|---|---|
+| Runtime per epoch | 7.3 ms | 0.74 ms |
+| Memory | 0.28 MB of belief, twice that while predicting; 4.7 MB of cast ranges | 20 kB; 800 kB for the first scan's 20 000 |
+| Position, heading RMSE | 0.287 m, 4.74° | 0.210 m, 4.72° |
+| Mean NEES (bounds 2.02 to 4.17) | 2.66 | 3.27 |
+| Localized for good | 20 of 20 runs, median 2.2 s | 18 of 20, median 1.8 s |
+| Truth and twin both held | 19 runs | 8 runs |
+
+**Cost.** An epoch of the grid takes ten times as long as one of the particle filter. It evaluates
+the beam model at 30 744 cells, where the particle filter casts 500 × 16 rays. Its memory is set by
+the map, not by the problem: 0.28 MB of belief and 4.7 MB of ranges, against 20 kB of particles.
+The particle filter needs more only for its first scan.
+
+**Accuracy.** Once both are localized, the particle filter is closer in position, 0.21 m against
+0.29 m. Most of the grid's error is its own blur: a cell is 0.5 m across, and the prediction
+spreads each pose by 0.2 m a step. The heading errors are the same. Both filters are consistent.
+The grid's NEES is the lower of the two because its covariance adds the spread of a pose within a
+cell, $S$, to the spread over cells, which errs on the side of caution.
+
+**Robustness.** The grid keeps every hypothesis, which is what makes it slow. In 19 of 20 runs it
+held both the truth and its half-turned twin at some point, with at least 20% on each, and it
+localized for good in every run. The particle filter held both in 8
+runs. In the others its cloud settled on one mode early, right or wrong, and in two runs it was
+not localized at the end. Run 0 shows the difference:
+
+![Grid belief over position in run 0, with the particles and the truth](figures/navigation_grid_belief.svg)
+
+The heat map is the grid's belief over position, summed over heading. The first scan leaves
+clusters wherever 16 ranges look like a robot next to a pillar, as the particle filter's
+survivors do. One scan later the grid has about half its probability on the truth and half on the
+twin, while the particles are mostly on the twin. At 2.8 s the grid is localized and the particles
+are still on the twin. They stay there until 17 s, when particles injected by augmented MCL find
+the truth.
+
+![Probability near the truth and near its twin in run 0, for both filters](figures/navigation_grid_weights.svg)
+
+**Losing the truth for a moment.** The median time to localize for good, 2.2 s, hides a tail. In 6
+of the 20 runs the grid lost the truth for a few epochs (7 times in all), and in run 0 it did so at
+53.6 s. Each time its heading was 15° to 18° off and its position 0.4 to 0.9 m off. The scan
+likelihood is taken at cell centres, and a pose can be 0.35 m and 5° from its cell's centre. A
+16-beam scan with $\sigma_{\mathrm{hit}} = 0.3$ m can tell those apart, so sometimes a neighbouring
+cell with the wrong heading explains a scan better than the right one. Widening
+$\sigma_{\mathrm{hit}}$ to cover the spread of a pose within a cell cut the position RMSE by 3% to
+5%. It also brought the NEES down to its lower bound or below and left the lost epochs, so the
+example keeps the plain beam model. Finer cells do help (below).
+
+![Grid belief over heading in run 0, with the true heading](figures/navigation_grid_heading.svg)
+
+The loop turns 15° a step, so the true heading climbs through all 36 bins every 9.4 s and wraps
+from 180° to −180°. The belief follows it across the wrap without a seam, because the stencil's
+heading bins form a ring.
+
+### Why 0.5 m, and what 0.25 m costs
+
+The nominal grid is 0.25 m. On the ten runs of 100 epochs that CI runs, with `CELL_SIZE` set to
+0.25 and everything else unchanged:
+
+| | 0.5 m | 0.25 m |
+|---|---|---|
+| Cells | 34 560 | 138 240 |
+| Runtime per epoch, release | 7.2 ms | 31.7 ms |
+| Belief, cast ranges | 0.28 MB, 4.7 MB | 1.1 MB, 18.8 MB |
+| Position, heading RMSE | 0.262 m, 4.17° | 0.199 m, 3.78° |
+| Localized for good: slowest | 32.0 s | 2.4 s |
+| The whole example, release | 9 s | 35 s |
+
+On the same runs the particle filter scores 0.16 m and 2.1°, at 0.8 ms an epoch. Halving the cell
+quadruples the cells, the runtime and the memory. In return the grid's position error drops by a
+quarter, still short of the particle filter's, and the lost epochs go away. The example uses 0.5 m so that
+CI's short run stays near 10 s. At 0.25 m it would take over half a minute.
+
+Three other choices keep an epoch at 7 ms:
+
+- **36 heading bins of 10°**, the nominal value. 24 bins of 15° cost a third less, but then a belief
+  one bin off is 15° to 22° from the truth. That is outside the 15° that counts as near, and the
+  time to localize stopped meaning anything.
+- **A stencil of $d^2 \le 9$**, three standard deviations. The 3% of each Gaussian it leaves out is
+  given back by normalizing over the stencil. $d^2 \le 16$ has about three times the sources and
+  moved the errors by under 1%.
+- **Lookups and one logarithm.** The prediction looks $\log T$ up in the tabulated stencil rather
+  than evaluating a Gaussian per pair of cells, which made it about 1.7 times faster. The update
+  takes one logarithm per cell, not per beam, which made it about twice as fast.
 
 ## Map matching with odometry biases (RBPF)
 
