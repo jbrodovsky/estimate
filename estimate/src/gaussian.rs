@@ -878,7 +878,7 @@ where
     fn mean(&self, weights: &UnscentedWeights<T>, options: &MeanOptions<T>) -> Result<Y, FilterError> {
         let points = core::iter::once((self.center.clone(), weights.center_mean.clone()))
             .chain(self.others().map(|point| (point, weights.other.clone())));
-        weighted_mean(&self.center, &points, options)
+        Ok(weighted_mean(&self.center, &points, options)?)
     }
 
     /// $\sum_i w_i^c (\mathcal{Y}_i \boxminus \bar y)(\mathcal{Y}_i \boxminus \bar y)^\top$.

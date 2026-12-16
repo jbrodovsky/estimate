@@ -656,7 +656,7 @@ where
         let points = particles
             .iter()
             .map(|particle| (&particle.state, particle.log_weight.clone().exp()));
-        weighted_mean(&start.state, &points, &self.mean_options)
+        Ok(weighted_mean(&start.state, &points, &self.mean_options)?)
     }
 }
 

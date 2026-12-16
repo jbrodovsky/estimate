@@ -83,6 +83,12 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Changed
 
+- **Breaking:** `manifold::weighted_mean` returns the new `manifold::MeanError` instead of
+  `FilterError`, so `manifold.rs` imports nothing from the rest of the crate and stays cheap to
+  split into its own crate. `MeanError` has the three variants `weighted_mean` could already
+  raise (`NotConverged`, `NonFinite`, `DimensionMismatch`), and `From<MeanError> for FilterError`
+  maps each onto the variant of the same name, so `?` inside a filter is unchanged. Code that
+  matched on the `FilterError` returned by `weighted_mean` matches on `MeanError` instead.
 - `fusion::Rollback` keeps a filter snapshot only for stored predicts, not for updates, which
   never needed one: a late measurement always restarts at a predict. An update no longer clones
   the filter, a replay clones it once per predict instead of once per step, and a filter that
