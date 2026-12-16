@@ -8,6 +8,16 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Changed (prototype, not for release as is)
+
+- **Breaking:** the manifold layer is the new `no_std` crate `conjugate` (workspace member),
+  re-exported as `estimate::conjugate` and through `estimate::manifold`. A state type implements
+  `conjugate::Manifold` with `type Tangent = SVector<T, N>` (or `DVector<T>`) instead of
+  `type Dim`. `estimate::manifold::Manifold` is implemented automatically and still gives
+  filters `Dim`. Calling `boxplus`/`boxminus` on a concrete type needs
+  `use estimate::conjugate::Manifold`. `GaussianMeasurement::{observe, measurement_noise}` and
+  `LinearizeMeasurement::observation_jacobian` gain `where Self: Sized`.
+
 ### Added
 
 - User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,

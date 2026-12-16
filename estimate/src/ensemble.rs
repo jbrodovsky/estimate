@@ -71,6 +71,7 @@ use crate::filter::{Estimate, Filter, Predict, Update};
 use crate::gaussian::GaussianReport;
 use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
 use crate::model::{GaussianMeasurement, SampleProcess, semidefinite_cholesky, standard_normal};
+use conjugate::Manifold as _;
 
 /// Ensemble members in a fixed-size array: no allocator needed.
 ///
@@ -234,7 +235,7 @@ where
         let slice = members.as_ref();
         let dim = slice
             .first()
-            .map(Manifold::tangent_dim)
+            .map(conjugate::Manifold::tangent_dim)
             .ok_or(FilterError::Degenerate)?;
         if slice.len() < 2 {
             return Err(FilterError::Degenerate);
@@ -772,12 +773,13 @@ mod tests {
     use crate::covariance::{Covariance, Dense};
     use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
     use crate::gaussian::Kf;
-    use crate::manifold::Manifold;
+
     use crate::manifold::so3::{Right, So3};
     use crate::model::{
         GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel,
         standard_normal,
     };
+    use conjugate::Manifold as _;
 
     /// Samples of N(mean, covariance).
     fn samples<const N: usize>(

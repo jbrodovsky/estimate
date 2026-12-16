@@ -87,6 +87,7 @@ use nalgebra::{ComplexField, DefaultAllocator};
 
 use crate::filter::{Estimate, Filter};
 use crate::manifold::Manifold;
+use conjugate::Manifold as _;
 
 /// How a fusion wrapper predicts and updates its inner filter.
 ///
@@ -1299,7 +1300,7 @@ where
     delayed_time: Time,
     output: F::State,
     delayed_output: F::State,
-    correction_gain: <F::State as Manifold>::Scalar,
+    correction_gain: <F::State as conjugate::Manifold>::Scalar,
     inputs: Ring<Pending<Time, M::Input, F::State>, D>,
     measurements: [Option<Buffered<Time, M::Measurement>>; K],
     arrivals: u64,
@@ -1409,9 +1410,9 @@ where
     /// ```
     pub fn with_correction_gain(
         mut self,
-        correction_gain: <F::State as Manifold>::Scalar,
+        correction_gain: <F::State as conjugate::Manifold>::Scalar,
     ) -> Result<Self, FilterError> {
-        let zero: <F::State as Manifold>::Scalar = nalgebra::zero();
+        let zero: <F::State as conjugate::Manifold>::Scalar = nalgebra::zero();
         let one = nalgebra::one();
         if correction_gain > zero && correction_gain <= one {
             self.correction_gain = correction_gain;
@@ -1787,7 +1788,7 @@ where
     /// assert_eq!(estimator.correction_gain(), 1.0);
     /// # Ok::<(), FilterError>(())
     /// ```
-    pub fn correction_gain(&self) -> <F::State as Manifold>::Scalar {
+    pub fn correction_gain(&self) -> <F::State as conjugate::Manifold>::Scalar {
         self.correction_gain.clone()
     }
 

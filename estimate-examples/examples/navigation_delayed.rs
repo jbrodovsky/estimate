@@ -34,11 +34,11 @@ use std::mem::size_of;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::conjugate::Manifold as _;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate, Rollback};
 use estimate::gaussian::Ekf;
-use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
 use estimate::model::GaussianProcess;
 use estimate_examples::figure::{Color, Corner, Figure};

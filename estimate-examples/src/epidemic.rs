@@ -57,7 +57,8 @@
 use core::f64::consts::PI;
 
 use estimate::FilterError;
-use estimate::manifold::{Manifold, MeanOptions, weighted_mean};
+use estimate::conjugate::Manifold as _;
+use estimate::manifold::{MeanOptions, weighted_mean};
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, Likelihood, MeasurementModel, ProcessModel, SampleProcess,
 };
@@ -171,9 +172,9 @@ impl<const N: usize> Positive<N> {
     }
 }
 
-impl<const N: usize> Manifold for Positive<N> {
+impl<const N: usize> estimate::conjugate::Manifold for Positive<N> {
     type Scalar = f64;
-    type Dim = Const<N>;
+    type Tangent = nalgebra::SVector<f64, N>;
 
     fn tangent_dim(&self) -> usize {
         N

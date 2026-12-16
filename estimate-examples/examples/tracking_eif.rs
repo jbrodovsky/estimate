@@ -18,9 +18,9 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::conjugate::Manifold as _;
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Information, InformationContribution, InformationFilter};
-use estimate::manifold::Manifold;
 use estimate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement};
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::tracking::{Radar, RangeBearing, constant_velocity};

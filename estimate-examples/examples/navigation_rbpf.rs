@@ -22,10 +22,10 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::conjugate::Manifold as _;
 use estimate::covariance::Dense;
 use estimate::filter::{Estimate, Filter, Predict, Update};
 use estimate::gaussian::Kf;
-use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel};
 use estimate::particle::{Particle, ParticleFilter, ParticleVec};
@@ -36,7 +36,7 @@ use estimate::rao_blackwell::{
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Map, Odometry, Pose, RangeFinder, Unicycle, weighted_covariance};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
-use nalgebra::{Matrix2, Matrix3, Matrix5, SMatrix, SVector, U2, U3, U5, Vector2, Vector3, Vector5};
+use nalgebra::{Matrix2, Matrix3, Matrix5, SMatrix, SVector, U2, U3, Vector2, Vector3, Vector5};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
@@ -104,10 +104,10 @@ struct BiasedPose {
     biases: Vector2<f64>,
 }
 
-impl Manifold for BiasedPose {
+impl estimate::conjugate::Manifold for BiasedPose {
     type Scalar = f64;
     // The pose's three, and the two biases.
-    type Dim = U5;
+    type Tangent = nalgebra::SVector<f64, 5>;
 
     fn tangent_dim(&self) -> usize {
         5

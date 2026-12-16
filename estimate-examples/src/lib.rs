@@ -73,6 +73,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use estimate::FilterError;
+use estimate::conjugate::Manifold as _;
 use estimate::gaussian::GaussianReport;
 use estimate::manifold::{Manifold, Tangent};
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel, StateMatrix};

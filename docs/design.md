@@ -227,6 +227,19 @@ decisions that shape the code.
     process noises $w^n$, $w^l$ are independent ($Q^{nl} = 0$); a correlated model can be
     decorrelated by the usual Gram-Schmidt step before it reaches the filter.
 
+29. **Shared manifold crate (PROTOTYPE, awaiting James).** The manifold layer moves to
+    `conjugate`, a `no_std` workspace member published on its own, so `orientate`'s
+    `Configuration` and `estimate`'s filters share one trait. `conjugate::Manifold` has
+    associated `Scalar` and `Tangent: TangentVector<Scalar>`; `TangentVector` is implemented for
+    every `OVector<T, D>`. Because the bound sits on an associated type it is implied, so code
+    generic over a manifold (orientate's `Waypoint<C>`) writes no `DefaultAllocator` bounds.
+    `estimate::manifold::Manifold` is now a blanket-implemented subtrait that adds `Dim` and
+    pins `Tangent = OVector<Scalar, Dim>`, so the filters are unchanged and `Dyn` states still
+    work. State types implement `conjugate::Manifold` (`type Tangent = Vector3<f64>` instead of
+    `type Dim = U3`). `GaussianMeasurement`'s methods carry `where Self: Sized`: without it
+    rustc's dyn-compatibility check fails to prove the subtrait's allocator bound for `Self::Z`.
+    Supersedes decision 5's placement (still built in-house).
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,
