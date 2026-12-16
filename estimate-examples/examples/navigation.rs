@@ -19,11 +19,11 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
-use estimate::conjugate::Manifold as _;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport};
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
 };

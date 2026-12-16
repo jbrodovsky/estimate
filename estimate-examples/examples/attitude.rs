@@ -20,11 +20,11 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use estimate::FilterError;
-use estimate::conjugate::Manifold as _;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport};
 use estimate::manifold::so3::{Left, Perturbation, Right, So3};
+use estimate::manifolds::Manifold as _;
 use estimate::model::{GaussianProcess, LinearizeMeasurement, LinearizeProcess};
 use estimate_examples::attitude::{Gyroscope, VectorSensor};
 use estimate_examples::figure::{Color, Figure};

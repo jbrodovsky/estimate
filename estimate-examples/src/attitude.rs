@@ -213,8 +213,8 @@ mod tests {
     use core::f64::consts::PI;
 
     use estimate::FilterError;
-    use estimate::conjugate::Manifold as _;
     use estimate::manifold::so3::{Left, Perturbation, Right, So3};
+    use estimate::manifolds::Manifold as _;
     use estimate::model::{
         GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
     };

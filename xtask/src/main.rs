@@ -23,7 +23,7 @@ use syn::{
 
 /// Library crates whose public API `doc-lint` checks: (crate name, root file under the workspace).
 const CRATES: [(&str, &str); 5] = [
-    ("conjugate", "conjugate/src/lib.rs"),
+    ("manifolds", "manifolds/src/lib.rs"),
     ("estimate", "estimate/src/lib.rs"),
     ("estimate_battery", "estimate-battery/src/lib.rs"),
     ("estimate_derive", "estimate-derive/src/lib.rs"),

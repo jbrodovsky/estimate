@@ -37,7 +37,7 @@ use crate::covariance::{Covariance, Dense, Gain};
 use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
 use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, central_difference};
-use conjugate::Manifold as _;
+use manifolds::Manifold as _;
 
 /// The report of a Gaussian measurement update.
 ///
@@ -325,7 +325,7 @@ impl<X, C> Gaussian<X, C> {
 /// first GNSS fix or a large attitude error. $c$ is $K y$ read back through $\boxminus$: the same
 /// vector unless $K y$ is past the region where $\boxminus$ undoes $\boxplus$ (over $\pi$ on
 /// $SO(3)$). There $G$ at $K y$ would be ill-conditioned, and singular for a full turn, while $c$
-/// is the shorter correction to the same posterior. $G$ is [`Manifold::reset_jacobian`](conjugate::Manifold::reset_jacobian) when the
+/// is the shorter correction to the same posterior. $G$ is [`Manifold::reset_jacobian`](manifolds::Manifold::reset_jacobian) when the
 /// state provides it, else central differences, which cost $2n + 1$ evaluations of $\boxplus$ and
 /// $\boxminus$. The [`UnscentedKalmanFilter`] has the same reset.
 ///
@@ -389,7 +389,7 @@ pub struct KalmanFilter<X, C> {
 /// # let _ = filter;
 /// # Ok::<(), FilterError>(())
 /// ```
-pub type Kf<X> = KalmanFilter<X, Dense<<X as conjugate::Manifold>::Scalar, <X as Manifold>::Dim>>;
+pub type Kf<X> = KalmanFilter<X, Dense<<X as manifolds::Manifold>::Scalar, <X as Manifold>::Dim>>;
 
 /// The extended Kalman filter on state `X`, with a dense covariance.
 ///
@@ -948,7 +948,7 @@ where
 /// $SO(3)$, the filter without it is overconfident, and a gate on the NIS can then reject good
 /// measurements. $c$ is the correction $K (z \boxminus \hat z)$ read back through $\boxminus$,
 /// which keeps $G$ well-conditioned when the correction is past $\pi$ on $SO(3)$. $G$ is
-/// [`Manifold::reset_jacobian`](conjugate::Manifold::reset_jacobian) when the state provides it, else central differences, which cost
+/// [`Manifold::reset_jacobian`](manifolds::Manifold::reset_jacobian) when the state provides it, else central differences, which cost
 /// $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
 ///
 /// # Examples
@@ -1010,7 +1010,7 @@ where
 /// assert_eq!(filter.parameters().spread(), 1.0);
 /// # Ok::<(), FilterError>(())
 /// ```
-pub type Ukf<X> = UnscentedKalmanFilter<X, Dense<<X as conjugate::Manifold>::Scalar, <X as Manifold>::Dim>>;
+pub type Ukf<X> = UnscentedKalmanFilter<X, Dense<<X as manifolds::Manifold>::Scalar, <X as Manifold>::Dim>>;
 
 impl<T, X, C> UnscentedKalmanFilter<X, C>
 where
@@ -2239,7 +2239,7 @@ where
 /// over $\pi$ on $SO(3)$, $c$ is the shorter correction to the same posterior. $G$ at $K y$ would
 /// be ill-conditioned there, and singular for a full turn, where it would collapse $P$.
 ///
-/// $G$ is [`Manifold::reset_jacobian`](conjugate::Manifold::reset_jacobian) when the state knows it, else central differences. Callers
+/// $G$ is [`Manifold::reset_jacobian`](manifolds::Manifold::reset_jacobian) when the state knows it, else central differences. Callers
 /// pass a temporary covariance and commit it only on `Ok`, so an error leaves their belief as it
 /// was.
 fn reset_covariance<T, X, C>(prior: &X, posterior: &X, covariance: &mut C) -> Result<(), FilterError>
@@ -2304,7 +2304,7 @@ mod tests {
         GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, LinearizeMeasurement, LinearizeProcess,
         MeasurementModel, ProcessModel,
     };
-    use conjugate::Manifold as _;
+    use manifolds::Manifold as _;
 
     /// A small deterministic generator (SplitMix64 + Box–Muller), so Monte Carlo tests are
     /// reproducible without a `rand` dependency.
@@ -3185,7 +3185,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     struct PoisonedReset(Vector2<f64>);
 
-    impl conjugate::Manifold for PoisonedReset {
+    impl manifolds::Manifold for PoisonedReset {
         type Scalar = f64;
         type Tangent = nalgebra::SVector<f64, 2>;
         fn tangent_dim(&self) -> usize {

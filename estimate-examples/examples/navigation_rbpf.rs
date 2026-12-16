@@ -22,11 +22,11 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
-use estimate::conjugate::Manifold as _;
 use estimate::covariance::Dense;
 use estimate::filter::{Estimate, Filter, Predict, Update};
 use estimate::gaussian::Kf;
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel};
 use estimate::particle::{Particle, ParticleFilter, ParticleVec};
 use estimate::rao_blackwell::{
@@ -104,7 +104,7 @@ struct BiasedPose {
     biases: Vector2<f64>,
 }
 
-impl estimate::conjugate::Manifold for BiasedPose {
+impl estimate::manifolds::Manifold for BiasedPose {
     type Scalar = f64;
     // The pose's three, and the two biases.
     type Tangent = nalgebra::SVector<f64, 5>;

@@ -89,8 +89,8 @@ pub mod rao_blackwell;
 /// Re-export of the linear algebra crate that appears in this crate's public API.
 pub use nalgebra;
 
-/// The manifold crate the filters are built on: implement [`conjugate::Manifold`] for a state.
-pub use conjugate;
+/// The manifold crate the filters are built on: implement [`manifolds::Manifold`] for a state.
+pub use manifolds;
 
 /// Re-export of the random number generator traits that sampling filters and models take.
 pub use rand_core;

@@ -105,7 +105,7 @@ use rand_core::Rng;
 
 use crate::FilterError;
 use crate::manifold::{Manifold, Tangent};
-use conjugate::Manifold as _;
+use manifolds::Manifold as _;
 
 /// The process (motion) model for state type `X`: names only the input type.
 ///
@@ -175,7 +175,7 @@ pub trait MeasurementModel<X> {
 /// let process_noise: StateMatrix<Vector3<f64>> = Matrix3::identity();
 /// assert_eq!(process_noise.shape(), (3, 3));
 /// ```
-pub type StateMatrix<X> = OMatrix<<X as conjugate::Manifold>::Scalar, <X as Manifold>::Dim, <X as Manifold>::Dim>;
+pub type StateMatrix<X> = OMatrix<<X as manifolds::Manifold>::Scalar, <X as Manifold>::Dim, <X as Manifold>::Dim>;
 
 /// An $m \times n$ matrix from the tangent space of `X` to that of `Z`: $H$.
 ///
@@ -189,7 +189,7 @@ pub type StateMatrix<X> = OMatrix<<X as conjugate::Manifold>::Scalar, <X as Mani
 /// assert_eq!(observation_matrix.shape(), (1, 3));
 /// ```
 pub type MeasurementMatrix<X, Z> =
-    OMatrix<<X as conjugate::Manifold>::Scalar, <Z as Manifold>::Dim, <X as Manifold>::Dim>;
+    OMatrix<<X as manifolds::Manifold>::Scalar, <Z as Manifold>::Dim, <X as Manifold>::Dim>;
 
 /// A process with additive Gaussian noise in the tangent space.
 ///
@@ -1483,7 +1483,7 @@ mod tests {
     use crate::FilterError;
     use crate::manifold::Manifold;
     use crate::manifold::so3::{Right, So3};
-    use conjugate::Manifold as _;
+    use manifolds::Manifold as _;
 
     /// A nonlinear process on $\mathbb{R}^2$: $f(x) = [x_0 + \sin(x_1) \Delta t,\ x_0 x_1]$.
     struct Nonlinear;

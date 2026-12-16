@@ -134,7 +134,7 @@ where
 /// let particles: ParticleArray<Vector1<f64>, 4> = [Particle::new(Vector1::new(0.0)); 4];
 /// assert_eq!(particles.len(), 4);
 /// ```
-pub type ParticleArray<X, const N: usize> = [Particle<X, <X as conjugate::Manifold>::Scalar>; N];
+pub type ParticleArray<X, const N: usize> = [Particle<X, <X as manifolds::Manifold>::Scalar>; N];
 
 /// Heap particle storage, sized at run time (needs the `alloc` feature).
 ///
@@ -148,7 +148,7 @@ pub type ParticleArray<X, const N: usize> = [Particle<X, <X as conjugate::Manifo
 /// assert_eq!(particles.len(), 1000);
 /// ```
 #[cfg(feature = "alloc")]
-pub type ParticleVec<X> = alloc::vec::Vec<Particle<X, <X as conjugate::Manifold>::Scalar>>;
+pub type ParticleVec<X> = alloc::vec::Vec<Particle<X, <X as manifolds::Manifold>::Scalar>>;
 
 /// How the particle filter draws a new, equally weighted set from a weighted one.
 ///

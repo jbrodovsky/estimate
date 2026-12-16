@@ -35,7 +35,7 @@
 //! assert_eq!(gain(1.0, 0.0), Err(FilterError::NotPositiveDefinite));
 //! ```
 
-use conjugate::MeanError;
+use manifolds::MeanError;
 
 /// Why a predict or update step failed.
 ///
@@ -133,7 +133,7 @@ impl From<MeanError> for FilterError {
         match error {
             MeanError::NonFinite => Self::NonFinite,
             MeanError::DimensionMismatch { expected, found } => Self::DimensionMismatch { expected, found },
-            // `MeanError::NotConverged`, and any failure `#[non_exhaustive]` lets `conjugate`
+            // `MeanError::NotConverged`, and any failure `#[non_exhaustive]` lets `manifolds`
             // add later: a mean that did not come out.
             _ => Self::NotConverged,
         }

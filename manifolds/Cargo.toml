@@ -1,5 +1,5 @@
 [package]
-name = "conjugate"
+name = "manifolds"
 description = "Manifolds and Lie groups for no_std estimation, guidance and control: boxplus, boxminus, SO(2), SO(3)."
 readme = "README.md"
 version = "0.1.0"

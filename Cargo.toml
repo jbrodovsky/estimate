@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "conjugate",
+    "manifolds",
     "estimate",
     "estimate-battery",
     "estimate-battery/firmware",

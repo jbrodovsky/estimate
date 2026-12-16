@@ -127,7 +127,7 @@ use crate::particle::{
     Particle, ParticleReport, Resampling, count_as_scalar, effective_sample_size, highest_weight,
     is_nan_or_positive_infinity, normalize, resample,
 };
-use conjugate::Manifold as _;
+use manifolds::Manifold as _;
 
 /// One particle's state: the sampled part $x^n$ and the filter over the linear part $x^l$.
 ///
@@ -276,7 +276,7 @@ where
 ///
 /// ```
 /// use estimate::FilterError;
-/// use estimate::conjugate::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::model::ProcessModel;
 /// use estimate::nalgebra::{Matrix1, U1, Vector1};
 /// use estimate::rand_core::Rng;
@@ -337,7 +337,7 @@ where
     ///
     /// ```
     /// # use estimate::FilterError;
-    /// # use estimate::conjugate::Manifold;
+    /// # use estimate::manifolds::Manifold;
     /// # use estimate::model::ProcessModel;
     /// # use estimate::nalgebra::{Matrix1, U1, Vector1};
     /// # use estimate::rand_core::Rng;
@@ -384,7 +384,7 @@ where
     ///
     /// ```
     /// # use estimate::FilterError;
-    /// # use estimate::conjugate::Manifold;
+    /// # use estimate::manifolds::Manifold;
     /// # use estimate::model::ProcessModel;
     /// # use estimate::nalgebra::{Matrix1, U1, Vector1};
     /// # use estimate::rand_core::Rng;
@@ -430,7 +430,7 @@ where
     ///
     /// ```
     /// # use estimate::FilterError;
-    /// # use estimate::conjugate::Manifold;
+    /// # use estimate::manifolds::Manifold;
     /// # use estimate::model::ProcessModel;
     /// # use estimate::nalgebra::{Matrix1, U1, Vector1};
     /// # use estimate::rand_core::Rng;
@@ -1126,7 +1126,7 @@ mod tests {
 
     use crate::model::{LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, standard_normal};
     use crate::particle::{Particle, ParticleFilter};
-    use conjugate::Manifold as _;
+    use manifolds::Manifold as _;
 
     // ---- One fixed mode: the RBPF is the KF ----
 

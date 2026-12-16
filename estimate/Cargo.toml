@@ -16,14 +16,14 @@ rust-version.workspace = true
 default = ["std"]
 # `std` implies `alloc`; `alloc` enables dynamically sized (`Dyn`) states and, later,
 # Vec-backed particle/histogram/ensemble storage.
-std = ["alloc", "conjugate/std", "nalgebra/std", "num-traits/std", "approx/std"]
-alloc = ["conjugate/alloc", "nalgebra/alloc"]
+std = ["alloc", "manifolds/std", "nalgebra/std", "num-traits/std", "approx/std"]
+alloc = ["manifolds/alloc", "nalgebra/alloc"]
 # Float math for `no_std` targets.
-libm = ["conjugate/libm", "nalgebra/libm", "num-traits/libm"]
+libm = ["manifolds/libm", "nalgebra/libm", "num-traits/libm"]
 
 [dependencies]
 nalgebra.workspace = true
-conjugate = { path = "../conjugate", version = "0.1", default-features = false }
+manifolds = { path = "../manifolds", version = "0.1", default-features = false }
 approx.workspace = true
 num-traits.workspace = true
 rand_core.workspace = true

@@ -167,7 +167,7 @@ pub fn position_sensor(standard_deviation: f64) -> Result<LinearMeasurement<f64,
 /// # Examples
 ///
 /// ```
-/// use estimate::conjugate::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate_examples::tracking::RangeBearing;
 ///
@@ -186,7 +186,7 @@ pub struct RangeBearing {
     pub bearing: So2<f64>,
 }
 
-impl estimate::conjugate::Manifold for RangeBearing {
+impl estimate::manifolds::Manifold for RangeBearing {
     type Scalar = f64;
     type Tangent = nalgebra::SVector<f64, 2>;
 

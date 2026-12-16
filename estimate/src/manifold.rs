@@ -1,13 +1,13 @@
-//! The manifold layer: states that are not vector spaces, from [`conjugate`].
+//! The manifold layer: states that are not vector spaces, from [`manifolds`].
 //!
 //! A state lives on an $n$-dimensional manifold $\mathcal{M}$; all uncertainty lives in its tangent
 //! space $\mathbb{R}^n$. The operators $\boxplus$ and $\boxminus$, `So2`, `So3`, the weighted
-//! manifold mean and the axiom checks are defined in the `no_std` crate [`conjugate`], which
+//! manifold mean and the axiom checks are defined in the `no_std` crate [`manifolds`], which
 //! `orientate` shares, and re-exported here.
 //!
-//! - A state type implements [`conjugate::Manifold`] (re-exported as `estimate::conjugate`).
+//! - A state type implements [`manifolds::Manifold`] (re-exported as `estimate::manifolds`).
 //! - Filters bound their state by [`Manifold`], defined here and implemented automatically for
-//!   every [`conjugate::Manifold`] whose tangent is an nalgebra vector. It adds the tangent
+//!   every [`manifolds::Manifold`] whose tangent is an nalgebra vector. It adds the tangent
 //!   dimension `Dim` that filters need to size covariance matrices.
 //!
 //! # Examples
@@ -17,7 +17,7 @@
 //!
 //! ```
 //! use core::f64::consts::PI;
-//! use estimate::conjugate::{self, axioms};
+//! use estimate::manifolds::{self, axioms};
 //! use estimate::manifold::Manifold;
 //! use estimate::nalgebra::{U1, Vector1};
 //!
@@ -30,7 +30,7 @@
 //!     (angle + PI).rem_euclid(2.0 * PI) - PI
 //! }
 //!
-//! impl conjugate::Manifold for Heading {
+//! impl manifolds::Manifold for Heading {
 //!     type Scalar = f64;
 //!     type Tangent = Vector1<f64>;
 //!     fn tangent_dim(&self) -> usize {
@@ -56,7 +56,7 @@
 //! }
 //!
 //! let heading = Heading(3.0);
-//! let turned = conjugate::Manifold::boxplus(&heading, &Vector1::new(0.5));
+//! let turned = manifolds::Manifold::boxplus(&heading, &Vector1::new(0.5));
 //! assert!((turned.0 - (3.5 - 2.0 * PI)).abs() < 1e-12);
 //! assert_eq!(dimension(&heading), Some(1));
 //! axioms::check(&heading, &turned, &Vector1::new(0.5), 1e-12)?;
@@ -67,13 +67,13 @@
 use nalgebra::allocator::Allocator;
 use nalgebra::{DefaultAllocator, Dim, OVector};
 
-pub use conjugate::{Jacobian, MeanError, MeanOptions, TangentVector, axioms, euclidean, so2, so3, weighted_mean};
+pub use manifolds::{Jacobian, MeanError, MeanOptions, TangentVector, axioms, euclidean, so2, so3, weighted_mean};
 
-/// A filter state: a [`conjugate::Manifold`] whose tangent is an nalgebra vector.
+/// A filter state: a [`manifolds::Manifold`] whose tangent is an nalgebra vector.
 ///
 /// It adds the tangent dimension `Dim`.
 ///
-/// Never implemented by hand: the blanket impl covers every [`conjugate::Manifold`] with
+/// Never implemented by hand: the blanket impl covers every [`manifolds::Manifold`] with
 /// `Tangent = OVector<Scalar, D>`, which is every tangent [`TangentVector`] is implemented for.
 /// Filters bound their state by it so they can name `X::Dim` when they size $P$, $K$ and $Q$.
 ///
@@ -94,7 +94,7 @@ pub use conjugate::{Jacobian, MeanError, MeanOptions, TangentVector, axioms, euc
 /// # let _: Option<U3> = None;
 /// ```
 pub trait Manifold:
-    conjugate::Manifold<Tangent = OVector<<Self as conjugate::Manifold>::Scalar, <Self as Manifold>::Dim>>
+    manifolds::Manifold<Tangent = OVector<<Self as manifolds::Manifold>::Scalar, <Self as Manifold>::Dim>>
 where
     DefaultAllocator: Allocator<<Self as Manifold>::Dim>,
 {
@@ -104,7 +104,7 @@ where
 
 impl<X, D> Manifold for X
 where
-    X: conjugate::Manifold<Tangent = OVector<<X as conjugate::Manifold>::Scalar, D>>,
+    X: manifolds::Manifold<Tangent = OVector<<X as manifolds::Manifold>::Scalar, D>>,
     D: Dim,
     DefaultAllocator: Allocator<D>,
 {
@@ -123,4 +123,4 @@ where
 /// let delta: Tangent<So2<f64>> = Vector1::new(0.25);
 /// assert_eq!(delta.nrows(), 1);
 /// ```
-pub type Tangent<X> = OVector<<X as conjugate::Manifold>::Scalar, <X as Manifold>::Dim>;
+pub type Tangent<X> = OVector<<X as manifolds::Manifold>::Scalar, <X as Manifold>::Dim>;

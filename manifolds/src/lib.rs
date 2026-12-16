@@ -35,8 +35,8 @@
 //!
 //! ```
 //! use core::f64::consts::PI;
-//! use conjugate::{Manifold, axioms};
-//! use conjugate::nalgebra::Vector1;
+//! use manifolds::{Manifold, axioms};
+//! use manifolds::nalgebra::Vector1;
 //!
 //! /// A heading θ ∈ [−π, π).
 //! #[derive(Clone, Debug)]
@@ -86,8 +86,8 @@ pub use nalgebra;
 ///
 /// ```
 /// # use core::f64::consts::PI;
-/// # use conjugate::Manifold;
-/// # use conjugate::nalgebra::Vector1;
+/// # use manifolds::Manifold;
+/// # use manifolds::nalgebra::Vector1;
 /// # #[derive(Clone, Debug)]
 /// # struct Circle(f64);
 /// # fn wrap(angle: f64) -> f64 {
@@ -106,7 +106,7 @@ pub use nalgebra;
 /// #         Vector1::new(wrap(self.0 - base.0))
 /// #     }
 /// # }
-/// use conjugate::Tangent;
+/// use manifolds::Tangent;
 ///
 /// let delta: Tangent<Circle> = Vector1::new(0.25);
 /// assert_eq!(delta.nrows(), Circle(0.0).tangent_dim());
@@ -118,8 +118,8 @@ pub type Tangent<X> = <X as Manifold>::Tangent;
 /// # Examples
 ///
 /// ```
-/// use conjugate::Jacobian;
-/// use conjugate::nalgebra::{Matrix2, Vector2};
+/// use manifolds::Jacobian;
+/// use manifolds::nalgebra::{Matrix2, Vector2};
 ///
 /// let identity: Jacobian<Vector2<f64>> = Matrix2::identity();
 /// assert_eq!(identity[(1, 1)], 1.0);
@@ -131,8 +131,8 @@ pub type Jacobian<X> = OMatrix<<X as Manifold>::Scalar, TangentDim<X>, TangentDi
 /// # Examples
 ///
 /// ```
-/// use conjugate::TangentDim;
-/// use conjugate::nalgebra::{Dim, U2, Vector2};
+/// use manifolds::TangentDim;
+/// use manifolds::nalgebra::{Dim, U2, Vector2};
 ///
 /// assert_eq!(<TangentDim<Vector2<f64>> as Dim>::try_to_usize(), Some(2));
 /// # let _: Option<U2> = None;
@@ -149,8 +149,8 @@ pub type TangentDim<X> = <<X as Manifold>::Tangent as TangentVector<<X as Manifo
 /// # Examples
 ///
 /// ```
-/// use conjugate::TangentVector;
-/// use conjugate::nalgebra::Vector2;
+/// use manifolds::TangentVector;
+/// use manifolds::nalgebra::Vector2;
 ///
 /// let mut step = Vector2::new(1.0, 0.0);
 /// step.add_scaled(&Vector2::new(0.0, 2.0), 0.5);
@@ -170,8 +170,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector3;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector3;
     ///
     /// assert_eq!(<Vector3<f32> as TangentVector<f32>>::fixed_dim(), Some(3));
     /// ```
@@ -186,8 +186,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector3;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector3;
     ///
     /// assert_eq!(TangentVector::dim(&Vector3::new(0.0, 1.0, 2.0)), 3);
     /// ```
@@ -202,8 +202,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(Vector2::new(3.0, 4.0).zeros_like(), Vector2::zeros());
     /// ```
@@ -223,8 +223,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(TangentVector::scale(&Vector2::new(1.0, 2.0), 2.0), Vector2::new(2.0, 4.0));
     /// ```
@@ -241,8 +241,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// let mut sum = Vector2::new(1.0, 1.0);
     /// sum.add_scaled(&Vector2::new(1.0, -1.0), 2.0);
@@ -263,8 +263,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(TangentVector::dot(&Vector2::new(1.0, 2.0), &Vector2::new(3.0, 4.0)), 11.0);
     /// ```
@@ -279,8 +279,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(TangentVector::norm(&Vector2::new(3.0, 4.0)), 5.0);
     /// ```
@@ -295,8 +295,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(TangentVector::amax(&Vector2::new(3.0, -4.0)), 4.0);
     /// ```
@@ -315,8 +315,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(TangentVector::distance(&Vector2::new(1.0, 1.0), &Vector2::new(4.0, 5.0)), 5.0);
     /// ```
@@ -331,8 +331,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert!(TangentVector::is_finite(&Vector2::new(1.0, 2.0)));
     /// assert!(!TangentVector::is_finite(&Vector2::new(1.0, f64::NAN)));
@@ -348,8 +348,8 @@ pub trait TangentVector<T: RealField>: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::TangentVector;
-    /// use conjugate::nalgebra::Vector2;
+    /// use manifolds::TangentVector;
+    /// use manifolds::nalgebra::Vector2;
     ///
     /// assert_eq!(Vector2::new(1.0, 2.0).components(), &[1.0, 2.0]);
     /// ```
@@ -432,8 +432,8 @@ where
 ///
 /// ```
 /// use core::f64::consts::PI;
-/// use conjugate::{Manifold, axioms};
-/// use conjugate::nalgebra::Vector1;
+/// use manifolds::{Manifold, axioms};
+/// use manifolds::nalgebra::Vector1;
 ///
 /// #[derive(Clone, Debug)]
 /// struct Circle(f64);
@@ -484,8 +484,8 @@ pub trait Manifold: Clone {
     ///
     /// ```
     /// # use core::f64::consts::PI;
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::Vector1;
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::Vector1;
     /// # #[derive(Clone, Debug)]
     /// # struct Circle(f64);
     /// # fn wrap(angle: f64) -> f64 {
@@ -526,8 +526,8 @@ pub trait Manifold: Clone {
     ///
     /// ```
     /// # use core::f64::consts::PI;
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::Vector1;
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::Vector1;
     /// # #[derive(Clone, Debug)]
     /// # struct Circle(f64);
     /// # fn wrap(angle: f64) -> f64 {
@@ -576,8 +576,8 @@ pub trait Manifold: Clone {
     ///
     /// ```
     /// # use core::f64::consts::PI;
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::Vector1;
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::Vector1;
     /// # #[derive(Clone, Debug)]
     /// # struct Circle(f64);
     /// # fn wrap(angle: f64) -> f64 {
@@ -631,8 +631,8 @@ pub trait Manifold: Clone {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::Manifold;
-    /// use conjugate::nalgebra::{Matrix2, Vector2};
+    /// use manifolds::Manifold;
+    /// use manifolds::nalgebra::{Matrix2, Vector2};
     ///
     /// let state = Vector2::new(1e12_f64, -3.0);
     /// assert_eq!(state.reset_jacobian(&Vector2::new(0.5, 0.5)), Some(Matrix2::identity()));
@@ -655,7 +655,7 @@ pub trait Manifold: Clone {
 /// # Examples
 ///
 /// ```
-/// use conjugate::MeanOptions;
+/// use manifolds::MeanOptions;
 ///
 /// let options = MeanOptions { tolerance: 1e-12, ..MeanOptions::<f64>::default() };
 /// assert_eq!(options.max_iterations, 20);
@@ -685,7 +685,7 @@ impl<T: RealField> Default for MeanOptions<T> {
 /// # Examples
 ///
 /// ```
-/// use conjugate::MeanError;
+/// use manifolds::MeanError;
 ///
 /// assert_eq!(MeanError::NotConverged.to_string(), "iteration did not converge");
 /// ```
@@ -760,8 +760,8 @@ impl core::error::Error for MeanError {}
 ///
 /// ```
 /// use core::f64::consts::PI;
-/// use conjugate::so2::So2;
-/// use conjugate::{MeanError, MeanOptions, weighted_mean};
+/// use manifolds::so2::So2;
+/// use manifolds::{MeanError, MeanOptions, weighted_mean};
 ///
 /// let headings = [So2::from_radians(PI - 0.1), So2::from_radians(-PI + 0.1)];
 /// let points = headings.iter().map(|heading| (heading, 0.5));
@@ -829,8 +829,8 @@ where
 ///
 /// ```
 /// # use core::f64::consts::PI;
-/// # use conjugate::Manifold;
-/// # use conjugate::nalgebra::Vector1;
+/// # use manifolds::Manifold;
+/// # use manifolds::nalgebra::Vector1;
 /// # #[derive(Clone, Debug)]
 /// # struct Circle(f64);
 /// # fn wrap(angle: f64) -> f64 {
@@ -849,7 +849,7 @@ where
 /// #         Vector1::new(wrap(self.0 - base.0))
 /// #     }
 /// # }
-/// use conjugate::axioms;
+/// use manifolds::axioms;
 /// use proptest::prelude::*;
 ///
 /// proptest! {
@@ -871,7 +871,7 @@ pub mod axioms {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::axioms::AxiomViolation;
+    /// use manifolds::axioms::AxiomViolation;
     ///
     /// let violation = AxiomViolation::BoxplusBoxminus { residual: 0.5, tolerance: 1e-9 };
     /// assert_eq!(violation.to_string(), "(x ⊞ δ) ⊟ x ≠ δ: residual 0.5 > tolerance 0.000000001");
@@ -939,8 +939,8 @@ pub mod axioms {
     /// # Examples
     ///
     /// ```
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::{DVector, Dyn};
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::{DVector, Dyn};
     /// # #[derive(Clone, Debug)]
     /// # struct Position(DVector<f64>);
     /// # impl Manifold for Position {
@@ -956,7 +956,7 @@ pub mod axioms {
     /// #         &self.0 - &base.0
     /// #     }
     /// # }
-    /// use conjugate::axioms::{AxiomViolation, check_tangent_dim};
+    /// use manifolds::axioms::{AxiomViolation, check_tangent_dim};
     ///
     /// let position = Position(DVector::zeros(3));
     /// assert_eq!(check_tangent_dim(&position, &DVector::zeros(3)), Ok(()));
@@ -1004,8 +1004,8 @@ pub mod axioms {
     ///
     /// ```
     /// # use core::f64::consts::PI;
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::Vector1;
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::Vector1;
     /// # #[derive(Clone, Debug)]
     /// # struct Circle(f64);
     /// # fn wrap(angle: f64) -> f64 {
@@ -1024,13 +1024,13 @@ pub mod axioms {
     /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
-    /// use conjugate::axioms::{AxiomViolation, check_boxplus_boxminus};
+    /// use manifolds::axioms::{AxiomViolation, check_boxplus_boxminus};
     ///
     /// check_boxplus_boxminus(&Circle(3.0), &Vector1::new(0.5), 1e-12)?;
     /// // ‖δ‖ = 4 > π is outside the injectivity radius: ⊟ takes the short way back.
     /// let beyond = check_boxplus_boxminus(&Circle(0.0), &Vector1::new(4.0), 1e-12);
     /// assert!(matches!(beyond, Err(AxiomViolation::BoxplusBoxminus { .. })));
-    /// # Ok::<(), conjugate::axioms::AxiomViolation<f64>>(())
+    /// # Ok::<(), manifolds::axioms::AxiomViolation<f64>>(())
     /// ```
     pub fn check_boxplus_boxminus<X: Manifold>(
         base: &X,
@@ -1074,8 +1074,8 @@ pub mod axioms {
     ///
     /// ```
     /// # use core::f64::consts::PI;
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::Vector1;
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::Vector1;
     /// # #[derive(Clone, Debug)]
     /// # struct Circle(f64);
     /// # fn wrap(angle: f64) -> f64 {
@@ -1094,11 +1094,11 @@ pub mod axioms {
     /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
-    /// use conjugate::axioms::check_boxminus_boxplus;
+    /// use manifolds::axioms::check_boxminus_boxplus;
     ///
     /// // Across ±π: y ⊟ x is the short way round, and x ⊞ (y ⊟ x) still lands on y.
     /// check_boxminus_boxplus(&Circle(3.0), &Circle(-3.0), 1e-12)?;
-    /// # Ok::<(), conjugate::axioms::AxiomViolation<f64>>(())
+    /// # Ok::<(), manifolds::axioms::AxiomViolation<f64>>(())
     /// ```
     pub fn check_boxminus_boxplus<X: Manifold>(
         base: &X,
@@ -1145,8 +1145,8 @@ pub mod axioms {
     ///
     /// ```
     /// # use core::f64::consts::PI;
-    /// # use conjugate::Manifold;
-    /// # use conjugate::nalgebra::Vector1;
+    /// # use manifolds::Manifold;
+    /// # use manifolds::nalgebra::Vector1;
     /// # #[derive(Clone, Debug)]
     /// # struct Circle(f64);
     /// # fn wrap(angle: f64) -> f64 {
@@ -1165,10 +1165,10 @@ pub mod axioms {
     /// #         Vector1::new(wrap(self.0 - base.0))
     /// #     }
     /// # }
-    /// use conjugate::axioms;
+    /// use manifolds::axioms;
     ///
     /// axioms::check(&Circle(3.0), &Circle(-3.0), &Vector1::new(0.5), 1e-12)?;
-    /// # Ok::<(), conjugate::axioms::AxiomViolation<f64>>(())
+    /// # Ok::<(), manifolds::axioms::AxiomViolation<f64>>(())
     /// ```
     pub fn check<X: Manifold>(
         base: &X,
@@ -1415,8 +1415,8 @@ pub mod axioms {
 /// # Examples
 ///
 /// ```
-/// use conjugate::{Manifold, axioms};
-/// use conjugate::nalgebra::Vector3;
+/// use manifolds::{Manifold, axioms};
+/// use manifolds::nalgebra::Vector3;
 ///
 /// let (start, end) = (Vector3::new(1.0, 2.0, 3.0), Vector3::new(4.0, 6.0, 3.0));
 /// let delta = end.boxminus(&start);
@@ -1427,7 +1427,7 @@ pub mod axioms {
 /// # #[cfg(feature = "alloc")]
 /// # {
 /// // The same impl serves a state sized at runtime.
-/// use conjugate::nalgebra::DVector;
+/// use manifolds::nalgebra::DVector;
 /// let state = DVector::from_vec(vec![1.0, 2.0]);
 /// assert_eq!(state.tangent_dim(), 2);
 /// # }
@@ -1664,9 +1664,9 @@ pub mod euclidean {
 ///
 /// ```
 /// use core::f64::consts::PI;
-/// use conjugate::so2::So2;
-/// use conjugate::{Manifold, axioms};
-/// use conjugate::nalgebra::Vector1;
+/// use manifolds::so2::So2;
+/// use manifolds::{Manifold, axioms};
+/// use manifolds::nalgebra::Vector1;
 ///
 /// let heading = So2::from_radians(3.0);
 /// let turned = heading.boxplus(&Vector1::new(0.5));
@@ -1697,8 +1697,8 @@ pub mod so2 {
     ///
     /// ```
     /// use core::f64::consts::PI;
-    /// use conjugate::Manifold;
-    /// use conjugate::so2::So2;
+    /// use manifolds::Manifold;
+    /// use manifolds::so2::So2;
     ///
     /// let (start, end) = (So2::from_radians(3.0), So2::from_radians(-3.0));
     /// // The short way round, across ±π, rather than back through 0.
@@ -1720,7 +1720,7 @@ pub mod so2 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so2::So2;
+        /// use manifolds::so2::So2;
         ///
         /// assert_eq!(So2::<f64>::identity().radians(), 0.0);
         /// ```
@@ -1752,7 +1752,7 @@ pub mod so2 {
         ///
         /// ```
         /// use core::f64::consts::PI;
-        /// use conjugate::so2::So2;
+        /// use manifolds::so2::So2;
         ///
         /// let heading = So2::from_radians(0.5 + 2.0 * PI);
         /// assert!((heading.radians() - 0.5).abs() < 1e-12);
@@ -1782,7 +1782,7 @@ pub mod so2 {
         ///
         /// ```
         /// use core::f64::consts::FRAC_PI_2;
-        /// use conjugate::so2::So2;
+        /// use manifolds::so2::So2;
         ///
         /// let heading = So2::from_degrees(90.0);
         /// assert!((heading.radians() - FRAC_PI_2).abs() < 1e-12);
@@ -1804,8 +1804,8 @@ pub mod so2 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so2::So2;
-        /// use conjugate::nalgebra::UnitComplex;
+        /// use manifolds::so2::So2;
+        /// use manifolds::nalgebra::UnitComplex;
         ///
         /// let heading = So2::from_unit_complex(UnitComplex::new(0.5_f64));
         /// assert!((heading.radians() - 0.5).abs() < 1e-12);
@@ -1828,7 +1828,7 @@ pub mod so2 {
         ///
         /// ```
         /// use core::f64::consts::PI;
-        /// use conjugate::so2::So2;
+        /// use manifolds::so2::So2;
         ///
         /// assert!((So2::from_radians(3.5).radians() - (3.5 - 2.0 * PI)).abs() < 1e-12);
         /// assert_eq!(So2::from_radians(-PI).radians(), PI);
@@ -1850,7 +1850,7 @@ pub mod so2 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so2::So2;
+        /// use manifolds::so2::So2;
         ///
         /// assert!((So2::from_degrees(270.0_f64).degrees() + 90.0).abs() < 1e-9);
         /// ```
@@ -1867,7 +1867,7 @@ pub mod so2 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so2::So2;
+        /// use manifolds::so2::So2;
         ///
         /// let quarter = So2::from_radians(core::f64::consts::FRAC_PI_2);
         /// assert!((quarter.unit_complex().sin_angle() - 1.0).abs() < 1e-12);
@@ -2025,9 +2025,9 @@ pub mod so2 {
 ///
 /// ```
 /// use core::f64::consts::FRAC_PI_2;
-/// use conjugate::so3::{Left, Right, So3};
-/// use conjugate::{Manifold, axioms};
-/// use conjugate::nalgebra::Vector3;
+/// use manifolds::so3::{Left, Right, So3};
+/// use manifolds::{Manifold, axioms};
+/// use manifolds::nalgebra::Vector3;
 ///
 /// // Yaw 90°, then a small roll about the body x axis (right) or the world x axis (left).
 /// let yaw = Vector3::new(0.0, 0.0, FRAC_PI_2);
@@ -2068,7 +2068,7 @@ pub mod so3 {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::so3::{Perturbation, Right, So3};
+    /// use manifolds::so3::{Perturbation, Right, So3};
     ///
     /// fn identity<P: Perturbation>() -> So3<f64, P> {
     ///     So3::identity()
@@ -2087,9 +2087,9 @@ pub mod so3 {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::Manifold;
-    /// use conjugate::so3::{Right, So3};
-    /// use conjugate::nalgebra::Vector3;
+    /// use manifolds::Manifold;
+    /// use manifolds::so3::{Right, So3};
+    /// use manifolds::nalgebra::Vector3;
     ///
     /// let attitude: So3<f64, Right> = So3::from_rotation_vector(&Vector3::new(0.0, 0.0, 1.0));
     /// let delta = Vector3::new(0.1, 0.0, 0.0);
@@ -2108,9 +2108,9 @@ pub mod so3 {
     /// # Examples
     ///
     /// ```
-    /// use conjugate::Manifold;
-    /// use conjugate::so3::{Left, So3};
-    /// use conjugate::nalgebra::Vector3;
+    /// use manifolds::Manifold;
+    /// use manifolds::so3::{Left, So3};
+    /// use manifolds::nalgebra::Vector3;
     ///
     /// let attitude: So3<f64, Left> = So3::from_rotation_vector(&Vector3::new(0.0, 0.0, 1.0));
     /// let delta = Vector3::new(0.1, 0.0, 0.0);
@@ -2160,9 +2160,9 @@ pub mod so3 {
     ///
     /// ```
     /// use core::f64::consts::FRAC_PI_2;
-    /// use conjugate::Manifold;
-    /// use conjugate::so3::{Right, So3};
-    /// use conjugate::nalgebra::Vector3;
+    /// use manifolds::Manifold;
+    /// use manifolds::so3::{Right, So3};
+    /// use manifolds::nalgebra::Vector3;
     ///
     /// let level: So3<f64, Right> = So3::identity();
     /// let pitched = level.boxplus(&Vector3::new(0.0, FRAC_PI_2, 0.0));
@@ -2186,7 +2186,7 @@ pub mod so3 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so3::{Right, So3};
+        /// use manifolds::so3::{Right, So3};
         ///
         /// assert_eq!(So3::<f64, Right>::identity().rotation_vector().norm(), 0.0);
         /// ```
@@ -2208,8 +2208,8 @@ pub mod so3 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so3::{Left, So3};
-        /// use conjugate::nalgebra::{UnitQuaternion, Vector3};
+        /// use manifolds::so3::{Left, So3};
+        /// use manifolds::nalgebra::{UnitQuaternion, Vector3};
         ///
         /// let quaternion = UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.0, 0.5_f64));
         /// let attitude: So3<f64, Left> = So3::from_unit_quaternion(quaternion);
@@ -2246,8 +2246,8 @@ pub mod so3 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so3::{Right, So3};
-        /// use conjugate::nalgebra::Vector3;
+        /// use manifolds::so3::{Right, So3};
+        /// use manifolds::nalgebra::Vector3;
         ///
         /// let rotation_vector = Vector3::new(0.1, -0.2, 0.3);
         /// let attitude: So3<f64, Right> = So3::from_rotation_vector(&rotation_vector);
@@ -2275,8 +2275,8 @@ pub mod so3 {
         /// # Examples
         ///
         /// ```
-        /// use conjugate::so3::{Right, So3};
-        /// use conjugate::nalgebra::Vector3;
+        /// use manifolds::so3::{Right, So3};
+        /// use manifolds::nalgebra::Vector3;
         ///
         /// let attitude: So3<f64, Right> = So3::from_axis_radians(&Vector3::z_axis(), 0.5);
         /// assert!((attitude.rotation_vector() - Vector3::new(0.0, 0.0, 0.5)).norm() < 1e-15);
@@ -2305,8 +2305,8 @@ pub mod so3 {
         ///
         /// ```
         /// use core::f64::consts::FRAC_PI_2;
-        /// use conjugate::so3::{Right, So3};
-        /// use conjugate::nalgebra::Vector3;
+        /// use manifolds::so3::{Right, So3};
+        /// use manifolds::nalgebra::Vector3;
         ///
         /// let attitude: So3<f64, Right> = So3::from_axis_degrees(&Vector3::z_axis(), 90.0);
         /// assert!((attitude.rotation_vector().z - FRAC_PI_2).abs() < 1e-12);
@@ -2332,8 +2332,8 @@ pub mod so3 {
         ///
         /// ```
         /// use core::f64::consts::PI;
-        /// use conjugate::so3::{Right, So3};
-        /// use conjugate::nalgebra::Vector3;
+        /// use manifolds::so3::{Right, So3};
+        /// use manifolds::nalgebra::Vector3;
         ///
         /// // A 3π/2 turn about z is a π/2 turn the other way.
         /// let attitude: So3<f64, Right> = So3::from_rotation_vector(&Vector3::new(0.0, 0.0, 1.5 * PI));
@@ -2354,8 +2354,8 @@ pub mod so3 {
         ///
         /// ```
         /// use core::f64::consts::FRAC_PI_2;
-        /// use conjugate::so3::{Right, So3};
-        /// use conjugate::nalgebra::Vector3;
+        /// use manifolds::so3::{Right, So3};
+        /// use manifolds::nalgebra::Vector3;
         ///
         /// let attitude: So3<f64, Right> = So3::from_rotation_vector(&Vector3::new(0.0, 0.0, FRAC_PI_2));
         /// let rotated = attitude.unit_quaternion() * Vector3::x();

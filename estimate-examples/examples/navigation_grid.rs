@@ -25,10 +25,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use estimate::FilterError;
-use estimate::conjugate::Manifold as _;
 use estimate::discrete::{HistogramArray, HistogramFilter, HistogramVec, Neighbourhood};
 use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{Likelihood, MeasurementModel, ProcessModel, TransitionDensity};
 use estimate::particle::{Particle, ParticleFilter, ParticleReport, ParticleVec, Resampling, resample};
 use estimate_examples::figure::{Color, Corner, Figure, HeatMap};

@@ -54,10 +54,10 @@ use core::borrow::Borrow;
 use core::f64::consts::PI;
 
 use estimate::FilterError;
-use estimate::conjugate::Manifold as _;
 use estimate::discrete::Neighbourhood;
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, Likelihood, LinearizeMeasurement, LinearizeProcess, MeasurementModel,
     ProcessModel, StateMatrix, TransitionDensity,
@@ -92,7 +92,7 @@ use rand_distr::{Distribution, StandardNormal, StandardUniform};
 /// # Examples
 ///
 /// ```
-/// use estimate::conjugate::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate::nalgebra::Vector2;
 /// use estimate_examples::navigation::Pose;
@@ -112,7 +112,7 @@ pub struct Pose {
     pub heading: So2<f64>,
 }
 
-impl estimate::conjugate::Manifold for Pose {
+impl estimate::manifolds::Manifold for Pose {
     type Scalar = f64;
     // Two position components and one heading component.
     type Tangent = nalgebra::SVector<f64, 3>;
@@ -352,7 +352,7 @@ impl LinearizeMeasurement<Pose> for Gnss {
 /// # Examples
 ///
 /// ```
-/// use estimate::conjugate::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate::model::GaussianMeasurement;
 /// use estimate::nalgebra::Vector2;
@@ -504,7 +504,7 @@ impl Weave {
 /// # Examples
 ///
 /// ```
-/// use estimate::conjugate::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate_examples::navigation::RangeBearing;
 ///
@@ -521,7 +521,7 @@ pub struct RangeBearing {
     pub bearing: So2<f64>,
 }
 
-impl estimate::conjugate::Manifold for RangeBearing {
+impl estimate::manifolds::Manifold for RangeBearing {
     type Scalar = f64;
     // One range component and one bearing component.
     type Tangent = nalgebra::SVector<f64, 2>;
@@ -2140,9 +2140,9 @@ impl<const BEAMS: usize> Likelihood<usize> for GridRangeFinder<BEAMS> {
 mod tests {
     use core::f64::consts::PI;
 
-    use estimate::conjugate::Manifold as _;
     use estimate::manifold::axioms;
     use estimate::manifold::so2::So2;
+    use estimate::manifolds::Manifold as _;
     use estimate::model::{GaussianProcess, LinearizeProcess, ProcessModel, TransitionDensity};
     use nalgebra::{Matrix3, Vector2, Vector3};
     use proptest::prelude::*;
