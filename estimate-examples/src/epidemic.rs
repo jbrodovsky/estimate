@@ -57,7 +57,8 @@
 use core::f64::consts::PI;
 
 use estimate::FilterError;
-use estimate::manifold::{Manifold, MeanOptions, weighted_mean};
+use estimate::manifold::{MeanOptions, weighted_mean};
+use estimate::manifolds::Manifold as _;
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, Likelihood, MeasurementModel, ProcessModel, SampleProcess,
 };
@@ -89,7 +90,7 @@ const DAY: f64 = 1.0;
 ///
 /// ```
 /// use estimate::FilterError;
-/// use estimate::manifold::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate_examples::epidemic::Positive;
 /// use nalgebra::Vector2;
 ///
@@ -171,9 +172,9 @@ impl<const N: usize> Positive<N> {
     }
 }
 
-impl<const N: usize> Manifold for Positive<N> {
+impl<const N: usize> estimate::manifolds::Manifold for Positive<N> {
     type Scalar = f64;
-    type Dim = Const<N>;
+    type Tangent = nalgebra::SVector<f64, N>;
 
     fn tangent_dim(&self) -> usize {
         N

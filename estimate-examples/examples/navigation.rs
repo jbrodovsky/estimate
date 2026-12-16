@@ -22,8 +22,8 @@ use estimate::FilterError;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport};
-use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
 };

@@ -57,14 +57,15 @@ use estimate::FilterError;
 use estimate::discrete::Neighbourhood;
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, Likelihood, LinearizeMeasurement, LinearizeProcess, MeasurementModel,
     ProcessModel, StateMatrix, TransitionDensity,
 };
 use nalgebra::allocator::Allocator;
 use nalgebra::{
-    DefaultAllocator, Matrix1, Matrix1x3, Matrix2, Matrix2x3, Matrix3, Matrix3x2, OMatrix, SVector, U2, U3, Vector1,
-    Vector2, Vector3,
+    DefaultAllocator, Matrix1, Matrix1x3, Matrix2, Matrix2x3, Matrix3, Matrix3x2, OMatrix, SVector, Vector1, Vector2,
+    Vector3,
 };
 use num_traits::ToPrimitive;
 use rand::Rng;
@@ -91,7 +92,7 @@ use rand_distr::{Distribution, StandardNormal, StandardUniform};
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate::nalgebra::Vector2;
 /// use estimate_examples::navigation::Pose;
@@ -111,10 +112,10 @@ pub struct Pose {
     pub heading: So2<f64>,
 }
 
-impl Manifold for Pose {
+impl estimate::manifolds::Manifold for Pose {
     type Scalar = f64;
     // Two position components and one heading component.
-    type Dim = U3;
+    type Tangent = nalgebra::SVector<f64, 3>;
 
     fn tangent_dim(&self) -> usize {
         3
@@ -351,7 +352,7 @@ impl LinearizeMeasurement<Pose> for Gnss {
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate::model::GaussianMeasurement;
 /// use estimate::nalgebra::Vector2;
@@ -503,7 +504,7 @@ impl Weave {
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate_examples::navigation::RangeBearing;
 ///
@@ -520,10 +521,10 @@ pub struct RangeBearing {
     pub bearing: So2<f64>,
 }
 
-impl Manifold for RangeBearing {
+impl estimate::manifolds::Manifold for RangeBearing {
     type Scalar = f64;
     // One range component and one bearing component.
-    type Dim = U2;
+    type Tangent = nalgebra::SVector<f64, 2>;
 
     fn tangent_dim(&self) -> usize {
         2
@@ -2139,8 +2140,9 @@ impl<const BEAMS: usize> Likelihood<usize> for GridRangeFinder<BEAMS> {
 mod tests {
     use core::f64::consts::PI;
 
+    use estimate::manifold::axioms;
     use estimate::manifold::so2::So2;
-    use estimate::manifold::{Manifold, axioms};
+    use estimate::manifolds::Manifold as _;
     use estimate::model::{GaussianProcess, LinearizeProcess, ProcessModel, TransitionDensity};
     use nalgebra::{Matrix3, Vector2, Vector3};
     use proptest::prelude::*;

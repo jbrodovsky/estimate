@@ -47,7 +47,6 @@
 //! ```
 
 use estimate::FilterError;
-use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
 use estimate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement, MeasurementModel};
 use nalgebra::{Matrix2, Matrix2x4, Matrix4, SMatrix, U0, U2, U4, Vector2, Vector4};
@@ -168,7 +167,7 @@ pub fn position_sensor(standard_deviation: f64) -> Result<LinearMeasurement<f64,
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::manifolds::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate_examples::tracking::RangeBearing;
 ///
@@ -187,9 +186,9 @@ pub struct RangeBearing {
     pub bearing: So2<f64>,
 }
 
-impl Manifold for RangeBearing {
+impl estimate::manifolds::Manifold for RangeBearing {
     type Scalar = f64;
-    type Dim = U2;
+    type Tangent = nalgebra::SVector<f64, 2>;
 
     fn tangent_dim(&self) -> usize {
         2

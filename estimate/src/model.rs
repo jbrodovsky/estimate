@@ -105,6 +105,7 @@ use rand_core::Rng;
 
 use crate::FilterError;
 use crate::manifold::{Manifold, Tangent};
+use manifolds::Manifold as _;
 
 /// The process (motion) model for state type `X`: names only the input type.
 ///
@@ -174,7 +175,7 @@ pub trait MeasurementModel<X> {
 /// let process_noise: StateMatrix<Vector3<f64>> = Matrix3::identity();
 /// assert_eq!(process_noise.shape(), (3, 3));
 /// ```
-pub type StateMatrix<X> = OMatrix<<X as Manifold>::Scalar, <X as Manifold>::Dim, <X as Manifold>::Dim>;
+pub type StateMatrix<X> = OMatrix<<X as manifolds::Manifold>::Scalar, <X as Manifold>::Dim, <X as Manifold>::Dim>;
 
 /// An $m \times n$ matrix from the tangent space of `X` to that of `Z`: $H$.
 ///
@@ -187,7 +188,8 @@ pub type StateMatrix<X> = OMatrix<<X as Manifold>::Scalar, <X as Manifold>::Dim,
 /// let observation_matrix: MeasurementMatrix<Vector3<f64>, Vector1<f64>> = Matrix1x3::new(1.0, 0.0, 0.0);
 /// assert_eq!(observation_matrix.shape(), (1, 3));
 /// ```
-pub type MeasurementMatrix<X, Z> = OMatrix<<X as Manifold>::Scalar, <Z as Manifold>::Dim, <X as Manifold>::Dim>;
+pub type MeasurementMatrix<X, Z> =
+    OMatrix<<X as manifolds::Manifold>::Scalar, <Z as Manifold>::Dim, <X as Manifold>::Dim>;
 
 /// A process with additive Gaussian noise in the tangent space.
 ///
@@ -368,7 +370,9 @@ where
     /// # }
     /// assert_eq!(Position.observe(&Vector2::new(3.0, -1.0)), Vector1::new(3.0));
     /// ```
-    fn observe(&self, state: &X) -> Self::Z;
+    fn observe(&self, state: &X) -> Self::Z
+    where
+        Self: Sized;
 
     /// The measurement noise covariance $R(x)$ in the tangent space at $h(x)$.
     ///
@@ -399,7 +403,9 @@ where
     /// # }
     /// assert_eq!(Position.measurement_noise(&Vector2::zeros()), Matrix1::new(0.25));
     /// ```
-    fn measurement_noise(&self, state: &X) -> StateMatrix<Self::Z>;
+    fn measurement_noise(&self, state: &X) -> StateMatrix<Self::Z>
+    where
+        Self: Sized;
 }
 
 /// A [`GaussianProcess`] that can be linearized: provides the Jacobian $F$.
@@ -617,7 +623,10 @@ where
     /// assert!((observation_matrix - Matrix1x2::new(3.0, 2.0)).norm() < 1e-9);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn observation_jacobian(&self, state: &X) -> Result<MeasurementMatrix<X, Self::Z>, FilterError> {
+    fn observation_jacobian(&self, state: &X) -> Result<MeasurementMatrix<X, Self::Z>, FilterError>
+    where
+        Self: Sized,
+    {
         central_difference(state, |state| self.observe(state))
     }
 }
@@ -1474,6 +1483,7 @@ mod tests {
     use crate::FilterError;
     use crate::manifold::Manifold;
     use crate::manifold::so3::{Right, So3};
+    use manifolds::Manifold as _;
 
     /// A nonlinear process on $\mathbb{R}^2$: $f(x) = [x_0 + \sin(x_1) \Delta t,\ x_0 x_1]$.
     struct Nonlinear;

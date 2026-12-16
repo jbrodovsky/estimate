@@ -1,0 +1,34 @@
+[package]
+name = "manifolds"
+description = "Manifolds and Lie groups for no_std estimation, guidance and control: boxplus, boxminus, SO(2), SO(3)."
+readme = "README.md"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+categories = ["science::robotics", "mathematics", "no-std", "embedded"]
+keywords = ["manifold", "lie-group", "so3", "quaternion", "no-std"]
+rust-version.workspace = true
+
+[features]
+default = ["std"]
+std = ["alloc", "nalgebra/std"]
+# `alloc` enables dynamically sized (`Dyn`) tangent spaces.
+alloc = ["nalgebra/alloc"]
+# Float math for `no_std` targets.
+libm = ["nalgebra/libm"]
+
+[dependencies]
+nalgebra.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+nalgebra = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--html-in-header", "katex-header.html"]

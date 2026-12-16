@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use estimate::FilterError;
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Information, InformationContribution, InformationFilter};
-use estimate::manifold::Manifold;
+use estimate::manifolds::Manifold as _;
 use estimate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement};
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::tracking::{Radar, RangeBearing, constant_velocity};

@@ -22,7 +22,7 @@ use estimate::FilterError;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport, Ukf};
-use estimate::manifold::Manifold;
+use estimate::manifolds::Manifold as _;
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Landmark, Odometry, Pose, RangeBearing, Unicycle, Weave};
 use estimate_examples::{Consistency, Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};

@@ -35,7 +35,7 @@
 //! assert_eq!(gain(1.0, 0.0), Err(FilterError::NotPositiveDefinite));
 //! ```
 
-use crate::manifold::MeanError;
+use manifolds::MeanError;
 
 /// Why a predict or update step failed.
 ///
@@ -131,9 +131,11 @@ impl core::error::Error for FilterError {}
 impl From<MeanError> for FilterError {
     fn from(error: MeanError) -> Self {
         match error {
-            MeanError::NotConverged => Self::NotConverged,
             MeanError::NonFinite => Self::NonFinite,
             MeanError::DimensionMismatch { expected, found } => Self::DimensionMismatch { expected, found },
+            // `MeanError::NotConverged`, and any failure `#[non_exhaustive]` lets `manifolds`
+            // add later: a mean that did not come out.
+            _ => Self::NotConverged,
         }
     }
 }

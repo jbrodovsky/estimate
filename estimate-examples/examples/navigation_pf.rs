@@ -24,8 +24,8 @@ use std::path::PathBuf;
 
 use estimate::FilterError;
 use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
-use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
+use estimate::manifolds::Manifold as _;
 use estimate::particle::{Particle, ParticleFilter, ParticleReport, ParticleVec, Resampling, resample};
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Map, Odometry, Pose, RangeFinder, Unicycle, weighted_covariance};
