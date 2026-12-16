@@ -705,7 +705,11 @@ where
 {
     let start = members.first().ok_or(FilterError::Degenerate)?;
     let weight = T::one() / count_as_scalar(members.len())?;
-    weighted_mean(start, &members.iter().map(|member| (member, weight.clone())), options)
+    Ok(weighted_mean(
+        start,
+        &members.iter().map(|member| (member, weight.clone())),
+        options,
+    )?)
 }
 
 /// $1 / (N - 1)$.
