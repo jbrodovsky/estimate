@@ -167,7 +167,7 @@ pub fn position_sensor(standard_deviation: f64) -> Result<LinearMeasurement<f64,
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::conjugate::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate_examples::tracking::RangeBearing;
 ///

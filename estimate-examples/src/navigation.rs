@@ -92,7 +92,7 @@ use rand_distr::{Distribution, StandardNormal, StandardUniform};
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::conjugate::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate::nalgebra::Vector2;
 /// use estimate_examples::navigation::Pose;
@@ -352,7 +352,7 @@ impl LinearizeMeasurement<Pose> for Gnss {
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::conjugate::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate::model::GaussianMeasurement;
 /// use estimate::nalgebra::Vector2;
@@ -504,7 +504,7 @@ impl Weave {
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::Manifold;
+/// use estimate::conjugate::Manifold;
 /// use estimate::manifold::so2::So2;
 /// use estimate_examples::navigation::RangeBearing;
 ///

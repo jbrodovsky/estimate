@@ -90,7 +90,7 @@ const DAY: f64 = 1.0;
 ///
 /// ```
 /// use estimate::FilterError;
-/// use estimate::manifold::Manifold;
+/// use estimate::conjugate::Manifold;
 /// use estimate_examples::epidemic::Positive;
 /// use nalgebra::Vector2;
 ///
