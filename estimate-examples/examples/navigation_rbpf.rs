@@ -10,6 +10,35 @@
 //! the full 5-dimensional state $(p, \theta, s, b)$, with the same number of particles, is the
 //! baseline. See `docs/examples/navigation.md`.
 //!
+//! # The models
+//!
+//! The two models are defined in this file. Each is declared twice, once per state type, because
+//! the two filters hold the state differently: the RBPF as a sampled pose with a Kalman filter
+//! over the biases, `(Pose, Vector2<f64>)`, and the bootstrap filter as one `BiasedPose`.
+//!
+//! | Model | What it is | For the RBPF | For the bootstrap filter |
+//! |---|---|---|---|
+//! | `BiasedOdometry` | the `Unicycle` with a scale factor and a gyro bias | `ProcessModel<(Pose, Vector2<f64>)>`, `ConditionallyLinearProcess` (`nonlinear_step`, `couple`, `linear_step`) | `ProcessModel<BiasedPose>`, `GaussianProcess` (`transition`, `process_noise`), sampled through the blanket `SampleProcess` |
+//! | `MapMatching` | the `RangeFinder` without clutter, $z = \hat r(x^n) + e$ | `MeasurementModel<(Pose, Vector2<f64>)>`, `ConditionallyLinearMeasurement` (`linear_observation`) | `MeasurementModel<BiasedPose>`, `GaussianMeasurement` (`observe`, `measurement_noise`), whose density is the blanket `Likelihood` |
+//! | `BiasedPose` | the full state $(p, \theta, s, b)$ | used for scoring only | `Manifold` (`boxplus`, `boxminus`) |
+//!
+//! `Pose`, `Unicycle` and `RangeFinder` come from `estimate-examples/src/navigation.rs`.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `BiasedPose`, `BiasedOdometry`, `MapMatching` | the state and the two models, with every trait impl |
+//! | `models`, `bias_prior` | build the models and the prior over the biases from the constants below |
+//! | `Drive` | the simulated robot: `Drive::epoch` moves the truth, reads the biased odometry and takes a scan |
+//! | `Filters` | the two filters: `new` draws their particles, `step` is the predict/update recursion |
+//! | `rbpf_moments`, `bootstrap_moments` | each filter's estimate and bias covariance |
+//! | `Scores`, `Epoch`, `Spread` | the record over the runs, and the spread of the estimates across runs |
+//! | `Experiment::drive` | one Monte Carlo run: simulate, filter, record |
+//! | `main`, `report`, `check` | run every drive, print the tables, draw the figures and check the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example navigation_rbpf`. It prints the harness
 //! summary for both filters over the biases, then the final bias estimates (their error and their
 //! spread over the runs) and the pose errors. It writes one CSV per run under
@@ -104,6 +133,8 @@ struct BiasedPose {
     biases: Vector2<f64>,
 }
 
+// The bootstrap filter needs the full state as one manifold: ⊞ adds the sampled noise to a
+// particle, and ⊟ gives the weighted mean and covariance. Each part delegates to its own impl.
 impl Manifold for BiasedPose {
     type Scalar = f64;
     // The pose's three, and the two biases.
@@ -153,9 +184,16 @@ struct BiasedOdometry {
     bias_drift: Matrix2<f64>,
 }
 
+// Layer 1 for the RBPF, what the model is: a process on a pair, the sampled part and the linear
+// part, driven by an odometry reading.
 impl ProcessModel<(Pose, Vector2<f64>)> for BiasedOdometry {
     type Input = Odometry;
 }
+
+// Layer 2 for the RBPF. `predict` calls the three methods in turn for every particle:
+// `nonlinear_step` for fⁿ, Aⁿ and Qⁿ, from which it samples the pose's increment; `couple` to
+// apply the increment; and `linear_step` for the time update of that particle's Kalman filter.
+// Between them the filter uses the sampled increment as a measurement of the biases.
 
 /// For the RBPF: given the pose, the step is linear in the biases.
 impl ConditionallyLinearProcess<Pose, f64, U2> for BiasedOdometry {
@@ -200,9 +238,13 @@ impl ConditionallyLinearProcess<Pose, f64, U2> for BiasedOdometry {
     }
 }
 
+// Layer 1 for the bootstrap filter: the same model, declared for the full state.
 impl ProcessModel<BiasedPose> for BiasedOdometry {
     type Input = Odometry;
 }
+
+// Layer 2 for the bootstrap filter: f and Q. Its `predict` draws one sample per particle from
+// them, through the blanket `SampleProcess`.
 
 /// For the bootstrap filter: the same step on the full state, sampled through `SampleProcess`.
 impl GaussianProcess<BiasedPose> for BiasedOdometry {
@@ -250,9 +292,13 @@ impl MapMatching {
     }
 }
 
+// Layer 1 for the RBPF: a sensor on the pair, whose reading is one range per beam.
 impl MeasurementModel<(Pose, Vector2<f64>)> for MapMatching {
     type Z = SVector<f64, BEAMS>;
 }
+
+// Layer 2 for the RBPF. `update` calls this for every particle: z = h(xⁿ) + C xˡ + e, returned as
+// the offset h, the matrix C and the noise R.
 
 /// For the RBPF: $h(x^n) = \hat r(x^n)$, $C = 0$.
 impl ConditionallyLinearMeasurement<Pose, f64, U2> for MapMatching {
@@ -265,9 +311,13 @@ impl ConditionallyLinearMeasurement<Pose, f64, U2> for MapMatching {
     }
 }
 
+// Layer 1 for the bootstrap filter: the same sensor, declared for the full state.
 impl MeasurementModel<BiasedPose> for MapMatching {
     type Z = SVector<f64, BEAMS>;
 }
+
+// Layer 2 for the bootstrap filter: h and R. Its `update` weights each particle by the Gaussian
+// density they define, through the blanket `Likelihood`.
 
 /// For the bootstrap filter: the same Gaussian, whose density is its `Likelihood`.
 impl GaussianMeasurement<BiasedPose> for MapMatching {
@@ -300,50 +350,52 @@ struct Models {
     map_matching: MapMatching,
 }
 
-impl Models {
-    /// The scenario's models.
-    fn new() -> Self {
-        // --8<-- [start:models]
-        let (slip_position, slip_heading) = SLIP_RATE;
-        let unicycle = Unicycle {
-            time_step: TIME_STEP,
-            speed_deviation: SPEED_DEVIATION,
-            turn_rate_deviation: TURN_RATE_DEVIATION,
-            slip: Matrix3::from_diagonal(&Vector3::new(
-                slip_position.powi(2),
-                slip_position.powi(2),
-                slip_heading.powi(2),
-            )) * TIME_STEP,
-        };
-        let (scale_drift, gyro_bias_drift) = BIAS_DRIFT_RATE;
-        let odometry = BiasedOdometry {
-            unicycle,
-            bias_drift: Matrix2::from_diagonal(&Vector2::new(
-                scale_drift.powi(2),
-                gyro_bias_drift.to_radians().powi(2),
-            )) * TIME_STEP,
-        };
-        let map_matching = MapMatching {
-            range_finder: RangeFinder {
-                map: Map::localization_room(),
-                beam_angles: RangeFinder::<BEAMS>::evenly_spaced(),
-                max_range: MAX_RANGE,
-                hit_deviation: HIT_DEVIATION,
-                hit_weight: 1.0,
-            },
-        };
-        // --8<-- [end:models]
-        Self {
-            odometry,
-            truth_motion: Unicycle {
-                speed_deviation: 0.0,
-                turn_rate_deviation: 0.0,
-                ..unicycle
-            },
-            map_matching,
-        }
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// Both models wrap a shared one: `BiasedOdometry` holds the `Unicycle`, and `MapMatching` holds
+/// the `RangeFinder`. Their trait impls call the shared models' methods.
+fn models() -> Models {
+    let (slip_position, slip_heading) = SLIP_RATE;
+    let unicycle = Unicycle {
+        time_step: TIME_STEP,
+        speed_deviation: SPEED_DEVIATION,
+        turn_rate_deviation: TURN_RATE_DEVIATION,
+        slip: Matrix3::from_diagonal(&Vector3::new(
+            slip_position.powi(2),
+            slip_position.powi(2),
+            slip_heading.powi(2),
+        )) * TIME_STEP,
+    };
+    let (scale_drift, gyro_bias_drift) = BIAS_DRIFT_RATE;
+    let odometry = BiasedOdometry {
+        unicycle,
+        // Qˡ: the random walk the filters allow the biases, over one step.
+        bias_drift: Matrix2::from_diagonal(&Vector2::new(scale_drift.powi(2), gyro_bias_drift.to_radians().powi(2)))
+            * TIME_STEP,
+    };
+    let map_matching = MapMatching {
+        range_finder: RangeFinder {
+            map: Map::localization_room(),
+            beam_angles: RangeFinder::<BEAMS>::evenly_spaced(),
+            max_range: MAX_RANGE,
+            hit_deviation: HIT_DEVIATION,
+            // Every reading is a hit, so the scan is Gaussian.
+            hit_weight: 1.0,
+        },
+    };
+    Models {
+        odometry,
+        // The truth moves with the commanded input, without the reading noise or the biases.
+        truth_motion: Unicycle {
+            speed_deviation: 0.0,
+            turn_rate_deviation: 0.0,
+            ..unicycle
+        },
+        map_matching,
     }
 }
+// --8<-- [end:models]
 
 /// The loop's commanded input: constant speed and turn rate.
 const fn command() -> Odometry {
@@ -370,6 +422,118 @@ fn bias_prior() -> (Vector2<f64>, Matrix2<f64>) {
 /// A standard normal draw.
 fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
     StandardNormal.sample(rng)
+}
+
+/// Where every run starts: on the loop's west side, heading south.
+fn start() -> Pose {
+    Pose {
+        position: Vector2::new(LOOP_CENTRE.0 - LOOP_RADIUS, LOOP_CENTRE.1),
+        heading: So2::from_degrees(-90.0),
+    }
+}
+
+/// The simulated robot: the truth, which the filters never see.
+#[derive(Clone, Copy, Debug)]
+struct Drive {
+    /// The true pose.
+    truth: Pose,
+    /// Seconds since the start.
+    time: f64,
+}
+
+impl Drive {
+    /// Moves the robot one step round the loop, reads its biased odometry and takes a scan.
+    fn epoch(
+        &mut self,
+        models: &Models,
+        simulator: &mut Simulator,
+        rng: &mut StdRng,
+    ) -> Result<(Odometry, SVector<f64, BEAMS>), FilterError> {
+        let truth_biases = true_biases();
+        self.truth = simulator.advance(&models.truth_motion, &self.truth, &command())?;
+        self.time += TIME_STEP;
+        // --8<-- [start:readings]
+        // The wheels read the speed short by s; the gyro adds b.
+        let reading = Odometry {
+            speed: SPEED_DEVIATION.mul_add(simulator.standard_normal(), command().speed / truth_biases.x),
+            turn_rate: TURN_RATE_DEVIATION.mul_add(simulator.standard_normal(), command().turn_rate + truth_biases.y),
+        };
+        // --8<-- [end:readings]
+        let scan = models.map_matching.range_finder.scan(&self.truth, rng);
+        Ok((reading, scan))
+    }
+}
+
+/// The two filters that follow one drive.
+struct Filters {
+    /// Poses sampled, biases filtered per particle.
+    rbpf: Rbpf,
+    /// The baseline: poses and biases sampled together.
+    bootstrap: Bootstrap,
+}
+
+impl Filters {
+    // --8<-- [start:filters]
+    /// Draws both filters' particles around the known start.
+    ///
+    /// Both filters start from the same poses. An RBPF particle carries the prior over the biases
+    /// whole, as its Kalman filter. A bootstrap particle carries one draw from that prior.
+    fn new(start: &Pose, rng: &mut StdRng) -> Result<Self, FilterError> {
+        let (position_deviation, heading_deviation) = PRIOR_POSE_DEVIATION;
+        let (bias_mean, bias_covariance) = bias_prior();
+        // The prior covariance is diagonal, so its square root is elementwise.
+        let bias_root = bias_covariance.map(f64::sqrt);
+        let mut conditionals = Vec::with_capacity(PARTICLES);
+        let mut augmented: ParticleVec<BiasedPose> = Vec::with_capacity(PARTICLES);
+        for _ in 0..PARTICLES {
+            let pose = start.boxplus(&Vector3::new(
+                position_deviation * standard_normal(rng),
+                position_deviation * standard_normal(rng),
+                heading_deviation.to_radians() * standard_normal(rng),
+            ));
+            let bias_filter = BiasFilter::new(bias_mean, Dense::new(bias_covariance)?)?;
+            conditionals.push(Particle {
+                state: Conditional {
+                    nonlinear: pose,
+                    linear: bias_filter,
+                },
+                log_weight: 0.0,
+            });
+            let biases = bias_mean + bias_root * Vector2::new(standard_normal(rng), standard_normal(rng));
+            augmented.push(Particle::new(BiasedPose { pose, biases }));
+        }
+        Ok(Self {
+            rbpf: RaoBlackwellizedParticleFilter::new(conditionals, StdRng::seed_from_u64(rng.next_u64()))?,
+            bootstrap: ParticleFilter::new(augmented, StdRng::seed_from_u64(rng.next_u64()))?,
+        })
+    }
+    // --8<-- [end:filters]
+
+    // --8<-- [start:updates]
+    /// One epoch of the recursion for each filter, timed for the runtime column. The calls are the
+    /// same; what differs is which of the models' impls each filter uses.
+    fn step(
+        &mut self,
+        models: &Models,
+        reading: &Odometry,
+        scan: &SVector<f64, BEAMS>,
+        scores: (&mut Scores, &mut Scores),
+    ) -> Result<(), FilterError> {
+        let (rbpf, bootstrap) = (&mut self.rbpf, &mut self.bootstrap);
+        let (rbpf_scores, bootstrap_scores) = scores;
+        rbpf_scores.time(|| {
+            // Samples each pose, and learns the biases from the pose's sampled step.
+            rbpf.predict(&models.odometry, reading)?;
+            // Reweights the particles. With C = 0 the bias filters are left as they are.
+            rbpf.update(&models.map_matching, scan)
+        })?;
+        bootstrap_scores.time(|| {
+            bootstrap.predict(&models.odometry, reading)?;
+            bootstrap.update(&models.map_matching, scan)
+        })?;
+        Ok(())
+    }
+    // --8<-- [end:updates]
 }
 
 /// The RBPF's estimate, and the covariance of its biases.
@@ -479,106 +643,66 @@ impl Scores {
 }
 
 impl Experiment {
-    /// Runs both filters on one simulated drive.
+    /// One Monte Carlo run: simulates a drive, follows it with both filters, and writes the run's
+    /// CSV.
     fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let Models {
-            odometry,
-            truth_motion,
-            map_matching,
-        } = self.models.clone();
-        let start = Pose {
-            position: Vector2::new(LOOP_CENTRE.0 - LOOP_RADIUS, LOOP_CENTRE.1),
-            heading: So2::from_degrees(-90.0),
+        let models = self.models.clone();
+        let mut drive = Drive {
+            truth: start(),
+            time: 0.0,
         };
-        let (position_deviation, heading_deviation) = PRIOR_POSE_DEVIATION;
-        let (bias_mean, bias_covariance) = bias_prior();
-        let bias_root = bias_covariance.map(f64::sqrt);
-        // --8<-- [start:filters]
-        // Both filters start from the same poses; the bootstrap particles also draw their biases.
-        let mut conditionals = Vec::with_capacity(PARTICLES);
-        let mut augmented: ParticleVec<BiasedPose> = Vec::with_capacity(PARTICLES);
-        for _ in 0..PARTICLES {
-            let pose = start.boxplus(&Vector3::new(
-                position_deviation * standard_normal(&mut self.rng),
-                position_deviation * standard_normal(&mut self.rng),
-                heading_deviation.to_radians() * standard_normal(&mut self.rng),
-            ));
-            let bias_filter = BiasFilter::new(bias_mean, Dense::new(bias_covariance)?)?;
-            conditionals.push(Particle {
-                state: Conditional {
-                    nonlinear: pose,
-                    linear: bias_filter,
-                },
-                log_weight: 0.0,
-            });
-            let biases =
-                bias_mean + bias_root * Vector2::new(standard_normal(&mut self.rng), standard_normal(&mut self.rng));
-            augmented.push(Particle::new(BiasedPose { pose, biases }));
-        }
-        let mut rbpf: Rbpf =
-            RaoBlackwellizedParticleFilter::new(conditionals, StdRng::seed_from_u64(self.rng.next_u64()))?;
-        let mut bootstrap: Bootstrap = ParticleFilter::new(augmented, StdRng::seed_from_u64(self.rng.next_u64()))?;
-        // --8<-- [end:filters]
-
-        let truth_biases = true_biases();
-        let mut truth = start;
+        let mut filters = Filters::new(&start(), &mut self.rng)?;
         let mut csv = Csv::create("navigation_rbpf", &format!("run-{run}.csv"), &COLUMNS)?;
         let mut epochs = Vec::with_capacity(self.steps);
-        let mut time = 0.0;
         for step in 0..self.steps {
-            truth = self.simulator.advance(&truth_motion, &truth, &command())?;
-            time += TIME_STEP;
-            // --8<-- [start:readings]
-            // The wheels read the speed short by s; the gyro adds b.
-            let reading = Odometry {
-                speed: SPEED_DEVIATION.mul_add(self.simulator.standard_normal(), command().speed / truth_biases.x),
-                turn_rate: TURN_RATE_DEVIATION
-                    .mul_add(self.simulator.standard_normal(), command().turn_rate + truth_biases.y),
-            };
-            // --8<-- [end:readings]
-            let scan = map_matching.range_finder.scan(&truth, &mut self.rng);
-            // --8<-- [start:updates]
-            self.rbpf.time(|| {
-                rbpf.predict(&odometry, &reading)?;
-                rbpf.update(&map_matching, &scan)
-            })?;
-            self.bootstrap.time(|| {
-                bootstrap.predict(&odometry, &reading)?;
-                bootstrap.update(&map_matching, &scan)
-            })?;
-            // --8<-- [end:updates]
-            let full_truth = BiasedPose {
-                pose: truth,
-                biases: truth_biases,
-            };
-            let (rbpf_estimate, rbpf_covariance) = rbpf_moments(&rbpf)?;
-            let (bootstrap_estimate, bootstrap_covariance) = bootstrap_moments(&bootstrap)?;
-            self.rbpf.record(&rbpf_estimate, &rbpf_covariance, &full_truth, step)?;
-            self.bootstrap
-                .record(&bootstrap_estimate, &bootstrap_covariance, &full_truth, step)?;
-            csv.row(&[
-                time,
-                truth.position.x,
-                truth.position.y,
-                truth.heading.radians(),
-                rbpf_estimate.biases.x,
-                rbpf_estimate.biases.y,
-                rbpf_covariance.m11.sqrt(),
-                rbpf_covariance.m22.sqrt(),
-                bootstrap_estimate.biases.x,
-                bootstrap_estimate.biases.y,
-                bootstrap_covariance.m11.sqrt(),
-                bootstrap_covariance.m22.sqrt(),
-            ])?;
-            epochs.push(Epoch {
-                time,
-                rbpf: rbpf_estimate.biases,
-                bootstrap: bootstrap_estimate.biases,
-            });
+            // Simulate: the truth moves, the odometry reads it with its biases, the scan sees it.
+            let (reading, scan) = drive.epoch(&models, &mut self.simulator, &mut self.rng)?;
+            // Filter: predict with the odometry, update with the scan.
+            filters.step(&models, &reading, &scan, (&mut self.rbpf, &mut self.bootstrap))?;
+            // Score: compare both estimates with the truth.
+            let (epoch, row) = self.record(step, &drive, &filters)?;
+            csv.row(&row)?;
+            epochs.push(epoch);
         }
         csv.finish()?;
         self.runs.push(epochs);
         Ok(())
+    }
+
+    /// Scores both filters against the truth after one epoch.
+    ///
+    /// Returns the epoch's bias estimates, and its CSV row.
+    fn record(&mut self, step: usize, drive: &Drive, filters: &Filters) -> Result<(Epoch, [f64; 12]), FilterError> {
+        let Drive { truth, time } = *drive;
+        let full_truth = BiasedPose {
+            pose: truth,
+            biases: true_biases(),
+        };
+        let (rbpf_estimate, rbpf_covariance) = rbpf_moments(&filters.rbpf)?;
+        let (bootstrap_estimate, bootstrap_covariance) = bootstrap_moments(&filters.bootstrap)?;
+        self.rbpf.record(&rbpf_estimate, &rbpf_covariance, &full_truth, step)?;
+        self.bootstrap
+            .record(&bootstrap_estimate, &bootstrap_covariance, &full_truth, step)?;
+        let epoch = Epoch {
+            time,
+            rbpf: rbpf_estimate.biases,
+            bootstrap: bootstrap_estimate.biases,
+        };
+        let row = [
+            time,
+            truth.position.x,
+            truth.position.y,
+            truth.heading.radians(),
+            rbpf_estimate.biases.x,
+            rbpf_estimate.biases.y,
+            rbpf_covariance.m11.sqrt(),
+            rbpf_covariance.m22.sqrt(),
+            bootstrap_estimate.biases.x,
+            bootstrap_estimate.biases.y,
+            bootstrap_covariance.m11.sqrt(),
+            bootstrap_covariance.m22.sqrt(),
+        ];
+        Ok((epoch, row))
     }
 }
 
@@ -651,7 +775,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         figure: false,
     })?;
     let mut experiment = Experiment {
-        models: Models::new(),
+        models: models(),
         steps: usize::try_from(options.steps)?,
         simulator: Simulator::new(options.seed),
         rng: StdRng::seed_from_u64(options.seed),
@@ -668,11 +792,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("{}", Summary::HEADER);
     println!("{rbpf_summary}");
     println!("{bootstrap_summary}");
+    // How each filter's estimate varies from run to run: the estimator's variance.
     let rbpf_spread = spread(&experiment.runs, |epoch| epoch.rbpf);
     let bootstrap_spread = spread(&experiment.runs, |epoch| epoch.bootstrap);
     let (Some(rbpf_end), Some(bootstrap_end)) = (rbpf_spread.last(), bootstrap_spread.last()) else {
         return Err("no epochs".into());
     };
+    report(&experiment, &options, rbpf_end, bootstrap_end);
+    if options.figure {
+        for path in figures(&rbpf_spread, &bootstrap_spread)? {
+            println!("figure: {}", path.display());
+        }
+    }
+    check(&rbpf_summary, rbpf_end, bootstrap_end)
+}
+
+/// Prints the final bias estimates of both filters, with their spread and error over the runs,
+/// and the pose errors.
+fn report(experiment: &Experiment, options: &Options, rbpf_end: &Spread, bootstrap_end: &Spread) {
     println!("  {PARTICLES} particles each; true scale factor {TRUE_SCALE}, gyro bias {TRUE_GYRO_BIAS_DEGREES} °/s");
     println!(
         "  at {:.0} s, over {} runs:   mean        spread (std)  RMS error",
@@ -701,12 +838,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             scores.degenerate
         );
     }
-    if options.figure {
-        for path in figures(&rbpf_spread, &bootstrap_spread)? {
-            println!("figure: {}", path.display());
-        }
-    }
-    check(&rbpf_summary, rbpf_end, bootstrap_end)
 }
 
 /// The bias convergence figures: the mean over runs of each filter's estimate, with a band of one

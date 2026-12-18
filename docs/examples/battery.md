@@ -5,14 +5,33 @@ equivalent-circuit model. This is the **notebook-to-microcontroller** demonstrat
 and filter code runs on the desktop with plots and metrics, and on a Cortex-M4F
 (`thumbv7em-none-eabihf`) with `f32`, `Const` dimensions, no allocation and no panics.
 
+The page assumes you know the Kalman filter, and nothing about batteries. In brief: the extended
+Kalman filter (EKF) handles a nonlinear model by replacing it with its tangent line at the current
+estimate, which takes the model's Jacobian. The unscented Kalman filter (UKF) instead pushes a
+small set of sample points, the sigma points, through the model itself, and needs no Jacobian.
+Here the process is linear and the only nonlinearity is one curve in the measurement. Each section
+below gives the model as equations first, and [Code](#code) then shows how each equation is
+written as a model.
+
 Issues: [#26](https://github.com/jbrodovsky/estimate/issues/26) (EKF on the MCU),
 [#34](https://github.com/jbrodovsky/estimate/issues/34) (UKF, parameter tracking)
 
 ## System
 
+The state of charge is the fraction of the cell's capacity still in it: 1 when full, 0 when
+empty. It cannot be measured directly. What can be measured is the current through the cell and
+the voltage across its terminals, and an equivalent-circuit model relates the three by describing
+the cell as a small electrical circuit.
+
 A first-order Thevenin model: an open-circuit voltage source $\operatorname{OCV}(\text{SoC})$, a series
 resistance $R_0$, and one RC pair $(R_1, C_1)$ for the polarization dynamics. The current $I$ is
 positive on discharge, $C_{\mathrm{cap}}$ is the capacity in ampere-seconds, and $\eta$ is the coulombic efficiency.
+
+The open-circuit voltage (OCV) is the voltage of a rested cell with no current flowing. It rises
+with the state of charge along a curve fixed by the cell's chemistry, and that curve is what
+makes the voltage informative about SoC. Under load the terminal voltage differs from the OCV in
+two ways. The series resistance $R_0$ drops it at once, in proportion to the current. The RC pair
+adds the polarization voltage $V_1$, which builds up and relaxes over tens of seconds.
 
 $$
 \frac{d\,\text{SoC}}{dt} = -\frac{\eta\, I}{C_{\mathrm{cap}}}, \qquad
@@ -42,7 +61,7 @@ The process is linear. Current-sensor noise $\sigma_I$ enters through $B$:
 $Q_k = \sigma_I^2 B B^\top + Q_0$, where $Q_0$ covers model error. Integrating the SoC alone is
 coulomb counting, which drifts with any current bias. The voltage measurement is what corrects
 that drift. The truth here has one model error, a current bias the filter does not know about,
-and [the results](#the-bias-and-q0) show how $Q_0$ has to be sized for it.
+and [the results](#the-bias-and-q_0) show how $Q_0$ has to be sized for it.
 
 ## What is observed
 
@@ -69,8 +88,12 @@ in coulomb counting, and linearization error dominates. That is where
 
 ## Variant: parameter tracking (v0.2)
 
-Capacity fades and resistance grows as the cell ages. Augment the state with $R_0$ and the inverse
-capacity $c = 1/C_{\mathrm{cap}}$, both as slow random walks:
+Capacity fades and resistance grows as the cell ages. A filter can estimate a model parameter
+along with the state by state augmentation: the parameter is appended to the state vector and
+given a process model of its own, usually a random walk whose noise says how fast it may change.
+The filter then estimates it like any other state, from the effect it has on the measurements.
+Augment the state with $R_0$ and the inverse capacity $c = 1/C_{\mathrm{cap}}$, both as slow
+random walks:
 
 $$
 x = (\text{SoC}, V_1, R_0, c),
@@ -211,42 +234,121 @@ How the model above maps onto the crate.
 
 ## Code
 
-### The model
+!!! note "Fixed size only"
+    This example targets a microcontroller, so everything is fixed-size (`Vector2`, `Vector4`)
+    and nothing is allocated: the same code compiles for the desktop and for `no_std` firmware.
+    A dynamically sized version would not run there. See [Fixed and dynamic
+    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
+    the right choice.
 
-The process is the exact discretization above. `LinearProcess` already implements
-`GaussianProcess` and its linearization, so there is no Jacobian to write:
+Each model is a struct holding its parameters, a base trait that names its types, and one
+capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
+they are layered that way; this section is the code for each. The models and the estimators are
+in `estimate-battery/src/lib.rs`. They are generic over the scalar `T`, so the same `impl`s run in
+`f64` on the desktop and in `f32` on the microcontroller.
+
+| Math | In the code | Called by |
+|---|---|---|
+| The state $(\text{SoC}, V_1)$ | `Vector2<T>`, the type parameter of every trait below | |
+| The input $\tilde I_k$ | `ProcessModel`, `type Input = Vector1<T>` | |
+| $f(x, \tilde I) = A x + B \tilde I$ | `GaussianProcess::transition` | `predict`, EKF and UKF |
+| $Q_k$ | `GaussianProcess::process_noise` | `predict`, EKF and UKF |
+| $F = A$ | `LinearizeProcess::transition_jacobian` | `predict`, EKF only |
+| The reading $z_k$ | `MeasurementModel`, `type Z = Vector1<T>` | |
+| $h(x)$ | `GaussianMeasurement::observe` | `update`, EKF and UKF |
+| $R$ | `GaussianMeasurement::measurement_noise` | `update`, EKF and UKF |
+| $H$ | `LinearizeMeasurement::observation_jacobian` | `update`, EKF only |
+
+### The parameters
+
+`Cell` holds the quantities of the [system](#system) and the OCV curve. It is a plain struct with
+no traits: the models below are built from it.
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:cell"
+```
+
+`Sensors` holds the sample period $\Delta t$, the noise of the two sensors, $\sigma_I$ and
+$\sigma_V$, and the model error $Q_0$. The OCV curve, `Ocv`, is a monotone piecewise cubic with
+Fritsch–Butland slopes (PCHIP). It has two methods, `voltage` for $\operatorname{OCV}$ and `slope`
+for $\operatorname{OCV}'$; its source has the details.
+
+### The process model
+
+The process is the exact discretization [above](#process-model). It is linear with fixed
+matrices, so no trait is written by hand. `model::LinearProcess` implements all three process
+traits from $A$, $B$ and $Q$: `transition` returns $A x + B u$, `process_noise` returns $Q$ and
+`transition_jacobian` returns $A$. Its input is a vector, here the one-element measured current:
 
 ```rust
 --8<-- "estimate-battery/src/lib.rs:process"
 ```
 
-The terminal voltage depends on the current at the same instant, so the measurement model holds
-it. The Jacobian comes straight from the OCV curve's derivative:
+`transition` returns the noise-free prediction. The current sensor's noise is not added to the
+input; it is described by the $\sigma_I^2 B B^\top$ term of $Q$, which `predict` adds to the
+filter's covariance.
+
+### The measurement model
+
+The terminal voltage is nonlinear in the state, through the OCV curve, so its traits are written
+by hand. A measurement model has no input of its own: `observe` is handed the state and nothing
+else. The voltage also depends on the current at the same instant, so the struct holds it, and a
+new `TerminalVoltage` is built for each sample. It borrows the cell and the sensors.
+
+`MeasurementModel` names the measurement type, one voltage in a 1-vector. `GaussianMeasurement`
+is the model itself: `observe` is $h(x)$ and `measurement_noise` is $R$, both from
+[what is observed](#what-is-observed). `LinearizeMeasurement` is the Jacobian $H$, which comes
+straight from the OCV curve's derivative:
 
 ```rust
 --8<-- "estimate-battery/src/lib.rs:terminal_voltage"
 ```
 
-`SocEstimator` wraps the filter: per sample, update on the voltage, then predict to the next
-sample with the current held. The update works on a copy, so a failed step leaves the filter as it
-was. This is the code that runs on the microcontroller:
+The EKF calls all three impls. The UKF calls only the first two: it evaluates `observe` at each
+sigma point and never asks for $H$. Leaving the `LinearizeMeasurement` impl empty would give the
+EKF a finite-difference Jacobian instead of the exact one.
+
+### The estimator
+
+`SocEstimator` owns the cell, the process and a filter:
 
 ```rust
 --8<-- "estimate-battery/src/lib.rs:estimator"
 ```
 
-The OCV curve is a monotone piecewise cubic with Fritsch–Butland slopes (PCHIP). Its source, in
-`estimate-battery/src/lib.rs`, has the details.
+It is generic over its filter `F`, which defaults to the EKF. Its `impl` asks three things of
+`F`: that it can start from a prior mean and covariance (`estimate_battery::GaussianFilter`),
+that it can predict through the process (`Predict<LinearProcess<T, U2, U1>>`), and that it can
+update on the terminal voltage (`Update<TerminalVoltage<'_, T>>`). Both `Ekf` and `Ukf` can,
+because the two models implement what each filter needs. Choosing the UKF is a type parameter, as
+in `SocEstimator<f32, Ukf<Vector2<f32>>>`.
 
-`SocEstimator` is generic over its filter. Any `GaussianFilter` that can predict through the
-process and update on the terminal voltage will do, and both `Ekf` and `Ukf` can: `LinearProcess`
-and `TerminalVoltage` implement what the UKF needs, and their Jacobians are there for the EKF.
-Choosing the UKF is a type parameter, as in `SocEstimator<f32, Ukf<Vector2<f32>>>`.
+One step takes one sample. Recall the two halves of a Kalman filter step: the update corrects the
+belief with a reading, and the prediction moves it forward in time. The estimator updates first,
+on the voltage read at this sample, and then predicts to the next sample with this sample's
+current held. The estimate it returns is the one after the update. Both calls work on a copy of
+the filter, so a failed step leaves the estimator as it was. This is the code that runs on the
+microcontroller:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:estimator_step"
+```
 
 ### The augmented model
 
 With $c$ in the state, the SoC update multiplies two estimated quantities, so the process is no
-longer a `LinearProcess`. `AgingProcess` writes out $f$, $Q_k$ and $F$:
+longer a `LinearProcess` and its traits are written by hand. The struct holds the constants of
+[the parameter-tracking variant](#variant-parameter-tracking-v02), computed once from the cell
+and the sensors:
+
+```rust
+--8<-- "estimate-battery/src/lib.rs:aging_process_struct"
+```
+
+`ProcessModel` names the input, the measured current. `GaussianProcess` is the model:
+`transition` is $f(x, \tilde I)$ and `process_noise` is $Q_k$. Unlike the two-state $Q$, this one
+depends on the state, because the current noise reaches the SoC through $c$; the method is handed
+the state for that reason. `LinearizeProcess` is $F$:
 
 ```rust
 --8<-- "estimate-battery/src/lib.rs:aging_process"
@@ -264,10 +366,18 @@ reaches the voltage is scaled by the estimated $R_0$:
 datasheet's $R_0$ and capacity, with the uncertainty that `Aging` gives them:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_estimator"
+--8<-- "estimate-battery/src/lib.rs:aging_estimator_new"
 ```
 
 ### The v0.1 desktop example
+
+`estimate-examples/examples/battery.rs` builds the cell, its sensors and the process once. The
+example uses the process itself only to advance the simulated truth; each estimator builds its
+own from the same cell:
+
+```rust
+--8<-- "estimate-examples/examples/battery.rs:models"
+```
 
 The simulated sensors read the truth, with the bias on the current:
 
@@ -282,11 +392,14 @@ filter with no allowance for model error in $Q_0$:
 --8<-- "estimate-examples/examples/battery.rs:estimators"
 ```
 
+Each sample, all three are given the same reading:
+
 ```rust
 --8<-- "estimate-examples/examples/battery.rs:step"
 ```
 
-Coulomb counting, the baseline, integrates the measured current:
+Coulomb counting, the baseline, integrates the measured current. It is the SoC row of the process
+model run on its own, with no voltage update to correct it:
 
 ```rust
 --8<-- "estimate-examples/examples/battery.rs:counting"
@@ -306,7 +419,7 @@ Coulomb counting, the baseline, integrates the measured current:
 Its sensors have no bias, and its filters no $Q_0$:
 
 ```rust
---8<-- "estimate-examples/examples/battery_ukf.rs:sensors"
+--8<-- "estimate-examples/examples/battery_ukf.rs:models"
 ```
 
 The two filters are the same `SocEstimator` with the same cell and sensors, so they share the
@@ -315,6 +428,8 @@ process and measurement `impl`s. Only the filter type differs. A third runs the 
 ```rust
 --8<-- "estimate-examples/examples/battery_ukf.rs:estimators"
 ```
+
+The step is the same call on each:
 
 ```rust
 --8<-- "estimate-examples/examples/battery_ukf.rs:step"
@@ -577,7 +692,7 @@ of the v0.1 example, where the parameters are known.
 
 The augmented filters' NEES is inside its bounds on average, but on only half of the steps, for the
 same reason as in v0.1: the 20 mA bias is the same in every run, so its effect does not average
-out over the runs ([the bias and $Q_0$](#the-bias-and-q0)). The NIS stays at 0.985, with 95% of
+out over the runs ([the bias and $Q_0$](#the-bias-and-q_0)). The NIS stays at 0.985, with 95% of
 steps inside.
 
 The EKF and the UKF agree closely on the augmented state as well. The process is bilinear and the

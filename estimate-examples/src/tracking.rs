@@ -6,7 +6,8 @@
 //!
 //! | Model | Kind | Filter that needs only it |
 //! |---|---|---|
-//! | [`constant_velocity`] | linear process, exact $F$ | KF |
+//! | [`ConstantVelocity`] | the process, written out trait by trait; $\Delta t$ is its input | KF |
+//! | [`constant_velocity`] | the same process as a ready-made `LinearProcess` at a fixed $\Delta t$ | KF |
 //! | [`position_sensor`] | linear measurement, $z = H x + v$ | KF |
 //! | [`Radar`] | nonlinear measurement, $z = h(x) \boxplus v$ on [`RangeBearing`] | EKF |
 //!
@@ -49,8 +50,11 @@
 use estimate::FilterError;
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
-use estimate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement, MeasurementModel};
-use nalgebra::{Matrix2, Matrix2x4, Matrix4, SMatrix, U0, U2, U4, Vector2, Vector4};
+use estimate::model::{
+    GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, LinearizeMeasurement, LinearizeProcess,
+    MeasurementModel, ProcessModel,
+};
+use nalgebra::{DMatrix, DVector, Dyn, Matrix2, Matrix2x4, Matrix4, OMatrix, SMatrix, U0, U2, U4, Vector2, Vector4};
 
 /// The nearly-constant-velocity process: white-noise acceleration, discretized exactly.
 ///
@@ -92,6 +96,7 @@ use nalgebra::{Matrix2, Matrix2x4, Matrix4, SMatrix, U0, U2, U4, Vector2, Vector
 /// assert_eq!(next, Vector4::new(40.0, -10.0, 20.0, -5.0));
 /// # Ok::<(), estimate::FilterError>(())
 /// ```
+// --8<-- [start:linear_process]
 pub fn constant_velocity(time_step: f64, acceleration_density: f64) -> Result<LinearProcess<f64, U4, U0>, FilterError> {
     let identity = Matrix2::<f64>::identity();
     let mut transition_matrix = Matrix4::<f64>::identity();
@@ -114,6 +119,155 @@ pub fn constant_velocity(time_step: f64, acceleration_density: f64) -> Result<Li
         process_noise * acceleration_density,
     )
 }
+// --8<-- [end:linear_process]
+
+/// The nearly-constant-velocity process, written out trait by trait.
+///
+/// This is the model [`constant_velocity`] builds from matrices, as you would write it for a
+/// process of your own. The struct holds the model's one parameter; the time step is the input,
+/// so one model serves any sample rate.
+///
+/// ```math
+/// f(x, \Delta t) = \begin{bmatrix} p + v\, \Delta t \\ v \end{bmatrix}, \qquad
+/// Q(\Delta t) = \tilde q \begin{bmatrix} \tfrac{\Delta t^3}{3} I_2 & \tfrac{\Delta t^2}{2} I_2 \\
+///   \tfrac{\Delta t^2}{2} I_2 & \Delta t\, I_2 \end{bmatrix}, \qquad
+/// F(\Delta t) = \begin{bmatrix} I_2 & \Delta t\, I_2 \\ 0 & I_2 \end{bmatrix}
+/// ```
+///
+/// # Examples
+///
+/// ```
+/// use estimate::model::{GaussianProcess, LinearizeProcess};
+/// use estimate::nalgebra::{SVector, Vector4};
+/// use estimate_examples::tracking::{ConstantVelocity, constant_velocity};
+///
+/// let motion = ConstantVelocity { acceleration_density: 0.5 };
+/// let state = Vector4::new(0.0, 0.0, 20.0, -5.0);
+/// assert_eq!(motion.transition(&state, &2.0), Vector4::new(40.0, -10.0, 20.0, -5.0));
+///
+/// // It is the same model as the ready-made linear one.
+/// let linear = constant_velocity(2.0, 0.5)?;
+/// assert_eq!(motion.process_noise(&state, &2.0), linear.process_noise(&state, &SVector::zeros()));
+/// assert_eq!(
+///     motion.transition_jacobian(&state, &2.0)?,
+///     linear.transition_jacobian(&state, &SVector::zeros())?
+/// );
+/// # Ok::<(), estimate::FilterError>(())
+/// ```
+// --8<-- [start:constant_velocity]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConstantVelocity {
+    /// The acceleration noise power spectral density $\tilde q$, in m²/s³.
+    pub acceleration_density: f64,
+}
+
+// What the model is: a process on the state (p_x, p_y, v_x, v_y), driven by the time step Δt.
+impl ProcessModel<Vector4<f64>> for ConstantVelocity {
+    type Input = f64;
+}
+
+// What it can compute for a Gaussian filter: the mean f(x, Δt) and the covariance Q(Δt).
+impl GaussianProcess<Vector4<f64>> for ConstantVelocity {
+    /// $f(x, \Delta t) = (p + v\, \Delta t,\ v)$.
+    fn transition(&self, state: &Vector4<f64>, time_step: &f64) -> Vector4<f64> {
+        let (position, velocity) = (state.fixed_rows::<2>(0), state.fixed_rows::<2>(2));
+        let moved = position + velocity * *time_step;
+        Vector4::new(moved.x, moved.y, velocity.x, velocity.y)
+    }
+
+    /// $Q(\Delta t)$: white-noise acceleration, integrated over the step.
+    fn process_noise(&self, _state: &Vector4<f64>, time_step: &f64) -> Matrix4<f64> {
+        let identity = Matrix2::<f64>::identity();
+        let cross = identity * (time_step.powi(2) / 2.0 * self.acceleration_density);
+        let mut process_noise = Matrix4::zeros();
+        // Position block, the two position-velocity blocks, then the velocity block.
+        process_noise
+            .fixed_view_mut::<2, 2>(0, 0)
+            .copy_from(&(identity * (time_step.powi(3) / 3.0 * self.acceleration_density)));
+        process_noise.fixed_view_mut::<2, 2>(0, 2).copy_from(&cross);
+        process_noise.fixed_view_mut::<2, 2>(2, 0).copy_from(&cross);
+        process_noise
+            .fixed_view_mut::<2, 2>(2, 2)
+            .copy_from(&(identity * (time_step * self.acceleration_density)));
+        process_noise
+    }
+}
+
+// What the EKF also needs: the Jacobian F. The model is linear, so F is exact and constant in x.
+// Leaving this impl empty would compute the same matrix by central differences.
+impl LinearizeProcess<Vector4<f64>> for ConstantVelocity {
+    /// $F(\Delta t) = \begin{bmatrix} I_2 & \Delta t\, I_2 \\ 0 & I_2 \end{bmatrix}$.
+    fn transition_jacobian(&self, _state: &Vector4<f64>, time_step: &f64) -> Result<Matrix4<f64>, FilterError> {
+        let mut transition_matrix = Matrix4::identity();
+        transition_matrix
+            .fixed_view_mut::<2, 2>(0, 2)
+            .copy_from(&(Matrix2::identity() * *time_step));
+        Ok(transition_matrix)
+    }
+}
+// --8<-- [end:constant_velocity]
+
+// The same model on a heap-allocated state. Implementing the traits a second time, for
+// `DVector<f64>`, is all it takes: the state is the traits' type parameter, so one model struct
+// can serve both. This is the "Dynamic" tab on the tracking page.
+// --8<-- [start:constant_velocity_dynamic]
+impl ProcessModel<DVector<f64>> for ConstantVelocity {
+    type Input = f64;
+}
+
+impl GaussianProcess<DVector<f64>> for ConstantVelocity {
+    /// $f(x, \Delta t) = F(\Delta t)\, x$. A `DVector` has no named components, so the
+    /// dynamic model is written as the matrix product.
+    fn transition(&self, state: &DVector<f64>, time_step: &f64) -> DVector<f64> {
+        // The compiler cannot check the length, so the model does. A NaN result makes the
+        // filter report `FilterError::NonFinite`.
+        if state.len() != 4 {
+            return DVector::from_element(state.len(), f64::NAN);
+        }
+        dynamic_transition_matrix(*time_step) * state
+    }
+
+    /// $Q(\Delta t)$, as a 4-by-4 `DMatrix`.
+    fn process_noise(&self, _state: &DVector<f64>, time_step: &f64) -> DMatrix<f64> {
+        let position = time_step.powi(3) / 3.0 * self.acceleration_density;
+        let cross = time_step.powi(2) / 2.0 * self.acceleration_density;
+        let velocity = time_step * self.acceleration_density;
+        #[rustfmt::skip]
+        let entries = [
+            position, 0.0,      cross,    0.0,
+            0.0,      position, 0.0,      cross,
+            cross,    0.0,      velocity, 0.0,
+            0.0,      cross,    0.0,      velocity,
+        ];
+        DMatrix::from_row_slice(4, 4, &entries)
+    }
+}
+
+impl LinearizeProcess<DVector<f64>> for ConstantVelocity {
+    /// $F(\Delta t)$, as a 4-by-4 `DMatrix`.
+    fn transition_jacobian(&self, state: &DVector<f64>, time_step: &f64) -> Result<DMatrix<f64>, FilterError> {
+        if state.len() != 4 {
+            return Err(FilterError::DimensionMismatch {
+                expected: 4,
+                found: state.len(),
+            });
+        }
+        Ok(dynamic_transition_matrix(*time_step))
+    }
+}
+
+/// $F(\Delta t) = \begin{bmatrix} I_2 & \Delta t\, I_2 \\ 0 & I_2 \end{bmatrix}$ as a `DMatrix`.
+fn dynamic_transition_matrix(time_step: f64) -> DMatrix<f64> {
+    #[rustfmt::skip]
+    let entries = [
+        1.0, 0.0, time_step, 0.0,
+        0.0, 1.0, 0.0,       time_step,
+        0.0, 0.0, 1.0,       0.0,
+        0.0, 0.0, 0.0,       1.0,
+    ];
+    DMatrix::from_row_slice(4, 4, &entries)
+}
+// --8<-- [end:constant_velocity_dynamic]
 
 /// A Cartesian position sensor: $z = H x + v$, linear and Gaussian, so the KF on it is exact.
 ///
@@ -144,12 +298,14 @@ pub fn constant_velocity(time_step: f64, acceleration_density: f64) -> Result<Li
 /// assert_eq!(sensor.observe(&Vector4::new(3.0, 4.0, 20.0, 0.0)), Vector2::new(3.0, 4.0));
 /// # Ok::<(), estimate::FilterError>(())
 /// ```
+// --8<-- [start:position_sensor]
 pub fn position_sensor(standard_deviation: f64) -> Result<LinearMeasurement<f64, U2, U4>, FilterError> {
     LinearMeasurement::new(
         Matrix2x4::new(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0),
         Matrix2::identity() * standard_deviation.powi(2),
     )
 }
+// --8<-- [end:position_sensor]
 
 /// A range and bearing, $z = (r, b) \in \mathbb{R} \times SO(2)$: the radar's measurement space.
 ///
@@ -263,10 +419,12 @@ impl Radar {
 }
 
 // --8<-- [start:radar]
+// What the model is: a sensor on the tracking state whose reading is a range and a bearing.
 impl MeasurementModel<Vector4<f64>> for Radar {
     type Z = RangeBearing;
 }
 
+// What it can compute for a Gaussian filter: the expected reading h(x) and its covariance R.
 impl GaussianMeasurement<Vector4<f64>> for Radar {
     /// $h(x) = (\lVert \Delta \rVert,\ \operatorname{atan2}(\Delta_y, \Delta_x))$.
     fn observe(&self, state: &Vector4<f64>) -> RangeBearing {
@@ -283,6 +441,7 @@ impl GaussianMeasurement<Vector4<f64>> for Radar {
     }
 }
 
+// What the EKF also needs: the Jacobian H. The UKF never calls this.
 impl LinearizeMeasurement<Vector4<f64>> for Radar {
     /// The analytic $H$ above. At the radar itself ($r = 0$) the bearing is undefined, which is
     /// reported as [`FilterError::NonFinite`].
@@ -306,6 +465,65 @@ impl LinearizeMeasurement<Vector4<f64>> for Radar {
     }
 }
 // --8<-- [end:radar]
+
+// The radar on a heap-allocated state. The measurement stays a fixed-size `RangeBearing`: fixed
+// and dynamic sizes mix, and $H$ is then 2 rows by a run-time number of columns.
+// --8<-- [start:radar_dynamic]
+impl Radar {
+    /// The target's position relative to the radar, $\Delta = p - s$, or `None` if the state
+    /// does not have four entries.
+    fn dynamic_offset(&self, state: &DVector<f64>) -> Option<Vector2<f64>> {
+        let &[position_x, position_y, _, _] = state.as_slice() else {
+            return None;
+        };
+        Some(Vector2::new(position_x, position_y) - self.position)
+    }
+}
+
+impl MeasurementModel<DVector<f64>> for Radar {
+    type Z = RangeBearing;
+}
+
+impl GaussianMeasurement<DVector<f64>> for Radar {
+    /// $h(x) = (\lVert \Delta \rVert,\ \operatorname{atan2}(\Delta_y, \Delta_x))$.
+    fn observe(&self, state: &DVector<f64>) -> RangeBearing {
+        // A state of the wrong length gives a NaN reading, which the filter reports as an error.
+        let offset = self
+            .dynamic_offset(state)
+            .unwrap_or_else(|| Vector2::from_element(f64::NAN));
+        RangeBearing {
+            range: offset.norm(),
+            bearing: So2::from_radians(offset.y.atan2(offset.x)),
+        }
+    }
+
+    /// $R = \operatorname{diag}(\sigma_r^2, \sigma_b^2)$: fixed-size, like the measurement.
+    fn measurement_noise(&self, _state: &DVector<f64>) -> Matrix2<f64> {
+        Matrix2::new(self.range_deviation.powi(2), 0.0, 0.0, self.bearing_deviation.powi(2))
+    }
+}
+
+impl LinearizeMeasurement<DVector<f64>> for Radar {
+    /// The analytic $H$, 2 rows by `state.len()` columns.
+    fn observation_jacobian(&self, state: &DVector<f64>) -> Result<OMatrix<f64, U2, Dyn>, FilterError> {
+        let offset = self.dynamic_offset(state).ok_or(FilterError::DimensionMismatch {
+            expected: 4,
+            found: state.len(),
+        })?;
+        let range_squared = offset.norm_squared();
+        let range = range_squared.sqrt();
+        if !(range > 0.0 && range.is_finite()) {
+            return Err(FilterError::NonFinite);
+        }
+        #[rustfmt::skip]
+        let entries = [
+            offset.x / range,          offset.y / range,         0.0, 0.0,
+            -offset.y / range_squared, offset.x / range_squared, 0.0, 0.0,
+        ];
+        Ok(OMatrix::<f64, U2, Dyn>::from_row_slice(&entries))
+    }
+}
+// --8<-- [end:radar_dynamic]
 
 #[cfg(test)]
 mod tests {

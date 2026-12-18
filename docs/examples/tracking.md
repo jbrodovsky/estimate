@@ -4,6 +4,14 @@ A target moves in the plane at nearly constant velocity, observed by one or more
 the linear baseline of the example suite. It is where the consistency checks (NEES, NIS) are
 introduced, and the first place the same process model is reused unchanged across filters.
 
+The page assumes you have met the Kalman filter. In brief: when the motion and the sensor are both
+linear with Gaussian noise, the belief stays Gaussian and the Kalman filter (KF) computes it
+exactly. When either is nonlinear, the extended Kalman filter (EKF) replaces the function by its
+tangent line at the current estimate, and the unscented Kalman filter (UKF) instead pushes a small
+set of sample points through the function. Both are approximations, and this example measures
+where they hold. Each section below gives the model as equations first, and
+[Code](#code) then shows how each equation is written as a model.
+
 Issues: [#23](https://github.com/jbrodovsky/estimate/issues/23) (KF, EKF),
 [#27](https://github.com/jbrodovsky/estimate/issues/27) (UKF, information filter),
 [#41](https://github.com/jbrodovsky/estimate/issues/41) (RBPF, stretch)
@@ -35,8 +43,8 @@ F = \begin{bmatrix} I_2 & \Delta t\, I_2 \\ 0 & I_2 \end{bmatrix}, \qquad
 Q = \tilde q \begin{bmatrix} \tfrac{\Delta t^3}{3} I_2 & \tfrac{\Delta t^2}{2} I_2 \\[2pt] \tfrac{\Delta t^2}{2} I_2 & \Delta t\, I_2 \end{bmatrix}.
 $$
 
-There is no control input. The model provides `GaussianProcess` (and, being linear, its own exact
-Jacobian $F$).
+There is no control input, so the only thing the model is handed each step is $\Delta t$. The
+model provides `GaussianProcess` (and, being linear, its own exact Jacobian $F$).
 
 ## What is observed
 
@@ -142,6 +150,12 @@ closest approaches still spread widely (10th, 50th and 90th percentiles of about
 
 Over $M$ Monte Carlo runs:
 
+A filter reports an estimate $\hat x_k$ and a covariance $P_k$ that says how wrong it expects to
+be. A filter is **consistent** when its actual errors are as large as $P_k$ claims. NEES (normalized
+estimation error squared) tests that against the truth, which only a simulation has, and NIS
+(normalized innovation squared) tests it against the measurements, which a real system has too.
+Both should average their number of dimensions.
+
 - RMSE of position and velocity
 - NEES $\epsilon_k = (x_k - \hat x_k)^\top P_k^{-1} (x_k - \hat x_k)$, averaged over runs, against
   the two-sided 95 % bounds of $\chi^2_{4M}/M$
@@ -165,12 +179,12 @@ How the model above maps onto the crate.
 | Math | In `estimate` |
 |---|---|
 | State $x \in \mathbb{R}^4$ | `nalgebra::Vector4<f64>` (already a `Manifold`) |
-| Constant-velocity $F$, $Q$ | `estimate_examples::tracking::constant_velocity(time_step, acceleration_density)`, a `model::LinearProcess` with a zero-column input matrix (`SMatrix<f64, 4, 0>`) |
+| Constant-velocity $F$, $Q$ | `estimate_examples::tracking::ConstantVelocity`, implementing `ProcessModel` (`type Input = f64`, the time step), `GaussianProcess` (`transition`, `process_noise`) and `LinearizeProcess` (`transition_jacobian`); or `constant_velocity(time_step, acceleration_density)`, the same model as a `model::LinearProcess` with a zero-column input matrix (`SMatrix<f64, 4, 0>`) |
 | Cartesian sensor $H$, $R$ | `estimate_examples::tracking::position_sensor(standard_deviation)`, a `model::LinearMeasurement` |
 | Range-bearing radar | `estimate_examples::tracking::Radar`, implementing `MeasurementModel` (`type Z`), `GaussianMeasurement` (`observe`, `measurement_noise`) and `LinearizeMeasurement` (analytic `observation_jacobian`) |
 | Bearing wrap-around | `Z` is `RangeBearing`, a (range, `So2`) manifold whose $\boxminus$ wraps the bearing; with a plain `Vector2`, an innovation across $\pm\pi$ is wrong by $2\pi$ |
 | Filter | `gaussian::Kf<Vector4<f64>>`; the same type serves as the EKF for the radar |
-| UKF | `gaussian::Ukf<Vector4<f64>>`, on the same `constant_velocity` and `Radar`; it calls only `GaussianProcess` and `GaussianMeasurement` |
+| UKF | `gaussian::Ukf<Vector4<f64>>`, on the same `ConstantVelocity` and `Radar`; it calls only `GaussianProcess` and `GaussianMeasurement` |
 | Information form, $Y_0 = 0$ | `gaussian::InformationFilter<f64, U4>` from `Information::new(Vector4::zeros(), Matrix4::zeros())` |
 | One radar's $(H_j^\top R_j^{-1} H_j, \dots)$ | `gaussian::InformationContribution::from_measurement(radar, z, linearization_point)`, summed with `combined` and added with `InformationFilter::fuse` |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md) |
@@ -186,32 +200,147 @@ The example is `estimate-examples/examples/tracking.rs`; the models are in the
 cargo run -p estimate-examples --example tracking -- --figure
 ```
 
-The radar's measurement space is a small hand-written manifold, $\mathbb{R} \times SO(2)$. Its
-$\boxminus$ delegates the bearing to `So2`, which wraps to $(-\pi, \pi]$:
+Each model is a struct holding its parameters, a base trait that names its types, and one
+capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
+they are layered that way; this section is the code for each.
+
+Code that depends on how the state is stored is shown in two tabs. **Fixed size** is the default
+and what the example program runs: the state is a stack-allocated `Vector4<f64>`, sizes are
+checked by the compiler, and the code works under `no_std`. **Dynamic** is the same model on a
+heap-allocated `DVector<f64>`, for programs that only learn the state's size at run time. The
+dynamic versions are compiled too, and a test (`estimate-examples/tests/tracking_dynamic.rs`)
+checks that they give the same estimates. See
+[Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when to
+choose which. A tracking state always has four entries, so here the fixed form is the right one,
+and the dynamic tab is there to show what changes.
+
+### The process model
+
+The motion is linear, so there are two ways to write it. The first is by hand, which is what a
+nonlinear model would need. `ProcessModel` names the input, here the time step $\Delta t$.
+`GaussianProcess` is the model itself: `transition` is $f(x, \Delta t) = F x$ and `process_noise`
+is $Q(\Delta t)$, both from [the process model above](#process-model). `LinearizeProcess` gives
+the EKF its Jacobian, which for a linear model is $F$ itself:
+
+=== "Fixed size (embedded)"
+
+    ```rust
+    --8<-- "estimate-examples/src/tracking.rs:constant_velocity"
+    ```
+
+=== "Dynamic (OS)"
+
+    ```rust
+    --8<-- "estimate-examples/src/tracking.rs:constant_velocity_dynamic"
+    ```
+
+In the dynamic tab, `ConstantVelocity` is the same struct with the three traits implemented a
+second time, for `DVector<f64>`. The model has to check the state's length itself, since the
+compiler no longer can.
+
+`transition` returns the noise-free prediction. The noise is never added by the model; it is
+described by $Q$, and the filter adds $Q$ to its covariance in `predict`.
+
+The second way is to hand the matrices to the library. `model::LinearProcess` implements the same
+three traits from $F$, an input matrix and $Q$, for a fixed $\Delta t$:
+
+```rust
+--8<-- "estimate-examples/src/tracking.rs:linear_process"
+```
+
+The two are the same model, and the module's tests check that they agree. This example uses the
+hand-written one. The [information filter](#three-radars-from-no-prior-the-information-filter)
+and [RBPF](#maneuvering-target-with-the-rbpf) variants use the `LinearProcess`.
+
+### The position sensor
+
+The Cartesian sensor is linear too, and here the ready-made type is all that is needed:
+`model::LinearMeasurement` from $H$ and $R$.
+
+```rust
+--8<-- "estimate-examples/src/tracking.rs:position_sensor"
+```
+
+### The radar
+
+The radar is nonlinear, so its traits are written by hand. Its measurement is a range and a
+bearing, and a bearing is an angle: $179°$ and $-179°$ are $2°$ apart, not $358°$. The measurement
+type therefore cannot be a plain `Vector2`. It is a small hand-written manifold,
+$\mathbb{R} \times SO(2)$, whose $\boxminus$ delegates the bearing to `So2`, which wraps to
+$(-\pi, \pi]$:
 
 ```rust
 --8<-- "estimate-examples/src/tracking.rs:range_bearing"
 ```
 
-The radar itself implements the three traits the EKF needs: the measurement type, $h$ and $R$, and
-the analytic $H$:
+The radar itself implements the three traits the EKF needs. `MeasurementModel` names the
+measurement type. `GaussianMeasurement` is $h$ and $R$ from
+[the radar model above](#range-bearing-radar). `LinearizeMeasurement` is the analytic $H$;
+leaving that impl empty would use finite differences instead:
 
-```rust
---8<-- "estimate-examples/src/tracking.rs:radar"
-```
+=== "Fixed size (embedded)"
 
-The process model is a ready-made `LinearProcess`, built once and shared by both variants:
+    ```rust
+    --8<-- "estimate-examples/src/tracking.rs:radar"
+    ```
 
-```rust
---8<-- "estimate-examples/examples/tracking.rs:models"
-```
+=== "Dynamic (OS)"
 
-Each run drives both filters over the same truth. The KF and the EKF are the same type and make
-the same calls; only the measurement model differs:
+    ```rust
+    --8<-- "estimate-examples/src/tracking.rs:radar_dynamic"
+    ```
 
-```rust
---8<-- "estimate-examples/examples/tracking.rs:filters"
-```
+`observation_jacobian` is the one model method that returns a `Result`. The bearing is undefined
+at the radar itself, and the model reports that as an error rather than returning a NaN.
+
+### Building the models
+
+The example builds the three models once, from the [scenario](#scenario)'s constants:
+
+=== "Fixed size (embedded)"
+
+    ```rust
+    --8<-- "estimate-examples/examples/tracking.rs:models"
+    ```
+
+=== "Dynamic (OS)"
+
+    ```rust
+    --8<-- "estimate-examples/tests/tracking_dynamic.rs:models"
+    ```
+
+### The filters
+
+Each run drives two filters over the same truth. Recall the Kalman filter's two steps:
+
+$$
+\begin{aligned}
+\text{predict:}\quad & x^- = f(x, u), \qquad P^- = F P F^\top + Q \\
+\text{update:}\quad & y = z \boxminus h(x^-), \qquad S = H P^- H^\top + R, \qquad K = P^- H^\top S^{-1} \\
+& x = x^- \boxplus K y, \qquad P = (I - K H) P^- (I - K H)^\top + K R K^\top
+\end{aligned}
+$$
+
+`predict` takes a process model and its input and calls `transition`, `process_noise` and
+`transition_jacobian`. `update` takes a measurement model and a reading and calls `observe`,
+`measurement_noise` and `observation_jacobian`. Nothing in the filter is specific to tracking.
+The KF and the EKF are the same type and make the same calls; only the measurement model handed
+to `update` differs:
+
+=== "Fixed size (embedded)"
+
+    ```rust
+    --8<-- "estimate-examples/examples/tracking.rs:filters"
+    ```
+
+=== "Dynamic (OS)"
+
+    ```rust
+    --8<-- "estimate-examples/tests/tracking_dynamic.rs:filters"
+    ```
+
+`update` returns a report with the innovation $y$, the NIS $y^\top S^{-1} y$ and the
+log-likelihood of the reading, which the example passes to the harness for the consistency checks.
 
 ## Results
 
@@ -278,29 +407,86 @@ $9.7°$, and the example fails if it ever exceeds $90°$.
 
 Issue: [#27](https://github.com/jbrodovsky/estimate/issues/27). The radar scenario
 [above](#scenario), unchanged: the same seed, the same truth and the same radar echoes, with a UKF
-beside the EKF. Both filters use `constant_velocity` and `Radar` exactly as the EKF did. The UKF
-calls only `GaussianProcess` and `GaussianMeasurement`, so the radar's analytic Jacobian goes
-unused.
+beside the EKF. Both filters are handed `ConstantVelocity` and `Radar` exactly as the EKF was.
 
 ```sh
 cargo run --release -p estimate-examples --example tracking_ukf -- --figure
 ```
 
-The two filters differ only in type. `Ekf<X>` is the `Kf<X>` above under its other name:
+### The unscented Kalman filter
+
+The EKF handles a nonlinear $h$ by replacing it with its tangent line at the mean. The UKF keeps
+$h$ as it is and represents the belief by a few points instead. For an $n$-dimensional state it
+picks $2n + 1$ **sigma points**: the mean, and a pair either side of it along each column of a
+square root of $P$,
+
+$$
+\mathcal{X}_0 = x, \qquad
+\mathcal{X}_{\pm i} = x \boxplus \left(\pm\sqrt{(n + \lambda) P}\right)_i, \quad i = 1, \dots, n .
+$$
+
+It sends every point through the model and takes the weighted mean and covariance of what comes
+out as the new belief:
+
+$$
+\begin{aligned}
+\text{predict:}\quad & \mathcal{Y}_i = f(\mathcal{X}_i, u), \qquad
+  x^- = \operatorname{mean} \{ \mathcal{Y}_i \}, \qquad
+  P^- = \sum_i w_i (\mathcal{Y}_i \boxminus x^-)(\mathcal{Y}_i \boxminus x^-)^\top + Q \\
+\text{update:}\quad & \mathcal{Z}_i = h(\mathcal{X}^-_i), \qquad
+  \hat z = \operatorname{mean} \{ \mathcal{Z}_i \}, \qquad
+  S = \sum_i w_i (\mathcal{Z}_i \boxminus \hat z)(\mathcal{Z}_i \boxminus \hat z)^\top + R \\
+& P_{xz} = \sum_i w_i (\mathcal{X}^-_i \boxminus x^-)(\mathcal{Z}_i \boxminus \hat z)^\top, \qquad
+  K = P_{xz} S^{-1} \\
+& x = x^- \boxplus K (z \boxminus \hat z), \qquad P = P^- - K S K^\top
+\end{aligned}
+$$
+
+The last line is the Kalman update. What changed is where $\hat z$, $S$ and the cross-covariance
+$P_{xz}$ come from. They are sample statistics of the sigma points, where the EKF used $h(x^-)$,
+$H P^- H^\top + R$ and $P^- H^\top$. The weights $w_i$ and the spread $\lambda$ are fixed by the
+filter's scaling parameters. No derivative appears anywhere.
+
+### What the UKF asks of the models
+
+No model is written for the UKF. The equations above use four things from the models, and each is
+a trait method that [the code above](#code) already implements:
+
+| In the equations | Trait method | Called | Written in |
+|---|---|---|---|
+| $f(\mathcal{X}_i, u)$ | `GaussianProcess::transition` | once per sigma point | [The process model](#the-process-model) |
+| $Q$ | `GaussianProcess::process_noise` | once per prediction | [The process model](#the-process-model) |
+| $h(\mathcal{X}_i)$ | `GaussianMeasurement::observe` | once per sigma point | [The radar](#the-radar) |
+| $R$ | `GaussianMeasurement::measurement_noise` | once per update | [The radar](#the-radar) |
+| $\boxminus$ on a range and bearing | `Manifold::boxminus` of `RangeBearing` | to average the $\mathcal{Z}_i$ and to take the innovation | [The radar](#the-radar) |
+
+The base traits are used too, by the compiler: `ProcessModel::Input` is the type of the $u$ that
+`predict` accepts, and `MeasurementModel::Z` is the type of the $z$ that `update` accepts.
+
+`LinearizeProcess` and `LinearizeMeasurement` are not in the table. The UKF's `predict` and
+`update` do not require them, so the radar's analytic Jacobian goes unused here. A model with no
+Jacobian impl at all would run in the UKF, and handing it to the EKF would be a compile error.
+That is what declaring capabilities as separate traits buys; [Models](../concepts/models.md)
+gives the reasoning.
+
+The example builds the models with the calls `tracking` makes. The position sensor is built only
+so that the simulator draws the same random numbers as that example:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_ukf.rs:models"
+```
+
+The two filters differ only in type. `Ekf<X>` is the `Kf<X>` above under its other name. Each
+step makes the same two calls on each filter, with the same models and the same echo:
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_ukf.rs:filters"
 ```
 
-and every step makes the same calls on each:
-
-```rust
---8<-- "estimate-examples/examples/tracking_ukf.rs:step"
-```
-
 The UKF averages its sigma points' predicted measurements on $\mathbb{R} \times SO(2)$ with
 $\boxminus$, so its bearing innovation $z \boxminus \hat z$ wraps across $\pm\pi$ just as the EKF's
-does.
+does. Both `update` calls return the same report type, so the scoring code does not know which
+filter it is scoring.
 
 ### Results
 
@@ -385,13 +571,35 @@ cargo run --release -p estimate-examples --example tracking_eif -- --figure
 
 ### Code
 
-The models are the v0.1 process and three copies of the v0.1 radar:
+**The information form.** A Kalman filter carries a Gaussian as its mean $\hat x$ and covariance
+$P$. An information filter carries the same Gaussian as the information matrix $Y = P^{-1}$ and
+the information vector $y = Y \hat x$. Two things follow. Knowing nothing is $Y = 0$, an ordinary
+matrix, where the covariance form would need an infinite $P$. And the measurement update, which in
+covariance form goes through the gain $K$, becomes an addition: each sensor adds
+$H^\top R^{-1} H$ to $Y$ and a matching vector to $y$, as in
+[the model above](#three-radars-unknown-start-information-filter). A sum can be taken in any
+order and in pieces, which is why this form is used to fuse sensors. The costs are a harder
+prediction step, and that the mean has to be solved for, $\hat x = Y^{-1} y$, whenever it is
+wanted. The *extended* information filter (EIF) is the same filter for a nonlinear $h$. Like the
+EKF, it replaces $h$ by its tangent at a linearization point $\bar x$.
+
+**The models.** None is new:
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_eif.rs:models"
 ```
 
-The filter starts from nothing. The covariance form would need $P_0 = \infty$; a large finite
+`constant_velocity` returns the library's `LinearProcess`, built from $F$ and $Q$
+[above](#the-process-model). That type implements `ProcessModel`, `GaussianProcess` and
+`LinearizeProcess` from its matrices. The filter's `predict` calls `transition_jacobian` for $F$,
+`process_noise` for $Q$ and `transition` for $f(\bar x)$.
+The hand-written `ConstantVelocity` implements the same traits and would serve as well. Each radar
+is the `Radar` [above](#the-radar): one struct, three values that differ in `position`. The fused
+update calls `observe` for $h_j$, `observation_jacobian` for $H_j$ and `measurement_noise` for
+$R_j$. So the EIF asks a model for exactly what the EKF asks, the `Gaussian*` and `Linearize*`
+capabilities, and a model that runs in one runs in the other.
+
+**The filter** starts from nothing. The covariance form would need $P_0 = \infty$; a large finite
 $P_0$ is the usual stand-in, but that is still a prior, centred on a guess.
 
 ```rust
@@ -416,16 +624,18 @@ enough. It does have to be a real guess, though. While it has no mean, the libra
 1 km from the target. In a modified run that linearized there, the first estimate was about
 150 m off rather than 12 m, and the mean NEES was 38.
 
-**One scan.** Each radar's contribution is computed on its own with
-`InformationContribution::from_measurement`, all at the same $\bar x$, as a node beside each radar
-would compute and send it:
+**One scan.** The filter first predicts to the scan's time, which works on a singular $Y$. Each
+radar's contribution is then computed on its own with `InformationContribution::from_measurement`,
+all at the same $\bar x$, as a node beside each radar would compute and send it:
 
-```math
+$$
 \Delta Y_j = H_j^\top R_j^{-1} H_j, \qquad
 \Delta y_j = H_j^\top R_j^{-1} \left[ \left(z^{(j)} \boxminus h_j(\bar x)\right) + H_j \bar x \right]
-```
+$$
 
-The three are summed with `combined` and fused once:
+`from_measurement` is where the radar's trait methods are called: it takes any model with
+`GaussianMeasurement` and `LinearizeMeasurement`, a reading and a point. The three contributions
+are summed with `combined` and fused once:
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_eif.rs:scan"
@@ -446,6 +656,10 @@ is first written as the linear sensor it is at $\bar x$:
 ```rust
 --8<-- "estimate-examples/examples/tracking_eif.rs:linearized"
 ```
+
+This is a model built at run time from another model. $H_j$ comes from the radar's
+`observation_jacobian` and $R_j$ from its `measurement_noise`, and `LinearMeasurement::new` turns
+the two matrices into a model with every Gaussian capability. No trait is implemented by hand.
 
 The filter's own `update` on each radar in turn is not the same thing. It linearizes each radar at
 the mean the previous one left, so the radars no longer share $\bar x$. The sum rule, and with it
@@ -537,38 +751,114 @@ Four filters run on the same data:
 
 ### Code
 
-The mode is the RBPF's sampled part $x^n$ and the kinematic state its linear part $x^l$. The mode
-never depends on $x$, so the coupling has dimension zero, and `linear_step` hands each particle's
-KF the transition for the mode it just drew:
+**The Rao-Blackwellized particle filter.** A particle filter represents the belief by weighted
+samples of the whole state. That copes with any model, but the number of particles it needs grows
+quickly with the dimension. Here most of the state does not need sampling. If the mode sequence
+were known, the model would be linear and Gaussian, and a Kalman filter would be exact. So the
+RBPF samples only the mode, and attaches a Kalman filter to each sample:
+
+$$
+p(m_{0:k}, x_k \mid z_{1:k}) =
+\underbrace{p(x_k \mid m_{0:k}, z_{1:k})}_{\text{one KF per particle}}\;
+\underbrace{p(m_{0:k} \mid z_{1:k})}_{\text{the particles}} .
+$$
+
+Each step, every particle $i$ draws its next mode from its row of $\Pi$. Its KF predicts with
+$F(m^i_k)$ and updates on $z_k$. The particle's weight is then multiplied by how well its KF
+predicted the measurement,
+
+$$
+w^i_k \propto w^i_{k-1}\; \mathcal{N}\!\left(z_k;\ H \hat x^{i-}_k,\ S^i_k\right),
+$$
+
+so particles whose mode history explains the data gain weight, and resampling replaces the rest.
+The library calls the sampled part $x^n$ and the linear part $x^l$; here $x^n = m$ and $x^l = x$.
+
+**What the RBPF asks of a model.** A conditionally linear model describes the pair
+$(x^n, x^l)$, so its base trait is `ProcessModel<(Mode, Vector4<f64>)>`. Its capability is
+neither `GaussianProcess` nor `SampleProcess` but a third, with a little of each: a random draw
+for the sampled part and matrices for the linear part.
+
+| Math | Trait method | In this example |
+|---|---|---|
+| draw the sampled part, $m_{k+1} \sim \Pi_{m_k, \cdot}$ | `ConditionallyLinearProcess::nonlinear_step` | a row of $\Pi$ and one uniform draw |
+| how $x^n$ depends on $x^l$ | `type Coupling` and `couple` | not at all: dimension zero, `U0` |
+| $x^l_{k+1} = A^l x^l_k + f^l + w^l$, $w^l \sim \mathcal{N}(0, Q^l)$ | `linear_step`, returning `LinearStep { transition, offset, noise }` | $F(m_{k+1})$, $0$, $Q$ |
+| $z = h(x^n) \boxplus (C x^l + e)$, $e \sim \mathcal{N}(0, R)$ | `ConditionallyLinearMeasurement::linear_observation`, returning `LinearObservation { offset, matrix, noise }` | $0$, $H$, $R$ |
+
+The RBPF's `predict` calls `nonlinear_step`, `couple` and `linear_step` once per particle, and its
+`update` calls `linear_observation` once per particle. The constant-velocity model and the
+position sensor are the `LinearProcess` and `LinearMeasurement` [above](#the-process-model),
+unchanged. The models below are written in the example file, because only this variant needs
+them.
+
+**The mode** is the sampled state. It is a plain enum, with no manifold structure: the RBPF never
+averages or differentiates it.
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:mode"
+```
+
+Its Markov chain is two methods on the enum, a row of $\Pi$ and a draw from that row:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:mode_chain"
+```
+
+**The process model.** The struct holds one transition matrix per mode and the shared $Q$. The
+base trait declares it a process on the pair, with no input. `nonlinear_step` draws the next mode
+with the generator the filter passes in, so the model holds no random state of its own.
+`linear_step` hands each particle's KF the transition for the mode it just drew:
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_rbpf.rs:maneuvering"
 ```
 
-The v0.1 position sensor becomes a conditionally linear measurement by reading its $H$ and $R$
-through the linearization traits, with $h(x^n) = 0$:
+The constructor reads $F(\mathrm{CV})$ and $Q$ out of the linear model through its
+`transition_jacobian` and `process_noise`, and adds the two turns:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:maneuvering_new"
+```
+
+The turn matrix is $F_{\mathrm{CT}}(\omega)$ from
+[the model above](#maneuvering-target-rbpf-stretch), written out:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_rbpf.rs:turn"
+```
+
+**The measurement model.** The position sensor reads $z = H x + v$ whatever the mode. It becomes
+a conditionally linear measurement by a wrapper that reads its $H$ and $R$ through the
+linearization traits and reports $h(x^n) = 0$:
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_rbpf.rs:sensor"
 ```
 
-The models, and the filters, all starting from the same prior:
+**Building the models:**
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_rbpf.rs:models"
 ```
 
+**The filters** all start from the same prior. A particle is a mode paired with a KF on $x$, and
+the RBPF is built from a vector of them and its own random number generator:
+
 ```rust
 --8<-- "estimate-examples/examples/tracking_rbpf.rs:filters"
 ```
 
-Each step, the RBPF predicts and updates like any other filter. Its point estimate is the
+**One step.** The RBPF predicts and updates like any other filter. Its point estimate is the
 moment-matched mixture of the particles' KFs, and the mode probabilities are the particles'
 weights summed by mode:
 
 ```rust
 --8<-- "estimate-examples/examples/tracking_rbpf.rs:step"
 ```
+
+The three Kalman filters run on the same fixes with `predict` and `update` as in
+[The filters](#the-filters) above. They differ only in the process model each is handed.
 
 ### Results
 

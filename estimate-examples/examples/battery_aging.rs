@@ -9,14 +9,41 @@
 //! and $R_0$, runs beside them. Each run's cell starts off the datasheet by the spread the filter
 //! assumes. See `docs/examples/battery.md`.
 //!
+//! # The models
+//!
+//! The models are defined in `estimate-battery/src/lib.rs`. Putting two parameters in the state
+//! makes the process nonlinear, so it is written out trait by trait, where the two-state process
+//! was a ready-made `LinearProcess`.
+//!
+//! | Model | What it is | Traits it implements |
+//! |---|---|---|
+//! | `AgingProcess` | the cell's dynamics on $(\text{SoC}, V_1, R_0, c)$, with the measured current as its input | `ProcessModel` (the input type), `GaussianProcess` (`transition`, `process_noise`), `LinearizeProcess` (`transition_jacobian`) |
+//! | `AgingVoltage` | the terminal voltage, with $R_0$ read from the state | `MeasurementModel` (the measurement type), `GaussianMeasurement` (`observe`, `measurement_noise`), `LinearizeMeasurement` (`observation_jacobian`) |
+//! | `process`, `TerminalVoltage` | the two-state models of the `battery` example, inside the datasheet estimator | as in `battery.rs` |
+//! | `Cell`, `Sensors`, `Aging` | the parameters the models are built from | plain structs, no traits |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `Cycler` | the current profile: discharge, rest, charge, rest, switching on the true SoC |
+//! | `aged` | the true $R_0$ and $c$ as the cell wears |
+//! | `models` | the datasheet cell, the sensors, the aging assumptions and the process that advances the truth |
+//! | `TrueCell` | the simulated cell: its state, its readings (`measure`) and its step (`advance`) |
+//! | `Estimators` | the four estimators; `Estimators::step` gives each the same reading |
+//! | `Scores`, `FixedScores`, `Results` | NEES, NIS and errors per estimator, and what else the runs accumulate |
+//! | `drive` | one Monte Carlo run: simulate the cell, estimate, score, write the CSV |
+//! | `main` | runs every drive, then reports, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example battery_aging`. It prints the harness
 //! summary, then the SoC, $R_0$ and capacity errors after settling, and the parameter errors at the
 //! end of the run. It writes one CSV per run under `target/examples/battery_aging/`, a row every
 //! 10 s, and `--figure` redraws `docs/examples/figures/battery_aging_*.svg`. It exits with an
-//! error if an augmented
-//! filter's mean NEES leaves its bounds after settling, if its NIS leaves its bounds on too many
-//! steps, if a full-length run ends with the capacity or $R_0$ off by more than a set tolerance,
-//! or if the `f32` UKF strays from the `f64` one.
+//! error if an augmented filter's mean NEES leaves its bounds after settling, if its NIS leaves
+//! its bounds on too many steps, if a full-length run ends with the capacity or $R_0$ off by more
+//! than a set tolerance, or if the `f32` UKF strays from the `f64` one.
 
 use std::error::Error;
 use std::f64::consts::PI;
@@ -353,23 +380,214 @@ fn widen(estimate: &AgingEstimate<f32>) -> AgingEstimate<f64> {
     }
 }
 
-/// Everything accumulated over the runs.
-#[derive(Debug)]
-struct Experiment {
-    /// The cell as its datasheet gives it.
+/// The models of the scenario: the cell as the filters believe it, and how they assume it ages.
+struct Models {
+    /// The cell as its datasheet gives it. Each run's true cell differs from it.
     cell: Cell<f64>,
-    /// The sensors.
+    /// The sample period, the sensors' noise and the model error $Q_0$.
     sensors: Sensors<f64>,
     /// The aging assumptions, which also give the spread of each run's cell about the datasheet.
     aging: Aging<f64>,
-    /// Samples per run.
-    steps: u32,
-    /// The noise.
-    simulator: Simulator,
-    /// The augmented EKF, the augmented UKF and the augmented UKF in `f32`.
-    scores: (Scores, Scores, Scores),
-    /// The v0.1 EKF, with the datasheet's capacity and $R_0$.
+    /// The augmented dynamics, used here to advance the truth's SoC and $V_1$. Each augmented
+    /// estimator builds its own.
+    process: AgingProcess<f64>,
+}
+
+// --8<-- [start:models]
+/// Builds the datasheet cell, its sensors, the aging assumptions and the augmented process.
+fn models() -> Result<Models, Box<dyn Error>> {
+    let cell = Cell::nmc_3ah()?;
+    let sensors = Sensors::nominal();
+    let aging = Aging::nominal();
+    let process = AgingProcess::new(&cell, &sensors, &aging)?;
+    Ok(Models {
+        cell,
+        sensors,
+        aging,
+        process,
+    })
+}
+// --8<-- [end:models]
+
+/// One sample from the simulated sensors.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// The measured current $\tilde I_k$, in amperes.
+    current: f64,
+    /// The measured terminal voltage $z_k$, in volts.
+    voltage: f64,
+}
+
+/// The simulated cell of one run.
+struct TrueCell {
+    /// Its $R_0$ and $c$ when new.
+    initial: (f64, f64),
+    /// Its state now, $(\text{SoC}, V_1, R_0, c)$.
+    state: Vector4<f64>,
+    /// The cycler that sets its current.
+    cycler: Cycler,
+}
+
+impl TrueCell {
+    // --8<-- [start:truth]
+    /// A new cell at the true initial SoC, rested, about to be discharged.
+    ///
+    /// Its parameters differ from the datasheet's by the spread the filters assume, so the
+    /// filters' prior on $R_0$ and $c$ is the right one.
+    fn new(models: &Models, simulator: &mut Simulator) -> Self {
+        let (cell, aging) = (&models.cell, &models.aging);
+        let initial = (
+            cell.series_resistance + aging.series_resistance_deviation * simulator.standard_normal(),
+            1.0 / cell.capacity + aging.inverse_capacity_deviation * simulator.standard_normal(),
+        );
+        Self {
+            initial,
+            state: Vector4::new(TRUE_INITIAL_SOC, 0.0, initial.0, initial.1),
+            cycler: Cycler {
+                phase: Phase::Discharge,
+                since: 0.0,
+                cycles: 1,
+            },
+        }
+    }
+    // --8<-- [end:truth]
+
+    /// Reads the simulated sensors at the true current: the current with its bias and noise, and
+    /// the terminal voltage through the cell's true $R_0$.
+    fn measure(&self, models: &Models, current: f64, simulator: &mut Simulator) -> Reading {
+        let (cell, sensors, truth) = (&models.cell, &models.sensors, &self.state);
+        let measured_current = current + CURRENT_BIAS + sensors.current_deviation * simulator.standard_normal();
+        let voltage = cell.ocv.voltage(truth.x) - truth.y - truth.z * current
+            + sensors.voltage_deviation * simulator.standard_normal();
+        Reading {
+            current: measured_current,
+            voltage,
+        }
+    }
+
+    // --8<-- [start:advance]
+    /// Moves the cell from `time` to the next sample: it carries the true current, then wears,
+    /// and the cycler changes phase if the SoC has reached a limit.
+    fn advance(&mut self, models: &Models, time: f64, current: f64) {
+        let next_time = time + models.sensors.time_step;
+        // `AgingProcess::transition` moves the SoC and V1 with the cell's own c, and leaves R0
+        // and c as they are. The wear is then set from the aging schedule.
+        self.state = models.process.transition(&self.state, &Vector1::new(current));
+        (self.state.z, self.state.w) = aged(self.initial, next_time);
+        self.cycler.advance(next_time, self.state.x);
+    }
+    // --8<-- [end:advance]
+}
+
+/// The four estimators that follow one drive.
+struct Estimators {
+    /// The EKF on the augmented state.
+    extended: AgingEstimator<f64, Ekf<Vector4<f64>>>,
+    /// The UKF on the augmented state.
+    unscented: AgingEstimator<f64, Ukf<Vector4<f64>>>,
+    /// The augmented UKF in `f32`, as the microcontroller runs it.
+    single: AgingEstimator<f32, Ukf<Vector4<f32>>>,
+    /// The v0.1 EKF on $(\text{SoC}, V_1)$, which believes the datasheet's capacity and $R_0$.
+    fixed: SocEstimator<f64>,
+}
+
+/// The four estimates of one sample, all in `f64` for scoring.
+struct Estimates {
+    /// The augmented EKF's.
+    extended: AgingEstimate<f64>,
+    /// The augmented UKF's.
+    unscented: AgingEstimate<f64>,
+    /// The `f32` augmented UKF's, widened.
+    single: AgingEstimate<f64>,
+    /// The datasheet EKF's.
+    fixed: Estimate<f64>,
+}
+
+impl Estimators {
+    // --8<-- [start:estimators]
+    /// Starts all four from the same wrong guess of the state of charge.
+    ///
+    /// The augmented estimators start their $R_0$ and $c$ at the datasheet's values, with the
+    /// deviations in `Aging`. The second type parameter picks the filter. The datasheet estimator
+    /// has no parameters in its state: it uses the datasheet's values as constants.
+    fn new(models: &Models) -> Result<Self, Box<dyn Error>> {
+        let (cell, sensors, aging) = (&models.cell, &models.sensors, &models.aging);
+        let extended = AgingEstimator::<f64, Ekf<_>>::new(cell.clone(), sensors, aging, GUESS.0, GUESS.1)?;
+        let unscented = AgingEstimator::<f64, Ukf<_>>::new(cell.clone(), sensors, aging, GUESS.0, GUESS.1)?;
+        let single = AgingEstimator::<f32, Ukf<_>>::new(
+            Cell::nmc_3ah()?,
+            &Sensors::nominal(),
+            &Aging::nominal(),
+            nalgebra::convert(GUESS.0),
+            nalgebra::convert(GUESS.1),
+        )?;
+        let fixed = SocEstimator::<f64>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
+        Ok(Self {
+            extended,
+            unscented,
+            single,
+            fixed,
+        })
+    }
+    // --8<-- [end:estimators]
+
+    // --8<-- [start:step]
+    /// Gives one reading to each estimator, timed by the harness.
+    ///
+    /// Each `step` updates on the voltage, then predicts to the next sample with the current
+    /// held. The augmented estimators do so through `AgingVoltage` and `AgingProcess`, the
+    /// datasheet one through `TerminalVoltage` and the linear `process`.
+    fn step(&mut self, reading: Reading, scores: &mut ScoreSet) -> Result<Estimates, FilterError> {
+        let (extended, unscented, single, fixed) = (
+            &mut self.extended,
+            &mut self.unscented,
+            &mut self.single,
+            &mut self.fixed,
+        );
+        let extended_estimate = scores
+            .extended
+            .metrics
+            .time(|| extended.step(reading.current, reading.voltage))?;
+        let unscented_estimate = scores
+            .unscented
+            .metrics
+            .time(|| unscented.step(reading.current, reading.voltage))?;
+        let single_estimate = scores
+            .single
+            .metrics
+            .time(|| single.step(nalgebra::convert(reading.current), nalgebra::convert(reading.voltage)))?;
+        let fixed_estimate = scores
+            .fixed
+            .metrics
+            .time(|| fixed.step(reading.current, reading.voltage))?;
+        Ok(Estimates {
+            extended: extended_estimate,
+            unscented: unscented_estimate,
+            single: widen(&single_estimate),
+            fixed: fixed_estimate,
+        })
+    }
+    // --8<-- [end:step]
+}
+
+/// The four estimators' scores.
+#[derive(Debug)]
+struct ScoreSet {
+    /// The augmented EKF's.
+    extended: Scores,
+    /// The augmented UKF's.
+    unscented: Scores,
+    /// The `f32` augmented UKF's.
+    single: Scores,
+    /// The datasheet EKF's, against the truth's SoC and $V_1$.
     fixed: FixedScores,
+}
+
+/// Everything accumulated over the runs.
+#[derive(Debug)]
+struct Results {
+    /// NEES, NIS, runtime and errors, per estimator.
+    scores: ScoreSet,
     /// The largest $\lvert \text{SoC}_{32} - \text{SoC}_{64} \rvert$ of the augmented UKF, and of
     /// its capacity as a fraction.
     precision: (f64, f64),
@@ -379,110 +597,89 @@ struct Experiment {
     run_zero: Vec<Row>,
 }
 
-impl Experiment {
-    /// Simulates one run and runs every estimator on it.
-    fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let (cell, sensors, aging) = (&self.cell, &self.sensors, &self.aging);
-        // --8<-- [start:estimators]
-        let mut extended = AgingEstimator::<f64, Ekf<_>>::new(cell.clone(), sensors, aging, GUESS.0, GUESS.1)?;
-        let mut unscented = AgingEstimator::<f64, Ukf<_>>::new(cell.clone(), sensors, aging, GUESS.0, GUESS.1)?;
-        let mut single = AgingEstimator::<f32, Ukf<_>>::new(
-            Cell::nmc_3ah()?,
-            &Sensors::nominal(),
-            &Aging::nominal(),
-            nalgebra::convert(GUESS.0),
-            nalgebra::convert(GUESS.1),
-        )?;
-        let mut fixed = SocEstimator::<f64>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
-        // --8<-- [end:estimators]
-        // --8<-- [start:truth]
-        // This cell's parameters differ from the datasheet's by the spread the filters assume.
-        let initial = (
-            cell.series_resistance + aging.series_resistance_deviation * self.simulator.standard_normal(),
-            1.0 / cell.capacity + aging.inverse_capacity_deviation * self.simulator.standard_normal(),
-        );
-        let truth_process = AgingProcess::new(cell, sensors, aging)?;
-        let mut truth = Vector4::new(TRUE_INITIAL_SOC, 0.0, initial.0, initial.1);
-        // --8<-- [end:truth]
-        let mut cycler = Cycler {
-            phase: Phase::Discharge,
-            since: 0.0,
-            cycles: 1,
-        };
-        let mut csv = Csv::create("battery_aging", &format!("run_{run:03}.csv"), &CSV_COLUMNS)?;
-        for step in 0..self.steps {
-            let index = usize::try_from(step)?;
-            let time = f64::from(step) * sensors.time_step;
-            let current = cycler.current(time);
-            let measured_current =
-                current + CURRENT_BIAS + sensors.current_deviation * self.simulator.standard_normal();
-            let voltage = cell.ocv.voltage(truth.x) - truth.y - truth.z * current
-                + sensors.voltage_deviation * self.simulator.standard_normal();
-            // --8<-- [start:step]
-            let extended_estimate = self
-                .scores
-                .0
-                .metrics
-                .time(|| extended.step(measured_current, voltage))?;
-            let unscented_estimate = self
-                .scores
-                .1
-                .metrics
-                .time(|| unscented.step(measured_current, voltage))?;
-            // --8<-- [end:step]
-            let single_estimate = self
-                .scores
-                .2
-                .metrics
-                .time(|| single.step(nalgebra::convert(measured_current), nalgebra::convert(voltage)))?;
-            let single_estimate = widen(&single_estimate);
-            let fixed_estimate = self.fixed.metrics.time(|| fixed.step(measured_current, voltage))?;
-            self.scores.0.record(index, time, &extended_estimate, &truth)?;
-            self.scores.1.record(index, time, &unscented_estimate, &truth)?;
-            self.scores.2.record(index, time, &single_estimate, &truth)?;
-            self.fixed.record(index, time, &fixed_estimate, &truth)?;
-            self.precision = (
-                self.precision
-                    .0
-                    .max((single_estimate.soc - unscented_estimate.soc).abs()),
-                self.precision
-                    .1
-                    .max((single_estimate.capacity() / unscented_estimate.capacity() - 1.0).abs()),
-            );
-            let row = Row {
-                time,
-                current,
-                measured: (measured_current, voltage),
-                truth,
-                augmented: unscented_estimate,
-                fixed: fixed_estimate,
-            };
-            if step.is_multiple_of(CSV_EVERY) {
-                csv.row(&row.values())?;
-            }
-            if run == 0 {
-                self.run_zero.push(row);
-            }
-            // --8<-- [start:advance]
-            // The cell moves on with the true current, then wears.
-            let next_time = time + sensors.time_step;
-            truth = truth_process.transition(&truth, &Vector1::new(current));
-            (truth.z, truth.w) = aged(initial, next_time);
-            cycler.advance(next_time, truth.x);
-            // --8<-- [end:advance]
+impl Results {
+    /// No runs yet.
+    fn new(options: &Options) -> Self {
+        Self {
+            scores: ScoreSet {
+                extended: Scores::new(options),
+                unscented: Scores::new(options),
+                single: Scores::new(options),
+                fixed: FixedScores {
+                    metrics: MonteCarlo::new(options.runs, options.steps),
+                    settled: (0.0, 0.0, 0.0),
+                },
+            },
+            precision: (0.0, 0.0),
+            cycles: 0,
+            run_zero: Vec::new(),
         }
-        csv.finish()?;
-        self.scores.0.finish_run();
-        self.scores.1.finish_run();
-        self.scores.2.finish_run();
-        if run == 0 {
-            self.cycles = cycler.cycles;
-        }
-        Ok(())
     }
 }
 
-// --8<-- [start:main]
+/// One Monte Carlo run: cycles a simulated cell as it wears, runs every estimator on its
+/// readings, scores them and writes the run's CSV.
+fn drive(
+    run: u32,
+    models: &Models,
+    steps: u32,
+    simulator: &mut Simulator,
+    results: &mut Results,
+) -> Result<(), Box<dyn Error>> {
+    let mut estimators = Estimators::new(models)?;
+    let mut cell = TrueCell::new(models, simulator);
+    let mut csv = Csv::create("battery_aging", &format!("run_{run:03}.csv"), &CSV_COLUMNS)?;
+    for step in 0..steps {
+        let index = usize::try_from(step)?;
+        let time = f64::from(step) * models.sensors.time_step;
+        // Simulate: the current the cycler asks for now, and what the sensors read.
+        let current = cell.cycler.current(time);
+        let reading = cell.measure(models, current, simulator);
+        // Estimate: each estimator updates on the voltage and predicts to the next sample.
+        let estimates = estimators.step(reading, &mut results.scores)?;
+        // Score: each estimate against the truth at this sample, parameters included.
+        let (scores, truth) = (&mut results.scores, cell.state);
+        scores.extended.record(index, time, &estimates.extended, &truth)?;
+        scores.unscented.record(index, time, &estimates.unscented, &truth)?;
+        scores.single.record(index, time, &estimates.single, &truth)?;
+        scores.fixed.record(index, time, &estimates.fixed, &truth)?;
+        results.precision = (
+            results
+                .precision
+                .0
+                .max((estimates.single.soc - estimates.unscented.soc).abs()),
+            results
+                .precision
+                .1
+                .max((estimates.single.capacity() / estimates.unscented.capacity() - 1.0).abs()),
+        );
+        let row = Row {
+            time,
+            current,
+            measured: (reading.current, reading.voltage),
+            truth,
+            augmented: estimates.unscented,
+            fixed: estimates.fixed,
+        };
+        if step.is_multiple_of(CSV_EVERY) {
+            csv.row(&row.values())?;
+        }
+        if run == 0 {
+            results.run_zero.push(row);
+        }
+        // Advance: the true cell moves on with the true current, then wears.
+        cell.advance(models, time, current);
+    }
+    csv.finish()?;
+    results.scores.extended.finish_run();
+    results.scores.unscented.finish_run();
+    results.scores.single.finish_run();
+    if run == 0 {
+        results.cycles = cell.cycler.cycles;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 34,
@@ -490,32 +687,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 61_200,
         figure: false,
     })?;
-    let mut experiment = Experiment {
-        cell: Cell::nmc_3ah()?,
-        sensors: Sensors::nominal(),
-        aging: Aging::nominal(),
-        steps: options.steps,
-        simulator: Simulator::new(options.seed),
-        scores: (Scores::new(&options), Scores::new(&options), Scores::new(&options)),
-        fixed: FixedScores {
-            metrics: MonteCarlo::new(options.runs, options.steps),
-            settled: (0.0, 0.0, 0.0),
-        },
-        precision: (0.0, 0.0),
-        cycles: 0,
-        run_zero: Vec::new(),
-    };
+    let models = models()?;
+    // One seeded simulator serves every run, so the same seed reproduces the same table.
+    let mut simulator = Simulator::new(options.seed);
+    let mut results = Results::new(&options);
     for run in 0..options.runs {
-        experiment.drive(run)?;
+        drive(run, &models, options.steps, &mut simulator, &mut results)?;
     }
-    // --8<-- [end:main]
-    report(&experiment, options.runs);
+    report(&models, &results, options.runs);
     if options.figure {
-        for path in figures(&experiment)? {
+        for path in figures(&models, &results)? {
             println!("figure: {}", path.display());
         }
     }
-    check(&experiment, options.runs)
+    check(&models, &results, options.runs)
 }
 
 /// A statistic after the filter settled: the mean of its run averages from `SETTLED_AFTER` on, and
@@ -538,17 +723,22 @@ fn settled(per_step: &[f64], runs: u32, dof: u32) -> (f64, f64) {
 }
 
 /// Whether the run lasted long enough for the aging to be judged.
-fn full_length(experiment: &Experiment) -> bool {
-    experiment
+fn full_length(models: &Models, results: &Results) -> bool {
+    results
         .run_zero
         .last()
-        .is_some_and(|row| row.time + experiment.sensors.time_step >= AGING_DURATION)
+        .is_some_and(|row| row.time + models.sensors.time_step >= AGING_DURATION)
 }
 
 /// Prints the harness summary, the settled errors and the parameter errors at the end.
-fn report(experiment: &Experiment, runs: u32) {
+fn report(models: &Models, results: &Results, runs: u32) {
     println!("{}", Summary::HEADER);
-    let (extended, unscented, single) = &experiment.scores;
+    let ScoreSet {
+        extended,
+        unscented,
+        single,
+        fixed,
+    } = &results.scores;
     let augmented = [
         ("EKF aug.", extended),
         ("UKF aug.", unscented),
@@ -557,16 +747,15 @@ fn report(experiment: &Experiment, runs: u32) {
     for (name, scores) in augmented {
         println!("{}", scores.metrics.summary(name));
     }
-    let fixed = &experiment.fixed;
     println!("{}", fixed.metrics.summary("EKF datasheet"));
-    if let Some(last) = experiment.run_zero.last() {
+    if let Some(last) = results.run_zero.last() {
         println!(
             "run 0: {} cycles in {:.1} h; capacity {:.3} Ah to {:.3} Ah, R0 {:.1} mΩ to {:.1} mΩ",
-            experiment.cycles,
-            (last.time + experiment.sensors.time_step) / 3600.0,
-            1.0 / experiment.run_zero.first().map_or(f64::NAN, |row| row.truth.w) / 3600.0,
+            results.cycles,
+            (last.time + models.sensors.time_step) / 3600.0,
+            1.0 / results.run_zero.first().map_or(f64::NAN, |row| row.truth.w) / 3600.0,
             1.0 / last.truth.w / 3600.0,
-            1000.0 * experiment.run_zero.first().map_or(f64::NAN, |row| row.truth.z),
+            1000.0 * results.run_zero.first().map_or(f64::NAN, |row| row.truth.z),
             1000.0 * last.truth.z,
         );
     }
@@ -605,14 +794,14 @@ fn report(experiment: &Experiment, runs: u32) {
     }
     println!(
         "f32 and f64 augmented UKF differ by at most {:.2e} in SoC and {:.2e} in capacity",
-        experiment.precision.0, experiment.precision.1,
+        results.precision.0, results.precision.1,
     );
 }
 
 /// The figures, from run 0, one sample a minute.
-fn figures(experiment: &Experiment) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (capacity, resistance) = parameter_figures(experiment)?;
-    let (error, soc) = error_figures(experiment)?;
+fn figures(models: &Models, results: &Results) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let (capacity, resistance) = parameter_figures(models, results)?;
+    let (error, soc) = error_figures(results)?;
     Ok(vec![capacity, resistance, error, soc])
 }
 
@@ -622,9 +811,9 @@ fn hours(row: &Row) -> f64 {
 }
 
 /// The capacity and $R_0$ estimates against the truth and the datasheet, with $\pm 3\sigma$.
-fn parameter_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let rows = || experiment.run_zero.iter().step_by(FIGURE_EVERY);
-    let datasheet = &experiment.cell;
+fn parameter_figures(models: &Models, results: &Results) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let rows = || results.run_zero.iter().step_by(FIGURE_EVERY);
+    let datasheet = &models.cell;
     let capacity = Figure::new("time (h)", "capacity (Ah)")
         .band(
             "UKF ±3σ",
@@ -685,8 +874,8 @@ fn parameter_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<
 
 /// The parameter errors as a percentage of the truth, with $\pm 3\sigma$, and the SoC error
 /// against the v0.1 EKF's.
-fn error_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let rows = || experiment.run_zero.iter().step_by(FIGURE_EVERY);
+fn error_figures(results: &Results) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let rows = || results.run_zero.iter().step_by(FIGURE_EVERY);
     let settled_rows = || rows().filter(|row| row.time >= SETTLED_AFTER);
     let error = Figure::new("time (h)", "error, % of the true value")
         .band(
@@ -744,9 +933,14 @@ fn error_figures(experiment: &Experiment) -> Result<(PathBuf, PathBuf), Box<dyn 
 /// Fails if an augmented filter is inconsistent after settling, a full-length run ends with the
 /// parameters off by more than the tolerances, or single precision costs more than
 /// `PRECISION_TOLERANCE`.
-fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
+fn check(models: &Models, results: &Results, runs: u32) -> Result<(), Box<dyn Error>> {
     let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
-    let (extended, unscented, single) = &experiment.scores;
+    let ScoreSet {
+        extended,
+        unscented,
+        single,
+        ..
+    } = &results.scores;
     for (name, scores) in [("EKF", extended), ("UKF", unscented), ("UKF f32", single)] {
         let (nees, _) = settled(&scores.metrics.nees_per_step(), runs, STATE_DIMENSION);
         if !(lower..=upper).contains(&nees) {
@@ -765,7 +959,7 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
             .into());
         }
         let (capacity, resistance) = scores.final_rmse();
-        if full_length(experiment) && (capacity > CAPACITY_TOLERANCE || resistance > RESISTANCE_TOLERANCE) {
+        if full_length(models, results) && (capacity > CAPACITY_TOLERANCE || resistance > RESISTANCE_TOLERANCE) {
             return Err(format!(
                 "augmented {name} ends {:.2}% off in capacity and {:.3} mΩ off in R0, more than {:.0}% or {:.1} mΩ",
                 100.0 * capacity,
@@ -776,10 +970,10 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
             .into());
         }
     }
-    if experiment.precision.0 > PRECISION_TOLERANCE {
+    if results.precision.0 > PRECISION_TOLERANCE {
         return Err(format!(
             "f32 and f64 augmented UKF SoC estimates differ by {:.2e}, more than {PRECISION_TOLERANCE:.0e}",
-            experiment.precision.0
+            results.precision.0
         )
         .into());
     }

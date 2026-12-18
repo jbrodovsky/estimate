@@ -7,6 +7,34 @@
 //! `estimate_examples::navigation::Pose`, whose ⊟ wraps the heading difference, and the naive
 //! EKF uses `Vector3<f64>`, where it is plain subtraction. See `docs/examples/navigation.md`.
 //!
+//! # The models
+//!
+//! The state and the three models are defined in `estimate-examples/src/navigation.rs`, where each
+//! `impl` block is the code you would write for a model of your own. The naive baseline's models
+//! are defined in this file.
+//!
+//! | Model | What it is | Traits it implements | Defined in |
+//! |---|---|---|---|
+//! | `Pose` | the state $(p, \theta)$ | `Manifold` (`boxplus`, `boxminus`), so the heading wraps | `src/navigation.rs` |
+//! | `Unicycle` | the motion, $f$, $Q$ and $F$, with an `Odometry` reading as its input | `ProcessModel` (the input type), `GaussianProcess` (`transition`, `process_noise`), `LinearizeProcess` (`transition_jacobian`) | `src/navigation.rs` |
+//! | `Gnss` | a position fix, $z = p + v$ | `MeasurementModel` (the measurement type), `GaussianMeasurement` (`observe`, `measurement_noise`), `LinearizeMeasurement` (`observation_jacobian`) | `src/navigation.rs` |
+//! | `Compass` | a heading, $z = \theta \boxplus v$ on `So2` | the same three as `Gnss` | `src/navigation.rs` |
+//! | `Naive<M>` | the same three models with the state a `Vector3<f64>` | the same traits again, for the other state type | this file |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `Naive` | the baseline's models: the shared ones, re-declared for a vector state |
+//! | `models`, `prior` | build the models and the prior from the constants below |
+//! | `Drive` | the simulated vehicle: `Drive::epoch` moves the truth and reads the sensors |
+//! | `Navigators` | the two filters; `Navigators::step` is the predict/update recursion |
+//! | `Scores`, `Metrics` | NEES, NIS and errors over the runs, and run 0 for the figures |
+//! | `drive` | one Monte Carlo run: simulate, filter, record |
+//! | `main` | runs every drive, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example navigation`. It prints the harness
 //! summary for each filter and sensor, then position and heading errors. It writes one CSV per run
 //! under `target/examples/navigation/`, and `--figure` redraws
@@ -68,6 +96,23 @@ const WRAP_WINDOW: (f64, f64) = (1.0, 2.0);
 /// State dimension $n$, the NEES degrees of freedom.
 const STATE_DIMENSION: u32 = 3;
 
+/// The CSV columns, one row per epoch.
+const COLUMNS: [&str; 13] = [
+    "time",
+    "true_x",
+    "true_y",
+    "true_heading",
+    "compass",
+    "manifold_x",
+    "manifold_y",
+    "manifold_heading",
+    "naive_x",
+    "naive_y",
+    "naive_heading",
+    "manifold_compass_innovation",
+    "naive_compass_innovation",
+];
+
 /// The naive baseline's state: $(p_x, p_y, \theta) \in \mathbb{R}^3$, the heading a plain number.
 fn to_pose(state: &Vector3<f64>) -> Pose {
     Pose {
@@ -89,10 +134,16 @@ fn to_vector(pose: &Pose) -> Vector3<f64> {
 #[derive(Clone, Copy, Debug)]
 struct Naive<M>(M);
 
+// The model traits take the state as a type parameter, so one model can be declared for a second
+// state type. Each impl below is the layer for `Vector3<f64>` that `Unicycle`, `Gnss` and `Compass`
+// already have for `Pose`, and each forwards to it.
+
+// Layer 1 for the process: the same input, on the vector state.
 impl ProcessModel<Vector3<f64>> for Naive<Unicycle> {
     type Input = Odometry;
 }
 
+// Layer 2: f and Q, by converting the vector to a pose and back.
 impl GaussianProcess<Vector3<f64>> for Naive<Unicycle> {
     fn transition(&self, state: &Vector3<f64>, odometry: &Odometry) -> Vector3<f64> {
         to_vector(&self.0.transition(&to_pose(state), odometry))
@@ -102,12 +153,15 @@ impl GaussianProcess<Vector3<f64>> for Naive<Unicycle> {
     }
 }
 
+// Layer 2: F. The tangent coordinates of a pose are (δp, δθ), the same as the vector's, so the
+// unicycle's analytic Jacobian carries over unchanged.
 impl LinearizeProcess<Vector3<f64>> for Naive<Unicycle> {
     fn transition_jacobian(&self, state: &Vector3<f64>, odometry: &Odometry) -> Result<Matrix3<f64>, FilterError> {
         self.0.transition_jacobian(&to_pose(state), odometry)
     }
 }
 
+// GNSS on the vector state: the reading is a position either way.
 impl MeasurementModel<Vector3<f64>> for Naive<Gnss> {
     type Z = Vector2<f64>;
 }
@@ -127,6 +181,9 @@ impl LinearizeMeasurement<Vector3<f64>> for Naive<Gnss> {
     }
 }
 
+// The compass on the vector state. This is the one place the baseline differs: the reading is
+// declared as a `Vector1`, a plain number, where `Compass` declares an `So2`. The filter computes
+// the innovation with the measurement type's ⊟, which for a vector is subtraction.
 impl MeasurementModel<Vector3<f64>> for Naive<Compass> {
     type Z = Vector1<f64>;
 }
@@ -147,6 +204,191 @@ impl LinearizeMeasurement<Vector3<f64>> for Naive<Compass> {
     }
 }
 // --8<-- [end:naive]
+
+/// The models the filters share, and the truth's motion.
+#[derive(Clone, Copy, Debug)]
+struct Models {
+    /// Odometry, with the reading noise and slip in its process noise.
+    unicycle: Unicycle,
+    /// The truth's motion: the commanded input exactly, up to slip.
+    truth_motion: Unicycle,
+    /// GNSS position.
+    gnss: Gnss,
+    /// Compass heading.
+    compass: Compass,
+}
+
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// `Unicycle`, `Gnss` and `Compass` are structs with hand-written trait impls in
+/// `estimate_examples::navigation`. A model is only its parameters: building one computes nothing.
+fn models() -> Models {
+    let (slip_position, slip_heading) = SLIP_DEVIATION;
+    // Q₀, the slip added on every odometry step, in the tangent space (δp, δθ).
+    let slip = Matrix3::from_diagonal(&Vector3::new(
+        slip_position.powi(2),
+        slip_position.powi(2),
+        slip_heading.powi(2),
+    ));
+    let unicycle = Unicycle {
+        time_step: ODOMETRY_STEP,
+        speed_deviation: SPEED_DEVIATION,
+        turn_rate_deviation: TURN_RATE_DEVIATION,
+        slip,
+    };
+    Models {
+        unicycle,
+        // The odometry noise is in the readings the filters get, not in the truth's motion, so the
+        // simulator steps the truth with a copy of the model that has slip only.
+        truth_motion: Unicycle {
+            speed_deviation: 0.0,
+            turn_rate_deviation: 0.0,
+            ..unicycle
+        },
+        gnss: Gnss {
+            deviation: GNSS_DEVIATION,
+        },
+        compass: Compass {
+            deviation: COMPASS_DEVIATION_DEGREES.to_radians(),
+        },
+    }
+}
+// --8<-- [end:models]
+
+/// The prior $\mathcal{N}(\bar x_0, P_0)$, the same for every run: at the origin, on the weave's
+/// initial heading. The covariance is in the tangent space, $(\delta_p, \delta_\theta)$.
+fn prior() -> (Pose, Matrix3<f64>) {
+    let (position_deviation, heading_deviation) = PRIOR_DEVIATION;
+    let covariance = Matrix3::from_diagonal(&Vector3::new(
+        position_deviation.powi(2),
+        position_deviation.powi(2),
+        heading_deviation.to_radians().powi(2),
+    ));
+    let mean = Pose {
+        position: Vector2::zeros(),
+        heading: WEAVE.initial_heading(),
+    };
+    (mean, covariance)
+}
+
+/// What the sensors gave the filters over one 10 Hz epoch.
+#[derive(Clone, Debug)]
+struct Readings {
+    /// The odometry readings since the last epoch, oldest first.
+    odometry: Vec<Odometry>,
+    /// The GNSS fix at the end of the epoch.
+    fix: Vector2<f64>,
+    /// The compass reading at the end of the epoch.
+    heading: So2<f64>,
+}
+
+/// The simulated vehicle: the truth, which the filters never see.
+#[derive(Clone, Copy, Debug)]
+struct Drive {
+    /// The true pose.
+    truth: Pose,
+    /// Seconds since the start.
+    time: f64,
+}
+
+impl Drive {
+    /// Starts a drive from a draw of the prior, so the filters' prior is the right one.
+    fn start(prior: &(Pose, Matrix3<f64>), simulator: &mut Simulator) -> Result<Self, FilterError> {
+        let (prior_mean, prior_covariance) = prior;
+        Ok(Self {
+            truth: prior_mean.boxplus(&simulator.tangent_noise(prior_mean, prior_covariance)?),
+            time: 0.0,
+        })
+    }
+
+    /// Drives one epoch and reads the sensors at its end.
+    ///
+    /// The truth follows the commanded input and picks up slip. Each odometry reading is the
+    /// commanded input plus noise, which is what the unicycle's $Q$ describes.
+    fn epoch(&mut self, models: &Models, simulator: &mut Simulator) -> Result<Readings, FilterError> {
+        let mut odometry = Vec::new();
+        for _ in 0..ODOMETRY_STEPS_PER_EPOCH {
+            // The command at the middle of the step.
+            let commanded = WEAVE.command(self.time + 0.5 * ODOMETRY_STEP);
+            self.truth = simulator.advance(&models.truth_motion, &self.truth, &commanded)?;
+            odometry.push(Odometry {
+                speed: SPEED_DEVIATION.mul_add(simulator.standard_normal(), commanded.speed),
+                turn_rate: TURN_RATE_DEVIATION.mul_add(simulator.standard_normal(), commanded.turn_rate),
+            });
+            self.time += ODOMETRY_STEP;
+        }
+        // The simulator draws each reading from the same measurement model the filters use.
+        let fix = simulator.measure(&models.gnss, &self.truth)?;
+        let heading = simulator.measure(&models.compass, &self.truth)?;
+        Ok(Readings { odometry, fix, heading })
+    }
+}
+
+/// The two filters that follow one drive.
+struct Navigators {
+    /// The EKF on the pose manifold.
+    manifold: Ekf<Pose>,
+    /// The same filter type on $\mathbb{R}^3$: the baseline.
+    naive: Ekf<Vector3<f64>>,
+}
+
+/// What one filter's two updates of an epoch reported: innovation, NIS and log-likelihood.
+struct Reports {
+    /// The GNSS update's report.
+    gnss: GaussianReport<f64, U2>,
+    /// The compass update's report.
+    compass: GaussianReport<f64, U1>,
+}
+
+// --8<-- [start:filters]
+impl Navigators {
+    /// Starts both filters from the same prior. They differ only in their state type.
+    fn new(prior: &(Pose, Matrix3<f64>)) -> Result<Self, FilterError> {
+        let (prior_mean, prior_covariance) = *prior;
+        Ok(Self {
+            manifold: Ekf::new(prior_mean, Dense::new(prior_covariance)?)?,
+            naive: Ekf::new(to_vector(&prior_mean), Dense::new(prior_covariance)?)?,
+        })
+    }
+
+    /// One 10 Hz epoch of the recursion for each filter: a prediction per odometry reading, then a
+    /// GNSS update and a compass update. Each closure is timed for the runtime column.
+    ///
+    /// Returns the manifold EKF's reports, then the naive EKF's.
+    fn step(
+        &mut self,
+        models: &Models,
+        readings: &Readings,
+        scores: &mut Scores,
+    ) -> Result<(Reports, Reports), FilterError> {
+        let (manifold, naive) = (&mut self.manifold, &mut self.naive);
+        let manifold_reports = scores.manifold.estimate.time(|| {
+            // Predict: x⁻ = f(x, ũ), P⁻ = F P Fᵀ + Q, once per odometry reading.
+            for reading in &readings.odometry {
+                manifold.predict(&models.unicycle, reading)?;
+            }
+            // Update: two sensors at the same time are two updates, one after the other.
+            Ok::<_, FilterError>(Reports {
+                gnss: manifold.update(&models.gnss, &readings.fix)?,
+                compass: manifold.update(&models.compass, &readings.heading)?,
+            })
+        })?;
+        let naive_reports = scores.naive.estimate.time(|| {
+            for reading in &readings.odometry {
+                naive.predict(&Naive(models.unicycle), reading)?;
+            }
+            // The baseline is handed the compass reading as a number.
+            let heading = Vector1::new(readings.heading.radians());
+            Ok::<_, FilterError>(Reports {
+                gnss: naive.update(&Naive(models.gnss), &readings.fix)?,
+                compass: naive.update(&Naive(models.compass), &heading)?,
+            })
+        })?;
+        Ok((manifold_reports, naive_reports))
+    }
+}
+// --8<-- [end:filters]
 
 /// Accumulators for one filter: the estimate, and each sensor's innovations.
 #[derive(Debug)]
@@ -196,10 +438,10 @@ impl Metrics {
     }
 
     /// Records each sensor's NIS, and counts a compass innovation that jumped across ±π.
-    fn record_innovations(&mut self, step: usize, gnss: &GaussianReport<f64, U2>, compass: &GaussianReport<f64, U1>) {
-        self.gnss.record_innovation(step, gnss);
-        self.compass.record_innovation(step, compass);
-        if compass.innovation().x.abs().to_degrees() > SPIKE_DEGREES {
+    fn record_innovations(&mut self, step: usize, reports: &Reports) {
+        self.gnss.record_innovation(step, &reports.gnss);
+        self.compass.record_innovation(step, &reports.compass);
+        if reports.compass.innovation().x.abs().to_degrees() > SPIKE_DEGREES {
             self.compass_spikes = self.compass_spikes.saturating_add(1);
         }
     }
@@ -242,69 +484,9 @@ struct Epoch {
     naive_innovation: f64,
 }
 
-/// The models the filters share, and the truth's motion.
-#[derive(Clone, Copy, Debug)]
-struct Models {
-    /// Odometry, with the reading noise and slip in its process noise.
-    unicycle: Unicycle,
-    /// The truth's motion: the commanded input exactly, up to slip.
-    truth_motion: Unicycle,
-    /// GNSS position.
-    gnss: Gnss,
-    /// Compass heading.
-    compass: Compass,
-}
-
-impl Models {
-    /// The scenario's models.
-    fn new() -> Self {
-        // --8<-- [start:models]
-        let (slip_position, slip_heading) = SLIP_DEVIATION;
-        let slip = Matrix3::from_diagonal(&Vector3::new(
-            slip_position.powi(2),
-            slip_position.powi(2),
-            slip_heading.powi(2),
-        ));
-        let unicycle = Unicycle {
-            time_step: ODOMETRY_STEP,
-            speed_deviation: SPEED_DEVIATION,
-            turn_rate_deviation: TURN_RATE_DEVIATION,
-            slip,
-        };
-        let gnss = Gnss {
-            deviation: GNSS_DEVIATION,
-        };
-        let compass = Compass {
-            deviation: COMPASS_DEVIATION_DEGREES.to_radians(),
-        };
-        // --8<-- [end:models]
-        // The odometry noise is in the readings the filters get, not in the truth's motion.
-        let truth_motion = Unicycle {
-            speed_deviation: 0.0,
-            turn_rate_deviation: 0.0,
-            ..unicycle
-        };
-        Self {
-            unicycle,
-            truth_motion,
-            gnss,
-            compass,
-        }
-    }
-}
-
-/// Everything the Monte Carlo runs share: the models, the prior, the random stream and the
-/// accumulators.
+/// Everything accumulated over the Monte Carlo runs.
 #[derive(Debug)]
-struct Experiment {
-    /// The models.
-    models: Models,
-    /// The prior mean and covariance, the same for every run; each run's truth is drawn from it.
-    prior: (Pose, Matrix3<f64>),
-    /// Epochs per run.
-    steps: usize,
-    /// The random stream.
-    simulator: Simulator,
+struct Scores {
     /// The manifold EKF's metrics.
     manifold: Metrics,
     /// The naive EKF's metrics.
@@ -313,103 +495,98 @@ struct Experiment {
     run_zero: Vec<Epoch>,
 }
 
-impl Experiment {
-    /// Runs both filters on one simulated drive, recording into the metrics and the run's CSV.
-    fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let Models {
-            unicycle,
-            truth_motion,
-            gnss,
-            compass,
-        } = self.models;
-        let (prior_mean, prior_covariance) = self.prior;
-        let mut truth = prior_mean.boxplus(&self.simulator.tangent_noise(&prior_mean, &prior_covariance)?);
-        // --8<-- [start:filters]
-        let mut manifold = Ekf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        let mut naive = Ekf::new(to_vector(&prior_mean), Dense::new(prior_covariance)?)?;
-        // --8<-- [end:filters]
-        let mut csv = Csv::create("navigation", &format!("run-{run}.csv"), &COLUMNS)?;
-        let mut time = 0.0;
-        let mut readings = Vec::new();
-        for step in 0..self.steps {
-            readings.clear();
-            for _ in 0..ODOMETRY_STEPS_PER_EPOCH {
-                let commanded = WEAVE.command(time + 0.5 * ODOMETRY_STEP);
-                truth = self.simulator.advance(&truth_motion, &truth, &commanded)?;
-                readings.push(Odometry {
-                    speed: SPEED_DEVIATION.mul_add(self.simulator.standard_normal(), commanded.speed),
-                    turn_rate: TURN_RATE_DEVIATION.mul_add(self.simulator.standard_normal(), commanded.turn_rate),
-                });
-                time += ODOMETRY_STEP;
-            }
-            let fix = self.simulator.measure(&gnss, &truth)?;
-            let heading = self.simulator.measure(&compass, &truth)?;
-            // --8<-- [start:updates]
-            let (manifold_gnss, manifold_compass) = self.manifold.estimate.time(|| {
-                for reading in &readings {
-                    manifold.predict(&unicycle, reading)?;
-                }
-                Ok::<_, FilterError>((manifold.update(&gnss, &fix)?, manifold.update(&compass, &heading)?))
-            })?;
-            let (naive_gnss, naive_compass) = self.naive.estimate.time(|| {
-                for reading in &readings {
-                    naive.predict(&Naive(unicycle), reading)?;
-                }
-                let heading = Vector1::new(heading.radians());
-                Ok::<_, FilterError>((
-                    naive.update(&Naive(gnss), &fix)?,
-                    naive.update(&Naive(compass), &heading)?,
-                ))
-            })?;
-            // --8<-- [end:updates]
-
-            self.manifold
-                .record_innovations(step, &manifold_gnss, &manifold_compass);
-            self.naive.record_innovations(step, &naive_gnss, &naive_compass);
-            let manifold_estimate = *manifold.belief().mean();
-            let manifold_covariance = manifold.belief().covariance().dense();
-            // The naive estimate is scored on the manifold too, so the comparison measures the
-            // filter, not the metric.
-            let naive_estimate = to_pose(naive.belief().mean());
-            let naive_covariance = naive.belief().covariance().dense();
-            let manifold_error = self
-                .manifold
-                .record(step, &manifold_estimate, &manifold_covariance, &truth)?;
-            let naive_error = self.naive.record(step, &naive_estimate, &naive_covariance, &truth)?;
-            csv.row(&[
-                time,
-                truth.position.x,
-                truth.position.y,
-                truth.heading.radians(),
-                heading.radians(),
-                manifold_estimate.position.x,
-                manifold_estimate.position.y,
-                manifold_estimate.heading.radians(),
-                naive_estimate.position.x,
-                naive_estimate.position.y,
-                naive_estimate.heading.radians(),
-                manifold_compass.innovation().x,
-                naive_compass.innovation().x,
-            ])?;
-            if run == 0 {
-                self.run_zero.push(Epoch {
-                    time,
-                    true_heading: truth.heading.degrees(),
-                    compass: heading.degrees(),
-                    manifold_heading: manifold_estimate.heading.degrees(),
-                    naive_heading: naive_estimate.heading.degrees(),
-                    manifold_error: (
-                        manifold_error.z.to_degrees(),
-                        manifold_covariance.m33.sqrt().to_degrees(),
-                    ),
-                    naive_error: naive_error.z.to_degrees(),
-                    naive_innovation: naive_compass.innovation().x.to_degrees(),
-                });
-            }
+impl Scores {
+    /// Empty scores.
+    fn new(options: &Options) -> Self {
+        Self {
+            manifold: Metrics::new(options),
+            naive: Metrics::new(options),
+            run_zero: Vec::new(),
         }
-        csv.finish()?;
-        Ok(())
     }
+
+    /// Scores both posteriors against the truth after one epoch, and returns the epoch's CSV row.
+    ///
+    /// `keep` also stores the epoch for the figures.
+    fn record(
+        &mut self,
+        step: usize,
+        drive: &Drive,
+        readings: &Readings,
+        navigators: &Navigators,
+        reports: &(Reports, Reports),
+        keep: bool,
+    ) -> Result<[f64; 13], FilterError> {
+        let Drive { truth, time } = *drive;
+        let (manifold_reports, naive_reports) = reports;
+        self.manifold.record_innovations(step, manifold_reports);
+        self.naive.record_innovations(step, naive_reports);
+        let manifold_estimate = *navigators.manifold.belief().mean();
+        let manifold_covariance = navigators.manifold.belief().covariance().dense();
+        // The naive estimate is scored on the manifold too, so the comparison measures the
+        // filter, not the metric.
+        let naive_estimate = to_pose(navigators.naive.belief().mean());
+        let naive_covariance = navigators.naive.belief().covariance().dense();
+        let manifold_error = self
+            .manifold
+            .record(step, &manifold_estimate, &manifold_covariance, &truth)?;
+        let naive_error = self.naive.record(step, &naive_estimate, &naive_covariance, &truth)?;
+        if keep {
+            self.run_zero.push(Epoch {
+                time,
+                true_heading: truth.heading.degrees(),
+                compass: readings.heading.degrees(),
+                manifold_heading: manifold_estimate.heading.degrees(),
+                naive_heading: naive_estimate.heading.degrees(),
+                manifold_error: (
+                    manifold_error.z.to_degrees(),
+                    manifold_covariance.m33.sqrt().to_degrees(),
+                ),
+                naive_error: naive_error.z.to_degrees(),
+                naive_innovation: naive_reports.compass.innovation().x.to_degrees(),
+            });
+        }
+        Ok([
+            time,
+            truth.position.x,
+            truth.position.y,
+            truth.heading.radians(),
+            readings.heading.radians(),
+            manifold_estimate.position.x,
+            manifold_estimate.position.y,
+            manifold_estimate.heading.radians(),
+            naive_estimate.position.x,
+            naive_estimate.position.y,
+            naive_estimate.heading.radians(),
+            manifold_reports.compass.innovation().x,
+            naive_reports.compass.innovation().x,
+        ])
+    }
+}
+
+/// One Monte Carlo run: simulates a drive, follows it with both filters, and writes the run's CSV.
+fn drive(
+    run: u32,
+    steps: usize,
+    models: &Models,
+    simulator: &mut Simulator,
+    scores: &mut Scores,
+) -> Result<(), Box<dyn Error>> {
+    let prior = prior();
+    let mut drive = Drive::start(&prior, simulator)?;
+    let mut navigators = Navigators::new(&prior)?;
+    let mut csv = Csv::create("navigation", &format!("run-{run}.csv"), &COLUMNS)?;
+    for step in 0..steps {
+        // Simulate: the truth moves, and the sensors read it.
+        let readings = drive.epoch(models, simulator)?;
+        // Filter: predict through the odometry, update on the fix and the compass.
+        let reports = navigators.step(models, &readings, scores)?;
+        // Score: compare both posteriors with the truth.
+        let row = scores.record(step, &drive, &readings, &navigators, &reports, run == 0)?;
+        csv.row(&row)?;
+    }
+    csv.finish()?;
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -419,56 +596,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 600,
         figure: false,
     })?;
-    let (position_deviation, heading_deviation) = PRIOR_DEVIATION;
-    let prior_covariance = Matrix3::from_diagonal(&Vector3::new(
-        position_deviation.powi(2),
-        position_deviation.powi(2),
-        heading_deviation.to_radians().powi(2),
-    ));
-    let prior_mean = Pose {
-        position: Vector2::zeros(),
-        heading: WEAVE.initial_heading(),
-    };
-    let mut experiment = Experiment {
-        models: Models::new(),
-        prior: (prior_mean, prior_covariance),
-        steps: usize::try_from(options.steps)?,
-        simulator: Simulator::new(options.seed),
-        manifold: Metrics::new(&options),
-        naive: Metrics::new(&options),
-        run_zero: Vec::new(),
-    };
+    let models = models();
+    let steps = usize::try_from(options.steps)?;
+    // One random stream for every run, so a seed reproduces the whole experiment.
+    let mut simulator = Simulator::new(options.seed);
+    let mut scores = Scores::new(&options);
     for run in 0..options.runs {
-        experiment.drive(run)?;
+        drive(run, steps, &models, &mut simulator, &mut scores)?;
     }
 
     println!("{}", Summary::HEADER);
-    experiment.manifold.print("EKF R²×SO(2)");
-    experiment.naive.print("naive EKF R³");
+    scores.manifold.print("EKF R²×SO(2)");
+    scores.naive.print("naive EKF R³");
     if options.figure {
-        for path in figures(&experiment.run_zero, &experiment.manifold, options.runs)? {
+        for path in figures(&scores.run_zero, &scores.manifold, options.runs)? {
             println!("figure: {}", path.display());
         }
     }
-    check(&experiment.manifold, &experiment.naive)
+    check(&scores.manifold, &scores.naive)
 }
-
-/// The CSV columns, one row per epoch.
-const COLUMNS: [&str; 13] = [
-    "time",
-    "true_x",
-    "true_y",
-    "true_heading",
-    "compass",
-    "manifold_x",
-    "manifold_y",
-    "manifold_heading",
-    "naive_x",
-    "naive_y",
-    "naive_heading",
-    "manifold_compass_innovation",
-    "naive_compass_innovation",
-];
 
 /// The figures: the manifold EKF's run-averaged NEES against its 95% bounds, run 0's heading
 /// errors, and run 0's headings around the naive EKF's first compass spike.

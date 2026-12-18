@@ -9,6 +9,33 @@
 //! what single precision costs. The truth has no current bias and the filters no $Q_0$, so the
 //! linearization is the only approximation. See `docs/examples/battery.md`.
 //!
+//! # The models
+//!
+//! The models are the `battery` example's, from `estimate-battery/src/lib.rs`, unchanged. The
+//! state is $x = (\text{SoC}, V_1)$.
+//!
+//! | Model | What it is | Traits it implements | Which filter calls what |
+//! |---|---|---|---|
+//! | `process` | the cell's dynamics, $x_{k+1} = A x_k + B \tilde I_k + w_k$ | none by hand: the library's `LinearProcess` | both call `transition` and `process_noise`; the EKF also `transition_jacobian` |
+//! | `TerminalVoltage` | $h(x) = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I$ | `MeasurementModel`, `GaussianMeasurement`, `LinearizeMeasurement` | both call `observe` and `measurement_noise`; the EKF also `observation_jacobian` |
+//!
+//! Neither model has anything written for the UKF. A model with the Gaussian capabilities already
+//! has all the UKF asks for.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `true_current` | the hybrid cycle the cell is driven with |
+//! | `models` | the cell, its sensors with $Q_0 = 0$, and the process that advances the truth |
+//! | `measure` | the simulated sensors: one current and one voltage reading, with no bias |
+//! | `Estimators` | the EKF, the UKF and the `f32` UKF; `Estimators::step` gives each the same reading |
+//! | `Scores`, `Results` | NEES, NIS, SoC error and convergence per estimator |
+//! | `drive` | one Monte Carlo run: simulate the cell, estimate, score, write the CSV |
+//! | `main` | runs every drive, then reports, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example battery_ukf`. It prints the harness
 //! summary, then the NEES while the filters converge and after, the convergence time, the error
 //! after settling and the `f32`–`f64` difference. It writes one CSV per run under
@@ -23,11 +50,11 @@ use std::path::PathBuf;
 
 use estimate::FilterError;
 use estimate::gaussian::{Ekf, Ukf};
-use estimate::model::GaussianProcess;
+use estimate::model::{GaussianProcess, LinearProcess};
 use estimate_battery::{Cell, Estimate, Sensors, SocEstimator, process};
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
-use nalgebra::{Matrix2, Vector1, Vector2};
+use nalgebra::{Matrix2, U1, U2, Vector1, Vector2};
 
 /// The true initial state of charge, at rest in the flat part of the OCV curve.
 const TRUE_INITIAL_SOC: f64 = 0.40;
@@ -189,19 +216,145 @@ fn widen(estimate: &Estimate<f32>) -> Estimate<f64> {
     }
 }
 
+/// The models of the scenario: the simulated cell and its sensors.
+struct Models {
+    /// The cell's parameters and its OCV curve, as in the v0.1 example.
+    cell: Cell<f64>,
+    /// The v0.1 sensors, with no model error $Q_0$.
+    sensors: Sensors<f64>,
+    /// The cell's dynamics, used here to advance the truth. Each estimator builds its own.
+    process: LinearProcess<f64, U2, U1>,
+}
+
+// --8<-- [start:models]
+/// Builds the cell, its sensors and its process model.
+fn models() -> Result<Models, Box<dyn Error>> {
+    let cell = Cell::nmc_3ah()?;
+    // No current bias in the truth, so no Q0 in the filters: the linearization is the only
+    // approximation left.
+    let sensors = Sensors {
+        model_error: Matrix2::zeros(),
+        ..Sensors::nominal()
+    };
+    let process = process(&cell, &sensors)?;
+    Ok(Models { cell, sensors, process })
+}
+// --8<-- [end:models]
+
+/// One sample from the simulated sensors.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// The measured current $\tilde I_k$, in amperes.
+    current: f64,
+    /// The measured terminal voltage $z_k$, in volts.
+    voltage: f64,
+}
+
+/// Reads the simulated sensors: the true current and terminal voltage, each with noise and
+/// neither with a bias.
+fn measure(models: &Models, truth: &Vector2<f64>, current: f64, simulator: &mut Simulator) -> Reading {
+    let (cell, sensors) = (&models.cell, &models.sensors);
+    let measured_current = current + sensors.current_deviation * simulator.standard_normal();
+    let voltage = cell.ocv.voltage(truth.x) - truth.y - cell.series_resistance * current
+        + sensors.voltage_deviation * simulator.standard_normal();
+    Reading {
+        current: measured_current,
+        voltage,
+    }
+}
+
+/// The three estimators that follow one drive. The second type parameter picks the filter.
+struct Estimators {
+    /// The EKF: it linearizes the OCV curve at its estimate, with the model's Jacobian.
+    extended: SocEstimator<f64, Ekf<Vector2<f64>>>,
+    /// The UKF: it pushes sigma points through the same curve, and calls no Jacobian.
+    unscented: SocEstimator<f64, Ukf<Vector2<f64>>>,
+    /// The UKF in `f32`, as the microcontroller runs it.
+    single: SocEstimator<f32, Ukf<Vector2<f32>>>,
+}
+
+/// The three estimates of one sample, all in `f64` for scoring.
+struct Estimates {
+    /// The EKF's.
+    extended: Estimate<f64>,
+    /// The UKF's.
+    unscented: Estimate<f64>,
+    /// The `f32` UKF's, widened.
+    single: Estimate<f64>,
+}
+
+impl Estimators {
+    // --8<-- [start:estimators]
+    /// Starts all three from the same wrong guess of the state of charge.
+    ///
+    /// The EKF and the UKF are given the same cell and sensors, so they run the same process and
+    /// measurement `impl`s. The `f32` UKF builds its own cell and sensors in `f32`.
+    fn new(models: &Models) -> Result<Self, Box<dyn Error>> {
+        let (cell, sensors) = (&models.cell, &models.sensors);
+        let extended = SocEstimator::<f64, Ekf<_>>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
+        let unscented = SocEstimator::<f64, Ukf<_>>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
+        let single_sensors = Sensors {
+            model_error: Matrix2::zeros(),
+            ..Sensors::nominal()
+        };
+        let single = SocEstimator::<f32, Ukf<_>>::new(
+            Cell::nmc_3ah()?,
+            &single_sensors,
+            nalgebra::convert(GUESS.0),
+            nalgebra::convert(GUESS.1),
+        )?;
+        Ok(Self {
+            extended,
+            unscented,
+            single,
+        })
+    }
+    // --8<-- [end:estimators]
+
+    // --8<-- [start:step]
+    /// Gives one reading to each estimator, timed by the harness.
+    ///
+    /// The call is the same for each: `SocEstimator::step` updates on the voltage, then predicts
+    /// to the next sample with the current held. What differs is inside the filter.
+    fn step(&mut self, reading: Reading, scores: &mut ScoreSet) -> Result<Estimates, FilterError> {
+        let (extended, unscented, single) = (&mut self.extended, &mut self.unscented, &mut self.single);
+        let extended_estimate = scores
+            .extended
+            .metrics
+            .time(|| extended.step(reading.current, reading.voltage))?;
+        let unscented_estimate = scores
+            .unscented
+            .metrics
+            .time(|| unscented.step(reading.current, reading.voltage))?;
+        let single_estimate = scores
+            .single
+            .metrics
+            .time(|| single.step(nalgebra::convert(reading.current), nalgebra::convert(reading.voltage)))?;
+        Ok(Estimates {
+            extended: extended_estimate,
+            unscented: unscented_estimate,
+            single: widen(&single_estimate),
+        })
+    }
+    // --8<-- [end:step]
+}
+
+/// The three estimators' scores.
+#[derive(Debug)]
+struct ScoreSet {
+    /// The EKF's.
+    extended: Scores,
+    /// The UKF's.
+    unscented: Scores,
+    /// The `f32` UKF's.
+    single: Scores,
+}
+
 /// Everything accumulated over the runs.
 #[derive(Debug)]
-struct Experiment {
-    /// The cell.
-    cell: Cell<f64>,
-    /// The sensors: v0.1's, with no $Q_0$.
-    sensors: Sensors<f64>,
-    /// Samples per run.
-    steps: u32,
-    /// The noise.
-    simulator: Simulator,
-    /// The EKF, the UKF and the UKF in `f32`.
-    scores: (Scores, Scores, Scores),
+struct Results {
+    /// NEES, NIS, runtime, settled SoC error and convergence, per estimator.
+    scores: ScoreSet,
     /// The largest $\lvert \text{SoC}_{32} - \text{SoC}_{64} \rvert$ of the UKF.
     precision: f64,
     /// The lowest and highest true SoC over every run.
@@ -210,94 +363,91 @@ struct Experiment {
     run_zero: Vec<Row>,
 }
 
-impl Experiment {
-    /// Simulates one run and runs every estimator on it.
-    fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let (cell, sensors) = (&self.cell, &self.sensors);
-        let truth_process = process(cell, sensors)?;
-        // --8<-- [start:estimators]
-        let mut extended = SocEstimator::<f64, Ekf<_>>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
-        let mut unscented = SocEstimator::<f64, Ukf<_>>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
-        let single_sensors = Sensors {
-            model_error: Matrix2::zeros(),
-            ..Sensors::nominal()
-        };
-        let mut single = SocEstimator::<f32, Ukf<_>>::new(
-            Cell::nmc_3ah()?,
-            &single_sensors,
-            nalgebra::convert(GUESS.0),
-            nalgebra::convert(GUESS.1),
-        )?;
-        // --8<-- [end:estimators]
-        let mut truth = Vector2::new(TRUE_INITIAL_SOC, 0.0);
-        let mut unconverged = (Unconverged::default(), Unconverged::default(), Unconverged::default());
-        let mut csv = Csv::create("battery_ukf", &format!("run_{run:03}.csv"), &CSV_COLUMNS)?;
-        for step in 0..self.steps {
-            let index = usize::try_from(step)?;
-            let time = f64::from(step) * sensors.time_step;
-            let current = true_current(cell.capacity, time);
-            let measured_current = current + sensors.current_deviation * self.simulator.standard_normal();
-            let voltage = cell.ocv.voltage(truth.x) - truth.y - cell.series_resistance * current
-                + sensors.voltage_deviation * self.simulator.standard_normal();
-            // --8<-- [start:step]
-            let extended_estimate = self
-                .scores
-                .0
-                .metrics
-                .time(|| extended.step(measured_current, voltage))?;
-            let unscented_estimate = self
-                .scores
-                .1
-                .metrics
-                .time(|| unscented.step(measured_current, voltage))?;
-            // --8<-- [end:step]
-            let single_estimate = self
-                .scores
-                .2
-                .metrics
-                .time(|| single.step(nalgebra::convert(measured_current), nalgebra::convert(voltage)))?;
-            let single_estimate = widen(&single_estimate);
-            self.scores.0.record(index, time, &extended_estimate, &truth)?;
-            self.scores.1.record(index, time, &unscented_estimate, &truth)?;
-            self.scores.2.record(index, time, &single_estimate, &truth)?;
-            unconverged.0.note(time, &extended_estimate, truth.x);
-            unconverged.1.note(time, &unscented_estimate, truth.x);
-            unconverged.2.note(time, &single_estimate, truth.x);
-            self.precision = self.precision.max((single_estimate.soc - unscented_estimate.soc).abs());
-            self.soc_range = (self.soc_range.0.min(truth.x), self.soc_range.1.max(truth.x));
-            csv.row(&[
-                time,
-                current,
-                measured_current,
-                voltage,
-                truth.x,
-                truth.y,
-                extended_estimate.soc,
-                extended_estimate.polarization,
-                extended_estimate.soc_deviation(),
-                extended_estimate.nis,
-                unscented_estimate.soc,
-                unscented_estimate.polarization,
-                unscented_estimate.soc_deviation(),
-                unscented_estimate.nis,
-                single_estimate.soc,
-            ])?;
-            if run == 0 {
-                self.run_zero.push(Row {
-                    time,
-                    truth: truth.x,
-                    extended: extended_estimate,
-                    unscented: unscented_estimate,
-                });
-            }
-            truth = truth_process.transition(&truth, &Vector1::new(current));
+impl Results {
+    /// No runs yet.
+    fn new(options: &Options) -> Self {
+        Self {
+            scores: ScoreSet {
+                extended: Scores::new(options),
+                unscented: Scores::new(options),
+                single: Scores::new(options),
+            },
+            precision: 0.0,
+            soc_range: (f64::INFINITY, f64::NEG_INFINITY),
+            run_zero: Vec::new(),
         }
-        csv.finish()?;
-        self.scores.0.convergence.push(unconverged.0.time(sensors.time_step));
-        self.scores.1.convergence.push(unconverged.1.time(sensors.time_step));
-        self.scores.2.convergence.push(unconverged.2.time(sensors.time_step));
-        Ok(())
     }
+}
+
+/// One Monte Carlo run: drives the simulated cell through the hybrid cycle, runs every estimator
+/// on its readings, scores them and writes the run's CSV.
+fn drive(
+    run: u32,
+    models: &Models,
+    steps: u32,
+    simulator: &mut Simulator,
+    results: &mut Results,
+) -> Result<(), Box<dyn Error>> {
+    let (cell, sensors) = (&models.cell, &models.sensors);
+    let mut estimators = Estimators::new(models)?;
+    // The truth starts rested in the flat region, which the estimators are not told.
+    let mut truth = Vector2::new(TRUE_INITIAL_SOC, 0.0);
+    let mut unconverged = (Unconverged::default(), Unconverged::default(), Unconverged::default());
+    let mut csv = Csv::create("battery_ukf", &format!("run_{run:03}.csv"), &CSV_COLUMNS)?;
+    for step in 0..steps {
+        let index = usize::try_from(step)?;
+        let time = f64::from(step) * sensors.time_step;
+        // Simulate: the current the cell carries now, and what the sensors read.
+        let current = true_current(cell.capacity, time);
+        let reading = measure(models, &truth, current, simulator);
+        // Estimate: each estimator updates on the voltage and predicts to the next sample.
+        let estimates = estimators.step(reading, &mut results.scores)?;
+        // Score: each estimate against the truth at this sample.
+        let scores = &mut results.scores;
+        scores.extended.record(index, time, &estimates.extended, &truth)?;
+        scores.unscented.record(index, time, &estimates.unscented, &truth)?;
+        scores.single.record(index, time, &estimates.single, &truth)?;
+        unconverged.0.note(time, &estimates.extended, truth.x);
+        unconverged.1.note(time, &estimates.unscented, truth.x);
+        unconverged.2.note(time, &estimates.single, truth.x);
+        results.precision = results
+            .precision
+            .max((estimates.single.soc - estimates.unscented.soc).abs());
+        results.soc_range = (results.soc_range.0.min(truth.x), results.soc_range.1.max(truth.x));
+        csv.row(&[
+            time,
+            current,
+            reading.current,
+            reading.voltage,
+            truth.x,
+            truth.y,
+            estimates.extended.soc,
+            estimates.extended.polarization,
+            estimates.extended.soc_deviation(),
+            estimates.extended.nis,
+            estimates.unscented.soc,
+            estimates.unscented.polarization,
+            estimates.unscented.soc_deviation(),
+            estimates.unscented.nis,
+            estimates.single.soc,
+        ])?;
+        if run == 0 {
+            results.run_zero.push(Row {
+                time,
+                truth: truth.x,
+                extended: estimates.extended,
+                unscented: estimates.unscented,
+            });
+        }
+        // Advance: the true cell moves on with the true current, with no process noise.
+        truth = models.process.transition(&truth, &Vector1::new(current));
+    }
+    csv.finish()?;
+    let scores = &mut results.scores;
+    scores.extended.convergence.push(unconverged.0.time(sensors.time_step));
+    scores.unscented.convergence.push(unconverged.1.time(sensors.time_step));
+    scores.single.convergence.push(unconverged.2.time(sensors.time_step));
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -307,34 +457,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 7200,
         figure: false,
     })?;
-    // --8<-- [start:sensors]
-    // No current bias in the truth, so no Q0 in the filters: the linearization is the only
-    // approximation left.
-    let sensors = Sensors {
-        model_error: Matrix2::zeros(),
-        ..Sensors::nominal()
-    };
-    // --8<-- [end:sensors]
-    let mut experiment = Experiment {
-        cell: Cell::nmc_3ah()?,
-        sensors,
-        steps: options.steps,
-        simulator: Simulator::new(options.seed),
-        scores: (Scores::new(&options), Scores::new(&options), Scores::new(&options)),
-        precision: 0.0,
-        soc_range: (f64::INFINITY, f64::NEG_INFINITY),
-        run_zero: Vec::new(),
-    };
+    let models = models()?;
+    // One seeded simulator serves every run, so the same seed reproduces the same table.
+    let mut simulator = Simulator::new(options.seed);
+    let mut results = Results::new(&options);
     for run in 0..options.runs {
-        experiment.drive(run)?;
+        drive(run, &models, options.steps, &mut simulator, &mut results)?;
     }
-    report(&experiment, options.runs);
+    report(&results, options.runs);
     if options.figure {
-        for path in figures(&experiment, options.runs)? {
+        for path in figures(&results, options.runs)? {
             println!("figure: {}", path.display());
         }
     }
-    check(&experiment, options.runs)
+    check(&results, options.runs)
 }
 
 /// Which steps a statistic is averaged over.
@@ -382,17 +518,21 @@ fn windowed(per_step: &[f64], window: Window, runs: u32, dof: u32) -> (f64, f64)
 }
 
 /// Prints the harness summary, then NEES, NIS and error by window, and convergence.
-fn report(experiment: &Experiment, runs: u32) {
+fn report(results: &Results, runs: u32) {
     println!("{}", Summary::HEADER);
-    let (extended, unscented, single) = &experiment.scores;
+    let ScoreSet {
+        extended,
+        unscented,
+        single,
+    } = &results.scores;
     let estimators = [("EKF", extended), ("UKF", unscented), ("UKF f32", single)];
     for (name, scores) in estimators {
         println!("{}", scores.metrics.summary(name));
     }
     println!(
         "true SoC between {:.1}% and {:.1}%; the flat region is {:.0}% to {:.0}%",
-        100.0 * experiment.soc_range.0,
-        100.0 * experiment.soc_range.1,
+        100.0 * results.soc_range.0,
+        100.0 * results.soc_range.1,
         100.0 * FLAT_REGION.0,
         100.0 * FLAT_REGION.1,
     );
@@ -442,15 +582,15 @@ fn report(experiment: &Experiment, runs: u32) {
     }
     println!(
         "f32 and f64 UKF SoC estimates differ by at most {:.2e}",
-        experiment.precision
+        results.precision
     );
 }
 
 /// The figures: run 0's SoC, its first minutes' SoC error with each filter's $\pm 3\sigma$
 /// envelope, the settled error over the run, and the run-averaged NEES against its bounds.
-fn figures(experiment: &Experiment, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (soc, convergence) = run_figures(&experiment.run_zero)?;
-    let (error, nees) = consistency_figures(experiment, runs)?;
+fn figures(results: &Results, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let (soc, convergence) = run_figures(&results.run_zero)?;
+    let (error, nees) = consistency_figures(results, runs)?;
     Ok(vec![soc, convergence, error, nees])
 }
 
@@ -534,8 +674,8 @@ fn run_figures(run_zero: &[Row]) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
 }
 
 /// Run 0's settled SoC error with $\pm 3\sigma$, and the run-averaged NEES against its bounds.
-fn consistency_figures(experiment: &Experiment, runs: u32) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let run_zero = &experiment.run_zero;
+fn consistency_figures(results: &Results, runs: u32) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let run_zero = &results.run_zero;
     let settled = || {
         run_zero
             .iter()
@@ -585,8 +725,8 @@ fn consistency_figures(experiment: &Experiment, runs: u32) -> Result<(PathBuf, P
             Color::Grey,
             first_minutes().map(|row| (row.time, lower.log10(), upper.log10())),
         )
-        .line("EKF", Color::Orange, log_nees(&experiment.scores.0))
-        .line("UKF", Color::Blue, log_nees(&experiment.scores.1))
+        .line("EKF", Color::Orange, log_nees(&results.scores.extended))
+        .line("UKF", Color::Blue, log_nees(&results.scores.unscented))
         .legend(Corner::UpperRight)
         .save("battery_ukf_nees")?;
     Ok((error, nees))
@@ -595,15 +735,19 @@ fn consistency_figures(experiment: &Experiment, runs: u32) -> Result<(PathBuf, P
 /// Fails if the UKF is inconsistent over the run, the EKF once it has converged, the NIS of either
 /// after settling, a run never converges, or single precision costs more than
 /// `PRECISION_TOLERANCE`.
-fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
+fn check(results: &Results, runs: u32) -> Result<(), Box<dyn Error>> {
     let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
-    let (extended, unscented, single) = &experiment.scores;
+    let ScoreSet {
+        extended,
+        unscented,
+        single,
+    } = &results.scores;
     let judged = [
         ("UKF", unscented, Window::Whole),
         ("UKF f32", single, Window::Whole),
         ("EKF", extended, Window::Consistent),
     ];
-    let duration = experiment.run_zero.last().map_or(0.0, |row| row.time);
+    let duration = results.run_zero.last().map_or(0.0, |row| row.time);
     for (name, scores, window) in judged {
         let (nees, _) = windowed(&scores.metrics.nees_per_step(), window, runs, STATE_DIMENSION);
         let long_enough = !matches!(window, Window::Consistent) || duration >= EKF_CONSISTENT_AFTER;
@@ -624,10 +768,10 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
             return Err(format!("an {name} run took {slowest:.0} s to converge, longer than {SETTLED_AFTER} s").into());
         }
     }
-    if experiment.precision > PRECISION_TOLERANCE {
+    if results.precision > PRECISION_TOLERANCE {
         return Err(format!(
             "f32 and f64 UKF SoC estimates differ by {:.2e}, more than {PRECISION_TOLERANCE:.0e}",
-            experiment.precision
+            results.precision
         )
         .into());
     }

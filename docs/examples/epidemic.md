@@ -4,6 +4,17 @@ Track an outbreak in a closed population from noisy daily case counts, while lea
 transmission rate. Nothing here is navigation, and the measurement model is not Gaussian. The
 same filters still apply, which is the point of the example.
 
+The page assumes you have met Bayes' rule and the Kalman filter. Two things here go beyond them.
+First, the Kalman filter describes its belief by a mean and a covariance, which fits a model that
+is a function plus Gaussian noise. A count of new infections is not that: it is a whole number,
+it cannot be negative, and its spread depends on its size. A **particle filter** drops the
+Gaussian assumption. It holds the belief as a few thousand sampled states, the particles, and
+needs only two things of the model: a way to simulate one day, and the probability of the data
+given a state. Second, the same outbreak can also be approximated by a mean and a covariance, and
+then the **unscented Kalman filter** (UKF) applies, at a small fraction of the cost. This example
+writes the model both ways and runs both filters on the same data. Each section below gives the
+model as equations first, and [Code](#code) then shows how each equation is written as a model.
+
 Issues: [#32](https://github.com/jbrodovsky/estimate/issues/32) (particle filter, UKF, model comparison),
 [#33](https://github.com/jbrodovsky/estimate/issues/33) (delayed reports),
 [#37](https://github.com/jbrodovsky/estimate/issues/37) (EnKF)
@@ -39,6 +50,21 @@ The filters need different things, so the model provides two representations of 
 
 ### Particle filter: chain binomial
 
+A particle filter holds $N$ weighted samples of the state, $\{x^i, w^i\}$. Its two steps are the
+Bayes recursion applied to each sample:
+
+$$
+\begin{aligned}
+\text{predict:}\quad & x^i_k \sim p(x_k \mid x^i_{k-1}) && \text{draw each particle's next state} \\
+\text{update:}\quad  & w^i_k \propto w^i_{k-1}\, p(z_k \mid x^i_k) && \text{weigh it by how well it explains the data}
+\end{aligned}
+$$
+
+When the weights concentrate on a few particles (an effective sample size
+$1 / \sum_i (w^i)^2$ below $N/2$), the filter resamples: it copies the heavy particles and drops
+the light ones. The filter never needs a mean function, a covariance or a Jacobian. It needs a
+draw from the process and the log-density of the measurement, so the model can be the exact one.
+
 For the particle filter the model is the stochastic, integer-valued one. Over day $k$:
 
 $$
@@ -60,6 +86,19 @@ depends on. Sampling keeps every count non-negative, so the particle state lives
 $\mathbb{R}^6$ (`SampleProcess`).
 
 ### Gaussian and ensemble filters: positive reals
+
+The UKF is a Kalman filter: its belief is a mean $\hat x$ and a covariance $P$. In place of the
+EKF's Jacobians it picks $2n + 1$ **sigma points** spread around the mean according to $P$, pushes
+each through the model function, and takes the mean and covariance of the results. So it needs
+the model as a function $f$ plus Gaussian noise of covariance $Q$, and the measurement as a
+function $h$ plus Gaussian noise of covariance $R$.
+
+A covariance describes steps of the form $x + \delta$, and a compartment of 20 people cannot take
+a step of $-30$. The library handles this by letting the state be a **manifold**: a type with its
+own rule $x \boxplus \delta$ for taking a step and $y \boxminus x$ for the step between two
+states. The filter keeps the mean as a state and the covariance over the steps $\delta$ (the
+tangent space), and uses only those two operations. [Manifolds](../concepts/manifolds.md) has the
+details. Here the rule is multiplication, which cannot change a sign.
 
 For the UKF and EnKF the state is continuous and strictly positive:
 
@@ -131,6 +170,13 @@ Real surveillance data arrive late. A case with onset on day $k$ is reported $d$
 probability $\pi_d$, for $d = 0, \dots, D$. On day $t$, the count for onset day $k$ is incomplete
 and is revised upward as late reports arrive.
 
+A filter normally fuses each measurement at the time it describes. A late report describes a day
+the filter has already moved past. **Rollback** is the exact way to handle it: keep a history of
+the filter's recent beliefs and of the steps taken since, and when a late measurement arrives,
+restore the belief at the measurement's time, apply it there, and repeat the later steps. The
+result is the belief the filter would have had if the report had come on time.
+[Filters](../concepts/filters.md#time) describes the wrapper.
+
 The delay variant uses a Poisson observation, because Poisson thinning makes the report
 increments independent:
 
@@ -185,6 +231,20 @@ where the day's new infections are its onsets. They share the prior, with the ex
 infectious, and the measurement model.
 
 ## Variant: ensemble forecasting (EnKF, v0.3)
+
+An ensemble Kalman filter (EnKF) sits between the two filters above. Like a particle filter it
+holds the belief as samples, the $N$ **members**, and predicts by simulating each one. Like a
+Kalman filter it updates with a gain $K = P_{xz} S^{-1}$, but computes the covariances from the
+members instead of storing a matrix:
+
+$$
+P_{xz} = \frac{1}{N - 1} \sum_i \left(x^i \boxminus \bar x\right) \left(h(x^i) - \bar z\right)^\top, \qquad
+S = \frac{1}{N - 1} \sum_i \left(h(x^i) - \bar z\right) \left(h(x^i) - \bar z\right)^\top + R .
+$$
+
+Each member's offset from the ensemble mean, $x^i \boxminus \bar x$, is called its anomaly. The
+members are moved, not reweighted, so a small ensemble does not degenerate the way a small set of
+particles does. The price is the Gaussian update.
 
 The ensemble lives in the positive-reals tangent space, so anomalies are log-ratios about the
 ensemble mean. Both the stochastic EnKF and the EAKF (serial, deterministic, one observation at a
@@ -248,6 +308,13 @@ already removed keeps every compartment of the truth inside $\mathbb{R}_{>0}$ fr
 
 ## Code
 
+!!! note "Fixed size only"
+    The compartments are a fixed set, so every state here is fixed-size: `Positive<N>` holds $N$
+    positive reals in a stack-allocated vector, with $N$ part of its type. Particle and ensemble
+    storage is a separate choice from the state dimension, and uses a `Vec` here. See [Fixed and
+    dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic
+    state is the right choice.
+
 The examples are `estimate-examples/examples/epidemic.rs` (#32),
 `estimate-examples/examples/epidemic_delayed.rs` (#33) and
 `estimate-examples/examples/epidemic_enkf.rs` (#37). The models are in the
@@ -259,61 +326,188 @@ cargo run --release -p estimate-examples --example epidemic_delayed -- --figure
 cargo run -p estimate-examples --example epidemic_enkf -- --figure
 ```
 
-### The positive reals
+Each model is a struct holding its parameters, a base trait that names its types, and one
+capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
+they are layered that way. This page is the worked case for the second layer: the same outbreak
+is written once with the sampling and density capabilities and once with the Gaussian ones.
 
-The manifold is a few lines. The tangent space is in log-ratios, and the covariance-reset Jacobian
-is exactly $I$:
+| Model | Base trait (what it is) | Capability (what it can compute) | Filter that asks for it |
+|---|---|---|---|
+| `SeirChain` | `ProcessModel<Vector6<f64>>`, no input | `SampleProcess`: a draw of the next state | particle filter |
+| `CaseCounts` | `MeasurementModel<Vector6<f64>>`, `Z = f64` | `Likelihood`: $\log p(z \mid x)$ | particle filter |
+| `SeirFlow` | `ProcessModel<Positive<5>>`, no input | `GaussianProcess`: $f$ and $Q$ | UKF, EnKF, EAKF |
+| `ExpectedCases` | `MeasurementModel<Positive<5>>`, `Z = Vector1<f64>` | `GaussianMeasurement`: $h$ and $R$ | UKF, EnKF, EAKF |
+| `DelayedReports` | `MeasurementModel<Vector6<f64>>`, `Z = Reports` | `Likelihood`: $\log p(z \mid x)$ | particle filter under rollback |
+
+None of the models has a Jacobian (`LinearizeProcess`, `LinearizeMeasurement`), because no filter
+here is an EKF.
+
+### The state space: the positive reals
+
+The Gaussian models need a state type first. `Positive<N>` is a struct around a vector, and
+implementing `Manifold` for it is what lets a filter use it as a state. `boxplus` is
+$x \boxplus \delta = x \odot e^\delta$ and `boxminus` is $y \boxminus x = \log(y \oslash x)$, from
+[the positive reals above](#gaussian-and-ensemble-filters-positive-reals). `Scalar` and `Dim` give
+the number type and the size of the tangent space:
 
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:positive"
 ```
 
-It passes the library's axiom harness in a property test, for values from $10^{-2}$ to past $10^6$:
+`reset_jacobian` is optional. It tells a Kalman filter how the covariance changes when the mean
+moves, and for this manifold it is exactly $I$. The filters call `boxplus` to place sigma points
+and ensemble members around the mean and to apply a correction, and `boxminus` to measure a
+spread about the mean. No filter code knows the state is a set of compartments.
+
+A hand-written manifold must satisfy a few identities, such as
+$x \boxplus (y \boxminus x) = y$. The library ships a checker for them, and the module runs it in
+a property test, for values from $10^{-2}$ to past $10^6$:
 
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:axioms"
 ```
 
+The particle filter's state needs none of this. Its state is a plain `Vector6<f64>` of counts,
+which nalgebra already provides and which is never stepped by a tangent vector.
+
 ### Two models of one system
 
-The chain binomial implements `SampleProcess` directly, and the exact count likelihood implements
-`Likelihood`. These two are all the particle filter needs:
+The [two state representations](#two-state-representations) become two pairs of models. They
+describe the same outbreak. They differ in which capability traits they implement, and that
+decides which filters accept them.
+
+#### The exact model: a sample and a log-density
+
+The chain binomial is not a function plus Gaussian noise, so it has no $Q$ to return and
+`GaussianProcess` does not apply. What it can do is simulate a day. That is `SampleProcess`, whose
+one method `sample` returns a random draw $x_{k+1} \sim p(\cdot \mid x_k)$, using the random
+number generator the filter hands it:
 
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:chain"
 ```
 
+`ProcessModel` is the base trait. It names the state, `Vector6<f64>`, and the input, `()`: a day
+is the fixed time step and there is no control. `sample` is the
+[chain binomial above](#particle-filter-chain-binomial), line for line: three binomial draws, the
+new compartments, and a random-walk step of $\log\beta$. The particle filter's `predict` calls it
+once per particle. It returns a `Result` because a draw can fail, for example on a NaN state.
+
+The reported count has no covariance $R$ that describes it either, so `GaussianMeasurement` does
+not apply. Its density is known exactly, and that is `Likelihood`, whose one method
+`log_likelihood` returns $\log p(z_k \mid x_k)$:
+
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:counts"
 ```
 
-The positive-reals model implements `GaussianProcess` and `GaussianMeasurement`, for the UKF and
-the ensemble filters:
+`MeasurementModel` names the measurement type, here a plain `f64` count. A `Likelihood` asks
+nothing of that type: no filter subtracts two measurements, so it need not be a vector or a
+manifold. The particle filter's `update` calls `log_likelihood` once per particle and adds the
+result to that particle's log weight. The density itself is the
+[negative binomial above](#what-is-observed), in log space:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:negative_binomial"
+```
+
+Densities are always returned as logs, because a product of many small probabilities underflows.
+
+#### The Gaussian model: a mean and a covariance
+
+The second pair approximates the same system by its first two moments. `GaussianProcess` has two
+methods. `transition` is the noise-free function $f(x) = \Phi(x)$, the compartments moved by the
+mean flows. `process_noise` is the covariance $Q(x)$ of the noise around it, the flows' binomial
+variance carried into log space, from
+[the positive-reals model above](#gaussian-and-ensemble-filters-positive-reals):
 
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:flow"
 ```
 
+The base trait now names `Positive<5>` as the state. `transition` returns the mean and never adds
+noise; the filter adds $Q$ to its covariance. $Q$ depends on the state, which the trait allows:
+it is large in relative terms when a compartment is small. The UKF's `predict` calls `transition`
+at each sigma point and `process_noise` at the mean.
+
+`GaussianMeasurement` has the same shape. `observe` is $h(x) = \rho\, p_{EI}\, E$, the expected
+count, and `measurement_noise` is $R(x) = \mu + \mu^2/\phi$, the negative binomial's variance at
+that mean:
+
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:expected"
 ```
 
+The measurement type is a `Vector1<f64>`, not an `f64`. A Gaussian filter computes the innovation
+$z \boxminus h(x)$ and a gain matrix, so its measurement must be a manifold; a 1-vector is the
+simplest one. The UKF's `update` calls `observe` at each sigma point and `measurement_noise` at
+the mean.
+
+#### What the split buys
+
+| | Exact model | Gaussian model |
+|---|---|---|
+| Process | `SeirChain`: `SampleProcess` | `SeirFlow`: `GaussianProcess` |
+| Measurement | `CaseCounts`: `Likelihood` | `ExpectedCases`: `GaussianMeasurement` |
+| State | `Vector6<f64>`, integer counts | `Positive<5>`, a manifold |
+| Says about the noise | everything: the full distribution | its covariance |
+| Runs in | particle filter | UKF, EnKF, EAKF, and a particle filter |
+
+The last row is not symmetric. The library derives the sampling and density capabilities from the
+Gaussian ones: every `GaussianProcess` is a `SampleProcess` that draws $f(x) \boxplus L\xi$ with
+$L L^\top = Q$, and every `GaussianMeasurement` is a `Likelihood` with a Gaussian density. That is
+how the [ensemble filters below](#ensemble-forecasting-37) sample `SeirFlow` without any new
+code. Nothing goes the other way. A mean and a covariance cannot be recovered from a sampler, so
+handing `SeirChain` to the UKF does not compile. The model says what is true of it, and the
+compiler checks it against what the filter needs.
+
+With a single trait holding every method, `SeirChain` would have had to return some $Q$ and
+`CaseCounts` some $R$, both wrong. [Models](../concepts/models.md#why-split-it-this-way) gives the
+general argument; the [results](#where-the-gaussian-approximation-degrades) show what the
+approximation costs here.
+
+#### One struct, two state types
+
+The model comparison needs each model again for the SIR system, whose state has one compartment
+fewer. The state is the base trait's type parameter, so the same struct can implement the traits
+a second time for a second state type. `ExpectedCases` is also a measurement model of
+`Positive<4>`:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:expected_sir"
+```
+
+and `CaseCounts` of the five-component count state:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:counts_sir"
+```
+
+The SIR processes are separate structs, `SirFlow` and `SirChain`, written like the SEIR ones.
+
 ### Particle filter, UKF and model comparison (#32)
 
-Every model is a small struct over the shared parameters:
+The example builds every model once. Each is a small struct over the shared parameters:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic.rs:models"
 ```
 
-Each day, the particle filter predicts and then weighs by the count; the UKF, whose measurement is
-of the start-of-day state, updates and then predicts (its predict comes at the end of the loop):
+Every filter has the same two calls: `predict(&process_model, &input)` and
+`update(&measurement_model, &measurement)`. Each day, the particle filter predicts and then
+weighs by the count. The UKF's measurement is of the start-of-day state, so it updates first and
+predicts afterwards, in a second method the example calls once the day has been scored:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic.rs:filters"
 ```
 
-The model comparison is a sum over the reports every update returns:
+The same code runs the SIR filters, with the SIR process models and the same two measurement
+models.
+
+Every `update` returns a report, and every report carries
+$\log p(z_k \mid z_{1:k-1})$, whichever filter produced it. The model comparison is the sum of
+those over the days:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic.rs:evidence"
@@ -321,24 +515,41 @@ The model comparison is a sum over the reports every update returns:
 
 ### Delayed and backfilled reports (#33)
 
-The reporting delay is a discretized gamma, truncated at $D$ days, that draws each day's
-increments by thinning:
+The delay variant keeps the process model, `SeirChain`, and replaces the measurement model. The
+reporting delay $\pi_d$ is a parameter of the new model, a discretized gamma truncated at $D$
+days:
 
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:delay"
 ```
 
+It also simulates the data, drawing each onset day's increments by thinning:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:delay_draw"
+```
+
 A measurement is the count for one onset day over a range of delays: one increment
-$\Delta z_{k,d}$, or everything reported so far. Its likelihood is Poisson, with the mean
-scaled by the share of reports in that range:
+$\Delta z_{k,d}$, or everything reported so far. That is more than a number, so the measurement
+type is a struct:
+
+```rust
+--8<-- "estimate-examples/src/epidemic.rs:reports_type"
+```
+
+The measurement model names it as `Z` in the base trait and implements `Likelihood` for it. The
+density is Poisson, with the mean scaled by the share of reports in that range of delays:
 
 ```rust
 --8<-- "estimate-examples/src/epidemic.rs:reports"
 ```
 
-The rollback wrapper takes the filter and a `Models` impl that says how to predict and update
-it. Here that is the #32 chain binomial and one report per update, with no rollback logic
-inside:
+This is the case a Gaussian model could not cover at all: the measurement is not a vector, and
+nothing needs it to be.
+
+The rollback wrapper has to repeat the filter's steps, so it must be told what a step is.
+`fusion::Models` is that description: how to predict the wrapped filter and how to update it.
+Here both are the calls the #32 example makes directly, with no rollback logic inside:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic_delayed.rs:models"
@@ -399,17 +610,30 @@ rollback ends where the oracle does:
 
 ### Ensemble forecasting (#37)
 
-The ensemble filters take the same models, and start from the same 50 prior draws as the particle
-filter they are compared with. They differ only in the analysis:
+No model is written for this variant. An ensemble filter's `predict` asks for `SampleProcess` and
+its `update` for `GaussianMeasurement`. `SeirFlow` has the first through the library's blanket
+impl and `ExpectedCases` has the second, so the UKF's models are passed as they are, beside the
+particle filter's:
+
+```rust
+--8<-- "estimate-examples/examples/epidemic_enkf.rs:models"
+```
+
+The ensemble filters start from the same 50 prior draws as the particle filter they are compared
+with. They differ only in the analysis, the rule `update` uses to move the members:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic_enkf.rs:ensembles"
 ```
 
-The predict goes through `SampleProcess`'s blanket impl for `GaussianProcess`: each member moves to
-$\Phi(x^i) \boxplus L\xi$ with $L L^\top = Q(x^i)$, and its anomaly about the mean,
-$x^i \boxminus \bar x$, is a vector of log-ratios. Assimilation is the UKF's loop with the filter
-swapped:
+`PerturbedObservations` is the stochastic EnKF: each member is updated toward its own noisy copy
+of the count. `Adjustment` is the EAKF: the members are shifted and rescaled deterministically,
+one observation at a time.
+
+In `predict`, each member moves to $\Phi(x^i) \boxplus L\xi$ with $L L^\top = Q(x^i)$, and its
+anomaly about the mean, $x^i \boxminus \bar x$, is a vector of log-ratios. In `update`, `observe`
+is called on every member and `measurement_noise` at the ensemble mean. Assimilation is the UKF's
+loop with the filter swapped:
 
 ```rust
 --8<-- "estimate-examples/examples/epidemic_enkf.rs:assimilate"

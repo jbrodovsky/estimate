@@ -9,6 +9,32 @@
 //! `Unicycle` and `Landmark` models of `estimate_examples::navigation` unchanged. See
 //! `docs/examples/navigation.md`.
 //!
+//! # The models
+//!
+//! All of them are defined in `estimate-examples/src/navigation.rs`. This file writes no model
+//! code: it builds the models and hands them to two filters.
+//!
+//! | Model | What it is | Traits it implements | Which filter calls what |
+//! |---|---|---|---|
+//! | `Pose` | the state $(p, \theta)$ | `Manifold` (`boxplus`, `boxminus`) | both; the UKF builds and averages its sigma points with them |
+//! | `Unicycle` | the motion, with an `Odometry` reading as its input | `ProcessModel`, `GaussianProcess` (`transition`, `process_noise`), `LinearizeProcess` (`transition_jacobian`) | the UKF calls $f$ and $Q$; the EKF also calls $F$ |
+//! | `Landmark` | range and bearing to a known point, $z = h(x) \boxplus v$ | `MeasurementModel`, `GaussianMeasurement` (`observe`, `measurement_noise`), `LinearizeMeasurement` (empty: the finite-difference default) | the UKF calls $h$ and $R$; the EKF also calls $H$ |
+//! | `RangeBearing` | the landmark's measurement space | `Manifold`, so the bearing wraps | both, for the innovation $z \boxminus h(x)$ |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `landmarks`, `visible` | the landmark field, and which landmarks are in range of a position |
+//! | `models`, `prior` | build the models and the prior from the constants below |
+//! | `Drive` | the simulated vehicle: `Drive::epoch` moves the truth and measures the landmarks |
+//! | `Navigators`, `follow` | the two filters; `follow` is the predict/update recursion, the same for both |
+//! | `Scores`, `Metrics` | NEES, NIS and errors over the runs, and run 0 for the figures |
+//! | `drive` | one Monte Carlo run: simulate, filter, record |
+//! | `main` | runs every drive, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example navigation_ukf`. It prints the harness
 //! summary for each filter, with the NIS of the nearest landmark, then position and heading
 //! errors. It writes one CSV per run under `target/examples/navigation_ukf/`, and `--figure`
@@ -62,7 +88,25 @@ const MINIMUM_FRACTION_INSIDE: f64 = 0.8;
 /// State dimension $n$, the NEES degrees of freedom.
 const STATE_DIMENSION: u32 = 3;
 
+/// The CSV columns, one row per epoch.
+const COLUMNS: [&str; 11] = [
+    "time",
+    "true_x",
+    "true_y",
+    "true_heading",
+    "ukf_x",
+    "ukf_y",
+    "ukf_heading",
+    "ekf_x",
+    "ekf_y",
+    "ekf_heading",
+    "landmarks_seen",
+];
+
 /// The landmark field, ordered by column then row.
+///
+/// Every landmark is its own measurement model: a `Landmark` holds one landmark's position and
+/// the sensor's noise, so the field is a list of models.
 fn landmarks() -> Vec<Landmark> {
     let (columns, rows) = LANDMARK_GRID;
     (0..columns)
@@ -89,6 +133,164 @@ fn visible(landmarks: &[Landmark], position: &Vector2<f64>) -> Vec<Landmark> {
     near.sort_by(|first, second| first.0.total_cmp(&second.0));
     near.into_iter().map(|(_, landmark)| landmark).collect()
 }
+
+/// The models the filters share, and the truth's motion.
+#[derive(Clone, Debug)]
+struct Models {
+    /// Odometry, with the reading noise and slip in its process noise.
+    unicycle: Unicycle,
+    /// The truth's motion: the commanded input exactly, up to slip.
+    truth_motion: Unicycle,
+    /// The landmark field: one measurement model per landmark.
+    landmarks: Vec<Landmark>,
+}
+
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants: the v0.1 odometry model and the landmark field.
+fn models() -> Models {
+    let (slip_position, slip_heading) = SLIP_DEVIATION;
+    let unicycle = Unicycle {
+        time_step: ODOMETRY_STEP,
+        speed_deviation: SPEED_DEVIATION,
+        turn_rate_deviation: TURN_RATE_DEVIATION,
+        // Q₀, the slip added on every odometry step, in the tangent space (δp, δθ).
+        slip: Matrix3::from_diagonal(&Vector3::new(
+            slip_position.powi(2),
+            slip_position.powi(2),
+            slip_heading.powi(2),
+        )),
+    };
+    Models {
+        unicycle,
+        // The odometry noise is in the readings the filters get, not in the truth's motion.
+        truth_motion: Unicycle {
+            speed_deviation: 0.0,
+            turn_rate_deviation: 0.0,
+            ..unicycle
+        },
+        landmarks: landmarks(),
+    }
+}
+// --8<-- [end:models]
+
+/// The prior $\mathcal{N}(\bar x_0, P_0)$, the same for every run: at the origin, on the weave's
+/// initial heading. The covariance is in the tangent space, $(\delta_p, \delta_\theta)$.
+fn prior() -> (Pose, Matrix3<f64>) {
+    let (position_deviation, heading_deviation) = PRIOR_DEVIATION;
+    let covariance = Matrix3::from_diagonal(&Vector3::new(
+        position_deviation.powi(2),
+        position_deviation.powi(2),
+        heading_deviation.to_radians().powi(2),
+    ));
+    let mean = Pose {
+        position: Vector2::zeros(),
+        heading: WEAVE.initial_heading(),
+    };
+    (mean, covariance)
+}
+
+/// What the sensors gave the filters over one 10 Hz epoch.
+#[derive(Clone, Debug)]
+struct Readings {
+    /// The odometry readings since the last epoch, oldest first.
+    odometry: Vec<Odometry>,
+    /// The landmarks in range, nearest first, each with its measured range and bearing. The
+    /// correspondence is known: a sighting comes with the model of the landmark it is of.
+    sightings: Vec<(Landmark, RangeBearing)>,
+}
+
+/// The simulated vehicle: the truth, which the filters never see.
+#[derive(Clone, Copy, Debug)]
+struct Drive {
+    /// The true pose.
+    truth: Pose,
+    /// Seconds since the start.
+    time: f64,
+}
+
+impl Drive {
+    /// Starts a drive from a draw of the prior, so the filters' prior is the right one.
+    fn start(prior: &(Pose, Matrix3<f64>), simulator: &mut Simulator) -> Result<Self, FilterError> {
+        let (prior_mean, prior_covariance) = prior;
+        Ok(Self {
+            truth: prior_mean.boxplus(&simulator.tangent_noise(prior_mean, prior_covariance)?),
+            time: 0.0,
+        })
+    }
+
+    /// Drives one epoch, then measures every landmark in range of the true position.
+    fn epoch(&mut self, models: &Models, simulator: &mut Simulator) -> Result<Readings, FilterError> {
+        let mut odometry = Vec::new();
+        for _ in 0..ODOMETRY_STEPS_PER_EPOCH {
+            // The truth follows the command at the middle of the step, and picks up slip.
+            let commanded = WEAVE.command(self.time + 0.5 * ODOMETRY_STEP);
+            self.truth = simulator.advance(&models.truth_motion, &self.truth, &commanded)?;
+            // The reading is the command plus the noise the unicycle's Q describes.
+            odometry.push(Odometry {
+                speed: SPEED_DEVIATION.mul_add(simulator.standard_normal(), commanded.speed),
+                turn_rate: TURN_RATE_DEVIATION.mul_add(simulator.standard_normal(), commanded.turn_rate),
+            });
+            self.time += ODOMETRY_STEP;
+        }
+        let seen = visible(&models.landmarks, &self.truth.position);
+        let mut sightings = Vec::with_capacity(seen.len());
+        for landmark in seen {
+            // The simulator draws each sighting from the landmark's own measurement model.
+            sightings.push((landmark, simulator.measure(&landmark, &self.truth)?));
+        }
+        Ok(Readings { odometry, sightings })
+    }
+}
+
+/// The two filters that follow one drive.
+struct Navigators {
+    /// The UKF: sigma points through $f$ and $h$, no Jacobians.
+    unscented: Ukf<Pose>,
+    /// The EKF, on the same models and the same prior.
+    extended: Ekf<Pose>,
+}
+
+// --8<-- [start:filters]
+impl Navigators {
+    /// Starts both filters from the same prior. They differ only in type.
+    fn new(prior: &(Pose, Matrix3<f64>)) -> Result<Self, FilterError> {
+        let (prior_mean, prior_covariance) = *prior;
+        Ok(Self {
+            unscented: Ukf::new(prior_mean, Dense::new(prior_covariance)?)?,
+            extended: Ekf::new(prior_mean, Dense::new(prior_covariance)?)?,
+        })
+    }
+}
+
+/// One 10 Hz epoch of the recursion: a prediction per odometry reading, then one update per
+/// landmark sighting, nearest first.
+///
+/// The function is generic over the filter. Its bounds are the whole of what it asks: a filter of
+/// poses that can predict with a `Unicycle` and update with a `Landmark`. The UKF meets them
+/// through the models' `GaussianProcess` and `GaussianMeasurement` impls, and the EKF through
+/// those and the two linearization impls.
+///
+/// Returns the report of the first update, the nearest landmark's, if any landmark was in range.
+fn follow<F>(
+    filter: &mut F,
+    models: &Models,
+    readings: &Readings,
+) -> Result<Option<GaussianReport<f64, U2>>, FilterError>
+where
+    F: Filter<State = Pose> + Predict<Unicycle> + Update<Landmark, Report = GaussianReport<f64, U2>>,
+{
+    for reading in &readings.odometry {
+        filter.predict(&models.unicycle, reading)?;
+    }
+    let mut nearest = None;
+    for (landmark, sighting) in &readings.sightings {
+        // Each landmark is its own measurement model, so the update is told which one it saw.
+        let report = filter.update(landmark, sighting)?;
+        nearest.get_or_insert(report);
+    }
+    Ok(nearest)
+}
+// --8<-- [end:filters]
 
 /// Accumulators for one filter.
 #[derive(Debug)]
@@ -164,21 +366,12 @@ struct Epoch {
     extended_heading: f64,
 }
 
-/// Everything the Monte Carlo runs share.
+/// What each filter's nearest-landmark update reported in one epoch: the UKF's, then the EKF's.
+type Reports = (Option<GaussianReport<f64, U2>>, Option<GaussianReport<f64, U2>>);
+
+/// Everything accumulated over the Monte Carlo runs.
 #[derive(Debug)]
-struct Experiment {
-    /// Odometry, with the reading noise and slip in its process noise.
-    unicycle: Unicycle,
-    /// The truth's motion: the commanded input exactly, up to slip.
-    truth_motion: Unicycle,
-    /// The landmark field.
-    landmarks: Vec<Landmark>,
-    /// The prior mean and covariance; each run's truth is drawn from it.
-    prior: (Pose, Matrix3<f64>),
-    /// Epochs per run.
-    steps: usize,
-    /// The random stream.
-    simulator: Simulator,
+struct Scores {
     /// The UKF's metrics.
     unscented: Metrics,
     /// The EKF's metrics.
@@ -189,127 +382,127 @@ struct Experiment {
     run_zero: Vec<Epoch>,
 }
 
-impl Experiment {
-    /// Runs both filters on one simulated drive, recording into the metrics and the run's CSV.
-    fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let (prior_mean, prior_covariance) = self.prior;
-        let mut truth = prior_mean.boxplus(&self.simulator.tangent_noise(&prior_mean, &prior_covariance)?);
-        // --8<-- [start:filters]
-        let mut unscented = Ukf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        let mut extended = Ekf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        // --8<-- [end:filters]
-        let mut csv = Csv::create("navigation_ukf", &format!("run-{run}.csv"), &COLUMNS)?;
-        let mut time = 0.0;
-        let mut readings = Vec::new();
-        for step in 0..self.steps {
-            readings.clear();
-            for _ in 0..ODOMETRY_STEPS_PER_EPOCH {
-                let commanded = WEAVE.command(time + 0.5 * ODOMETRY_STEP);
-                truth = self.simulator.advance(&self.truth_motion, &truth, &commanded)?;
-                readings.push(Odometry {
-                    speed: SPEED_DEVIATION.mul_add(self.simulator.standard_normal(), commanded.speed),
-                    turn_rate: TURN_RATE_DEVIATION.mul_add(self.simulator.standard_normal(), commanded.turn_rate),
-                });
-                time += ODOMETRY_STEP;
-            }
-            let seen = visible(&self.landmarks, &truth.position);
-            self.landmarks_seen = (
-                self.landmarks_seen.0.max(seen.len()),
-                self.landmarks_seen.1.min(seen.len()),
-            );
-            let mut sightings: Vec<(Landmark, RangeBearing)> = Vec::with_capacity(seen.len());
-            for landmark in seen {
-                sightings.push((landmark, self.simulator.measure(&landmark, &truth)?));
-            }
-            // --8<-- [start:updates]
-            let unicycle = self.unicycle;
-            let unscented_nearest = self.unscented.estimate.time(|| {
-                for reading in &readings {
-                    unscented.predict(&unicycle, reading)?;
-                }
-                let mut nearest = None;
-                for (landmark, sighting) in &sightings {
-                    let report = unscented.update(landmark, sighting)?;
-                    nearest.get_or_insert(report);
-                }
-                Ok::<_, FilterError>(nearest)
-            })?;
-            // --8<-- [end:updates]
-            let extended_nearest = self.extended.estimate.time(|| {
-                for reading in &readings {
-                    extended.predict(&unicycle, reading)?;
-                }
-                let mut nearest = None;
-                for (landmark, sighting) in &sightings {
-                    let report = extended.update(landmark, sighting)?;
-                    nearest.get_or_insert(report);
-                }
-                Ok::<_, FilterError>(nearest)
-            })?;
-
-            let unscented_estimate = *unscented.belief().mean();
-            let unscented_covariance = unscented.belief().covariance().dense();
-            let extended_estimate = *extended.belief().mean();
-            let extended_covariance = extended.belief().covariance().dense();
-            let unscented_error = self.unscented.record(
-                step,
-                &unscented_estimate,
-                &unscented_covariance,
-                &truth,
-                unscented_nearest.as_ref(),
-            )?;
-            let extended_error = self.extended.record(
-                step,
-                &extended_estimate,
-                &extended_covariance,
-                &truth,
-                extended_nearest.as_ref(),
-            )?;
-            csv.row(&[
-                time,
-                truth.position.x,
-                truth.position.y,
-                truth.heading.radians(),
-                unscented_estimate.position.x,
-                unscented_estimate.position.y,
-                unscented_estimate.heading.radians(),
-                extended_estimate.position.x,
-                extended_estimate.position.y,
-                extended_estimate.heading.radians(),
-                f64::from(u32::try_from(sightings.len())?),
-            ])?;
-            if run == 0 {
-                self.run_zero.push(Epoch {
-                    time,
-                    truth: truth.position,
-                    unscented: unscented_estimate.position,
-                    unscented_heading: (
-                        unscented_error.z.to_degrees(),
-                        unscented_covariance.m33.sqrt().to_degrees(),
-                    ),
-                    extended_heading: extended_error.z.to_degrees(),
-                });
-            }
+impl Scores {
+    /// Empty scores.
+    fn new(options: &Options) -> Self {
+        Self {
+            unscented: Metrics::new(options),
+            extended: Metrics::new(options),
+            landmarks_seen: (0, usize::MAX),
+            run_zero: Vec::new(),
         }
-        csv.finish()?;
-        Ok(())
+    }
+
+    /// One epoch of both filters, each timed for the runtime column.
+    fn step(
+        &mut self,
+        navigators: &mut Navigators,
+        models: &Models,
+        readings: &Readings,
+    ) -> Result<Reports, FilterError> {
+        let sightings = readings.sightings.len();
+        self.landmarks_seen = (
+            self.landmarks_seen.0.max(sightings),
+            self.landmarks_seen.1.min(sightings),
+        );
+        // --8<-- [start:updates]
+        // The same recursion for both filters; only the filter's type differs.
+        let unscented = self
+            .unscented
+            .estimate
+            .time(|| follow(&mut navigators.unscented, models, readings))?;
+        let extended = self
+            .extended
+            .estimate
+            .time(|| follow(&mut navigators.extended, models, readings))?;
+        // --8<-- [end:updates]
+        Ok((unscented, extended))
+    }
+
+    /// Scores both posteriors against the truth after one epoch, and returns the epoch's CSV row.
+    ///
+    /// `keep` also stores the epoch for the figures.
+    fn record(
+        &mut self,
+        step: usize,
+        drive: &Drive,
+        readings: &Readings,
+        navigators: &Navigators,
+        reports: &Reports,
+        keep: bool,
+    ) -> Result<[f64; 11], Box<dyn Error>> {
+        let Drive { truth, time } = *drive;
+        let (unscented_nearest, extended_nearest) = reports;
+        let unscented_estimate = *navigators.unscented.belief().mean();
+        let unscented_covariance = navigators.unscented.belief().covariance().dense();
+        let extended_estimate = *navigators.extended.belief().mean();
+        let extended_covariance = navigators.extended.belief().covariance().dense();
+        let unscented_error = self.unscented.record(
+            step,
+            &unscented_estimate,
+            &unscented_covariance,
+            &truth,
+            unscented_nearest.as_ref(),
+        )?;
+        let extended_error = self.extended.record(
+            step,
+            &extended_estimate,
+            &extended_covariance,
+            &truth,
+            extended_nearest.as_ref(),
+        )?;
+        if keep {
+            self.run_zero.push(Epoch {
+                time,
+                truth: truth.position,
+                unscented: unscented_estimate.position,
+                unscented_heading: (
+                    unscented_error.z.to_degrees(),
+                    unscented_covariance.m33.sqrt().to_degrees(),
+                ),
+                extended_heading: extended_error.z.to_degrees(),
+            });
+        }
+        Ok([
+            time,
+            truth.position.x,
+            truth.position.y,
+            truth.heading.radians(),
+            unscented_estimate.position.x,
+            unscented_estimate.position.y,
+            unscented_estimate.heading.radians(),
+            extended_estimate.position.x,
+            extended_estimate.position.y,
+            extended_estimate.heading.radians(),
+            f64::from(u32::try_from(readings.sightings.len())?),
+        ])
     }
 }
 
-/// The CSV columns, one row per epoch.
-const COLUMNS: [&str; 11] = [
-    "time",
-    "true_x",
-    "true_y",
-    "true_heading",
-    "ukf_x",
-    "ukf_y",
-    "ukf_heading",
-    "ekf_x",
-    "ekf_y",
-    "ekf_heading",
-    "landmarks_seen",
-];
+/// One Monte Carlo run: simulates a drive, follows it with both filters, and writes the run's CSV.
+fn drive(
+    run: u32,
+    steps: usize,
+    models: &Models,
+    simulator: &mut Simulator,
+    scores: &mut Scores,
+) -> Result<(), Box<dyn Error>> {
+    let prior = prior();
+    let mut drive = Drive::start(&prior, simulator)?;
+    let mut navigators = Navigators::new(&prior)?;
+    let mut csv = Csv::create("navigation_ukf", &format!("run-{run}.csv"), &COLUMNS)?;
+    for step in 0..steps {
+        // Simulate: the truth moves, and the landmarks in range are measured.
+        let readings = drive.epoch(models, simulator)?;
+        // Filter: predict through the odometry, update on each sighting.
+        let reports = scores.step(&mut navigators, models, &readings)?;
+        // Score: compare both posteriors with the truth.
+        let row = scores.record(step, &drive, &readings, &navigators, &reports, run == 0)?;
+        csv.row(&row)?;
+    }
+    csv.finish()?;
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
@@ -318,69 +511,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 600,
         figure: false,
     })?;
-    // --8<-- [start:models]
-    let (slip_position, slip_heading) = SLIP_DEVIATION;
-    let unicycle = Unicycle {
-        time_step: ODOMETRY_STEP,
-        speed_deviation: SPEED_DEVIATION,
-        turn_rate_deviation: TURN_RATE_DEVIATION,
-        slip: Matrix3::from_diagonal(&Vector3::new(
-            slip_position.powi(2),
-            slip_position.powi(2),
-            slip_heading.powi(2),
-        )),
-    };
-    let landmarks = landmarks();
-    // --8<-- [end:models]
-    let (position_deviation, heading_deviation) = PRIOR_DEVIATION;
-    let prior_covariance = Matrix3::from_diagonal(&Vector3::new(
-        position_deviation.powi(2),
-        position_deviation.powi(2),
-        heading_deviation.to_radians().powi(2),
-    ));
-    let prior_mean = Pose {
-        position: Vector2::zeros(),
-        heading: WEAVE.initial_heading(),
-    };
-    let mut experiment = Experiment {
-        unicycle,
-        truth_motion: Unicycle {
-            speed_deviation: 0.0,
-            turn_rate_deviation: 0.0,
-            ..unicycle
-        },
-        landmarks,
-        prior: (prior_mean, prior_covariance),
-        steps: usize::try_from(options.steps)?,
-        simulator: Simulator::new(options.seed),
-        unscented: Metrics::new(&options),
-        extended: Metrics::new(&options),
-        landmarks_seen: (0, usize::MAX),
-        run_zero: Vec::new(),
-    };
+    let models = models();
+    let steps = usize::try_from(options.steps)?;
+    // One random stream for every run, so a seed reproduces the whole experiment.
+    let mut simulator = Simulator::new(options.seed);
+    let mut scores = Scores::new(&options);
     for run in 0..options.runs {
-        experiment.drive(run)?;
+        drive(run, steps, &models, &mut simulator, &mut scores)?;
     }
 
     println!("{}", Summary::HEADER);
-    experiment.unscented.print("UKF R²×SO(2)");
-    experiment.extended.print("EKF R²×SO(2)");
+    scores.unscented.print("UKF R²×SO(2)");
+    scores.extended.print("EKF R²×SO(2)");
     println!(
         "landmarks measured per epoch: {} to {}",
-        experiment.landmarks_seen.1, experiment.landmarks_seen.0
+        scores.landmarks_seen.1, scores.landmarks_seen.0
     );
     if options.figure {
-        for path in figures(&experiment, options.runs)? {
+        for path in figures(&scores, &models.landmarks, options.runs)? {
             println!("figure: {}", path.display());
         }
     }
-    check(&experiment.unscented)
+    check(&scores.unscented)
 }
 
 /// The figures: both filters' run-averaged NEES against the 95% bounds, run 0's heading errors,
 /// and run 0's track through the landmark field.
-fn figures(experiment: &Experiment, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let run_zero = &experiment.run_zero;
+fn figures(scores: &Scores, landmarks: &[Landmark], runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let run_zero = &scores.run_zero;
     let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
     let times: Vec<f64> = run_zero.iter().map(|epoch| epoch.time).collect();
     // On a log scale: the EKF's first epochs are thousands of times too confident.
@@ -397,8 +555,8 @@ fn figures(experiment: &Experiment, runs: u32) -> Result<Vec<PathBuf>, Box<dyn E
             Color::Grey,
             times.iter().map(|&time| (time, lower.log10(), upper.log10())),
         )
-        .line("EKF", Color::Orange, log_nees(&experiment.extended))
-        .line("UKF", Color::Blue, log_nees(&experiment.unscented))
+        .line("EKF", Color::Orange, log_nees(&scores.extended))
+        .line("UKF", Color::Blue, log_nees(&scores.unscented))
         .save("navigation_ukf_nees")?;
     let heading = Figure::new("time (s)", "heading error (deg)")
         .band(
@@ -431,7 +589,7 @@ fn figures(experiment: &Experiment, runs: u32) -> Result<Vec<PathBuf>, Box<dyn E
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(south, north), epoch| {
             (south.min(epoch.truth.y), north.max(epoch.truth.y))
         });
-    let near_track = experiment.landmarks.iter().filter(|landmark| {
+    let near_track = landmarks.iter().filter(|landmark| {
         let position = landmark.position;
         (west - LANDMARK_SPACING..=east + LANDMARK_SPACING).contains(&position.x)
             && (south - LANDMARK_SPACING..=north + LANDMARK_SPACING).contains(&position.y)

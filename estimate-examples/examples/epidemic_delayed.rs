@@ -19,6 +19,39 @@
 //!
 //! See `docs/examples/epidemic.md`.
 //!
+//! # The models
+//!
+//! The process is the chain binomial of `epidemic`, unchanged. The measurement model is new: a
+//! count of reports for one onset day over a range of delays. Both are defined in
+//! `estimate-examples/src/epidemic.rs`. What this file adds is the glue that tells the rollback
+//! wrapper how to drive a filter with them.
+//!
+//! | Model | What it is | Traits it implements | Where |
+//! |---|---|---|---|
+//! | `SeirChain` | the chain binomial on counts $(S, E, I, R, \beta, C)$ | `ProcessModel` (no input), `SampleProcess` (`sample`) | `src/epidemic.rs` |
+//! | `DelayedReports` | the Poisson probability of a count of reports with delays $d_1$ to $d_2$ | `MeasurementModel` (`Z = Reports`), `Likelihood` (`log_likelihood`) | `src/epidemic.rs` |
+//! | `Reports` | the measurement: a count and the delays it covers | none: a `Likelihood` puts no demands on its measurement type | `src/epidemic.rs` |
+//! | `ReportingDelay` | the delay distribution $\pi_d$; also draws the simulated reports | none: a parameter of `DelayedReports` | `src/epidemic.rs` |
+//! | `Surveillance` | one predict and one update of the particle filter, for rollback to replay | `fusion::Models` (`predict`, `update`) | this file |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `Surveillance` | the process and measurement models, and how a filter is stepped with them |
+//! | `rollback_capacity` | how many steps of history $D$ days of late reports need |
+//! | `Setup` | the parameters, prior, delay and models every run shares |
+//! | `Reporting` | one run's simulated reports, and the day each arrives |
+//! | `Filters` | the filters of one run; `Filters::draw` starts them all from one prior sample |
+//! | `Filters::step` | one day of the oracle and of rollback |
+//! | `Filters::naive` | one day of the two strategies that ignore the delay |
+//! | `Filters::refilter`, `Filters::backfill` | the two exactness checks on rollback |
+//! | `Scores`, `Experiment` | each strategy's scores; `Experiment::score_day` scores one day |
+//! | `run_outbreak` | one Monte Carlo run: every strategy over one outbreak, a day at a time |
+//! | `main` | runs every outbreak, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run --release -p estimate-examples --example epidemic_delayed`. It prints the
 //! harness summary for each strategy (scored in log space at the present), $\mathcal{R}_t$ by
 //! phase of the outbreak, the nowcast error over the last $D$ days, and the rollback's runtime
@@ -110,12 +143,15 @@ type ParticleFilterSeir = ParticleFilter<Vector6<f64>, ParticleVec<Vector6<f64>>
 /// one report increment per update.
 #[derive(Clone, Debug)]
 struct Surveillance {
-    /// The chain-binomial SEIR process.
+    /// The chain-binomial SEIR process, a `SampleProcess`.
     chain: SeirChain,
-    /// Poisson report increments by delay.
+    /// Poisson report increments by delay, a `Likelihood`.
     reports: DelayedReports,
 }
 
+// `fusion::Models` is not a model of the outbreak. It tells `Rollback` how to step the filter it
+// wraps, so that it can repeat those steps when a late report arrives. The two methods are the
+// same calls the oracle makes directly.
 impl Models<ParticleFilterSeir> for Surveillance {
     type Input = ();
     type Measurement = Reports;
@@ -557,7 +593,77 @@ struct Experiment {
     nowcast: Option<Nowcast>,
 }
 
+/// One strategy's estimate on day $t$, as the scores need it.
+#[derive(Clone, Copy, Debug)]
+struct Estimate<'run> {
+    /// The strategy's filter at the present, day $t$.
+    present: &'run ParticleFilterSeir,
+    /// Its onsets $C_k$ for the recent days $t - D + 1, \dots, t$, oldest first.
+    window: &'run [Interval],
+}
+
 impl Experiment {
+    /// Empty scores for the runs the options ask for.
+    fn new(options: &Options) -> Self {
+        Self {
+            as_reported: Scores::new(options),
+            complete_days: Scores::new(options),
+            rollback: Scores::new(options),
+            oracle: Scores::new(options),
+            out_of_order: (0, 0),
+            replayed: (0, 0),
+            final_difference: 0.0,
+            daily_difference: 0.0,
+            reseeded: Vec::new(),
+            longest_history: 0,
+            run_zero: Vec::new(),
+            nowcast: None,
+        }
+    }
+
+    /// Scores every strategy on day `day`: its present belief against the true state, and its
+    /// nowcast of the last $D$ days against the true onsets.
+    ///
+    /// `estimates` is in [`STRATEGIES`] order. Returns each strategy's present $\mathcal{R}_t$ and
+    /// onsets, for the CSV and the figures.
+    fn score_day(
+        &mut self,
+        parameters: &Parameters,
+        outbreak: &Outbreak,
+        day: usize,
+        estimates: [Estimate<'_>; 4],
+    ) -> Result<[Snapshot; 4], Box<dyn Error>> {
+        let truth = day
+            .checked_sub(1)
+            .and_then(|index| outbreak.days.get(index))
+            .ok_or("missing day")?;
+        let last_complete = day.saturating_sub(LONGEST_DELAY);
+        let [first, second, third, fourth] = estimates;
+        let snapshots = [
+            Snapshot::of(parameters, first.present)?,
+            Snapshot::of(parameters, second.present)?,
+            Snapshot::of(parameters, third.present)?,
+            Snapshot::of(parameters, fourth.present)?,
+        ];
+        let scores = [
+            &mut self.as_reported,
+            &mut self.complete_days,
+            &mut self.rollback,
+            &mut self.oracle,
+        ];
+        for (((scores, estimate), snapshot), name) in scores.into_iter().zip(estimates).zip(&snapshots).zip(STRATEGIES)
+        {
+            scores
+                .present(parameters, estimate.present, snapshot, day, &truth.state)
+                .map_err(|error| format!("{name}, day {day}: {error}"))?;
+            // Only full windows of D days are scored.
+            if last_complete >= 1 {
+                scores.nowcast(estimate.window, last_complete.saturating_add(1), day, outbreak);
+            }
+        }
+        Ok(snapshots)
+    }
+
     /// The strategies in printing order, with their names.
     const fn strategies(&self) -> [(&'static str, &Scores); 4] {
         let [as_reported, complete_days, rollback, oracle] = STRATEGIES;
@@ -583,6 +689,25 @@ struct Setup {
     models: Surveillance,
 }
 
+impl Setup {
+    /// The scenario of the page: the #32 outbreak, with a gamma reporting delay of up to $D$ days.
+    fn new() -> Result<Self, FilterError> {
+        let parameters = Parameters::NOMINAL;
+        let delay = ReportingDelay::discretized_gamma(DELAY_SHAPE, DELAY_SCALE, LONGEST_DELAY)?;
+        Ok(Self {
+            parameters,
+            scenario: Scenario::NOMINAL,
+            delay: delay.clone(),
+            // The measurement model holds the delay distribution: its likelihood needs the share
+            // of reports that fall in each range of delays.
+            models: Surveillance {
+                chain: SeirChain { parameters },
+                reports: DelayedReports { parameters, delay },
+            },
+        })
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 33,
@@ -590,51 +715,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 180,
         figure: false,
     })?;
-    let parameters = Parameters::NOMINAL;
-    let delay = ReportingDelay::discretized_gamma(DELAY_SHAPE, DELAY_SCALE, LONGEST_DELAY)?;
-    let setup = Setup {
-        parameters,
-        scenario: Scenario::NOMINAL,
-        delay: delay.clone(),
-        models: Surveillance {
-            chain: SeirChain { parameters },
-            reports: DelayedReports { parameters, delay },
-        },
-    };
+    let setup = Setup::new()?;
     let days = usize::try_from(options.steps)?;
+    // Separate generators for the truth, the filters and the reports, so that none depends on how
+    // many draws the others make.
     let mut truth_rng = StdRng::seed_from_u64(options.seed);
     let mut filter_rng = StdRng::seed_from_u64(options.seed.wrapping_add(1));
     let mut report_rng = StdRng::seed_from_u64(options.seed ^ REPORT_SEED_OFFSET);
-    let mut experiment = Experiment {
-        as_reported: Scores::new(&options),
-        complete_days: Scores::new(&options),
-        rollback: Scores::new(&options),
-        oracle: Scores::new(&options),
-        out_of_order: (0, 0),
-        replayed: (0, 0),
-        final_difference: 0.0,
-        daily_difference: 0.0,
-        reseeded: Vec::new(),
-        longest_history: 0,
-        run_zero: Vec::new(),
-        nowcast: None,
-    };
+    let mut experiment = Experiment::new(&options);
     for run in 0..options.runs {
-        let outbreak = setup.scenario.simulate(&parameters, days, &mut truth_rng)?;
-        let reporting = Reporting::simulate(&outbreak, &parameters, &setup.delay, &mut report_rng)?;
+        // The truth, then the reports about it and the day each arrives.
+        let outbreak = setup.scenario.simulate(&setup.parameters, days, &mut truth_rng)?;
+        let reporting = Reporting::simulate(&outbreak, &setup.parameters, &setup.delay, &mut report_rng)?;
         experiment.out_of_order.0 = experiment.out_of_order.0.saturating_add(reporting.out_of_order);
         experiment.out_of_order.1 = experiment.out_of_order.1.saturating_add(reporting.total);
-        let particles = (0..PARTICLES)
-            .map(|_| {
-                setup
-                    .scenario
-                    .draw_initial(&parameters, &mut filter_rng)
-                    .map(Particle::new)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let start = ParticleFilter::new(particles.clone(), Xoshiro256PlusPlus::from_rng(&mut filter_rng))?;
-        let reseeded = ParticleFilter::new(particles, Xoshiro256PlusPlus::from_rng(&mut filter_rng))?;
-        let mut filters = Filters::new(start, reseeded, &setup.models);
+        let mut filters = Filters::draw(&setup, &mut filter_rng)?;
         run_outbreak(&setup, &outbreak, &reporting, &mut filters, run, &mut experiment)?;
     }
     print_results(&setup, &experiment);
@@ -670,6 +765,17 @@ struct Tail {
 }
 
 impl Filters {
+    /// Draws one sample of the prior and starts every filter from it.
+    fn draw(setup: &Setup, rng: &mut StdRng) -> Result<Self, Box<dyn Error>> {
+        let particles = (0..PARTICLES)
+            .map(|_| setup.scenario.draw_initial(&setup.parameters, rng).map(Particle::new))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Each particle filter owns its generator, seeded from the run's.
+        let start = ParticleFilter::new(particles.clone(), Xoshiro256PlusPlus::from_rng(rng))?;
+        let reseeded = ParticleFilter::new(particles, Xoshiro256PlusPlus::from_rng(rng))?;
+        Ok(Self::new(start, reseeded, &setup.models))
+    }
+
     /// The filters, from one prior draw of particles; `reseeded` has the same particles and another
     /// random number generator.
     fn new(start: ParticleFilterSeir, reseeded: ParticleFilterSeir, models: &Surveillance) -> Self {
@@ -701,7 +807,9 @@ impl Filters {
             ..
         } = self;
         // --8<-- [start:daily]
-        // Oracle: every report for day t, on day t, in order of delay.
+        // Oracle: every report for day t, on day t, in order of delay. `predict` calls
+        // `SeirChain::sample` on every particle, and each `update` calls
+        // `DelayedReports::log_likelihood` on every particle.
         experiment.oracle.harness.time(|| -> Result<(), Box<dyn Error>> {
             oracle.predict(&models.chain, &())?;
             for delay in 0..=LONGEST_DELAY {
@@ -834,7 +942,8 @@ impl Filters {
     }
 }
 
-/// Runs the four strategies through one outbreak, recording into `experiment`.
+/// One Monte Carlo run: the four strategies through one outbreak, a day at a time, recording into
+/// `experiment`.
 fn run_outbreak(
     setup: &Setup,
     outbreak: &Outbreak,
@@ -845,59 +954,44 @@ fn run_outbreak(
 ) -> Result<(), Box<dyn Error>> {
     let parameters = &setup.parameters;
     let mut csv = Csv::create("epidemic_delayed", &format!("run-{run}.csv"), &DayRecord::COLUMNS)?;
+    // The oracle's onsets on each day so far: its estimate of day k is the one it made on day k.
     let mut oracle_days = Vec::with_capacity(outbreak.days.len());
     for (index, record) in outbreak.days.iter().enumerate() {
         let day = index.saturating_add(1);
+        // 1. The oracle and rollback take the day's reports.
         filters.step(&setup.models, reporting, day, experiment)?;
         oracle_days.push(Snapshot::of(parameters, &filters.oracle)?);
+        // 2. The two strategies that ignore the delay.
         let [as_reported, complete_days] = filters.naive(setup, reporting, day, experiment)?;
+        // 3. Rollback's estimate of each recent day, from a re-filter that must match it exactly.
         let rollback = filters.refilter(setup, reporting, day, experiment)?;
+        // 4. Score every strategy's present and its nowcast of the last D days.
         let last_complete = day.saturating_sub(LONGEST_DELAY);
         let oracle_window: Vec<Interval> = oracle_days
             .iter()
             .skip(last_complete)
             .map(|snapshot| snapshot.onsets)
             .collect();
-        let presents = [
-            &as_reported.present,
-            &complete_days.present,
-            filters.rollback.filter(),
-            &filters.oracle,
+        let estimates = [
+            Estimate {
+                present: &as_reported.present,
+                window: &as_reported.window,
+            },
+            Estimate {
+                present: &complete_days.present,
+                window: &complete_days.window,
+            },
+            Estimate {
+                present: filters.rollback.filter(),
+                window: &rollback.window,
+            },
+            Estimate {
+                present: &filters.oracle,
+                window: &oracle_window,
+            },
         ];
-        let [first, second, third, fourth] = presents;
-        let snapshots = [
-            Snapshot::of(parameters, first)?,
-            Snapshot::of(parameters, second)?,
-            Snapshot::of(parameters, third)?,
-            Snapshot::of(parameters, fourth)?,
-        ];
-        let windows = [
-            &as_reported.window,
-            &complete_days.window,
-            &rollback.window,
-            &oracle_window,
-        ];
-        let scores = [
-            &mut experiment.as_reported,
-            &mut experiment.complete_days,
-            &mut experiment.rollback,
-            &mut experiment.oracle,
-        ];
-        for ((((scores, present), snapshot), window), name) in scores
-            .into_iter()
-            .zip(presents)
-            .zip(&snapshots)
-            .zip(windows)
-            .zip(STRATEGIES)
-        {
-            scores
-                .present(parameters, present, snapshot, day, &record.state)
-                .map_err(|error| format!("{name}, day {day}: {error}"))?;
-            // Only full windows of D days are scored.
-            if last_complete >= 1 {
-                scores.nowcast(window, last_complete.saturating_add(1), day, outbreak);
-            }
-        }
+        let snapshots = experiment.score_day(parameters, outbreak, day, estimates)?;
+        // 5. Record the day, for the CSV and the figures.
         let today = DayRecord {
             day: as_float(day),
             truth: parameters.reproduction_number(record.state.a, record.state.x),
@@ -930,6 +1024,7 @@ fn run_outbreak(
         }
     }
     csv.finish()?;
+    // After the last day, deliver the reports still outstanding and compare with the oracle.
     filters.backfill(reporting, outbreak.days.len(), experiment)?;
     let reseeded = Snapshot::of(parameters, &filters.reseeded)?.reproduction.median;
     let oracle = Snapshot::of(parameters, &filters.oracle)?.reproduction.median;

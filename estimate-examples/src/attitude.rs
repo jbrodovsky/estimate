@@ -81,6 +81,7 @@ use nalgebra::{Matrix3, UnitQuaternion, Vector3};
 /// let turned = gyroscope.transition(&level, &Vector3::new(0.0, 0.0, FRAC_PI_2));
 /// assert!((turned.rotation_vector() - Vector3::new(0.0, 0.0, FRAC_PI_2)).norm() < 1e-12);
 /// ```
+// --8<-- [start:gyroscope]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gyroscope {
     /// The gyro sample period $\Delta t$, in seconds.
@@ -89,12 +90,17 @@ pub struct Gyroscope {
     pub noise_density: f64,
 }
 
-// --8<-- [start:gyroscope]
+// What the model is: a process on a rotation, driven by a gyro reading. The reading is the
+// model's input, not a measurement: it goes into `predict`. The impl is generic over the
+// perturbation side `P`, so one `Gyroscope` serves `So3<Right>` and `So3<Left>`.
 impl<P: Perturbation> ProcessModel<So3<f64, P>> for Gyroscope {
     /// The measured body rate $\tilde\omega$, in rad/s.
     type Input = Vector3<f64>;
 }
 
+// What it can compute for a Gaussian filter: the mean f(R, ω̃) and the covariance Q. The EKF calls
+// `transition` once per prediction, at its mean. The UKF calls it once per sigma point. Neither
+// f nor Q depends on the side, so this impl is generic over `P` too.
 impl<P: Perturbation> GaussianProcess<So3<f64, P>> for Gyroscope {
     /// $f(R, \tilde\omega) = R \operatorname{Exp}(\tilde\omega \Delta t)$: the body turns, whatever
     /// the perturbation side.
@@ -111,6 +117,9 @@ impl<P: Perturbation> GaussianProcess<So3<f64, P>> for Gyroscope {
     }
 }
 
+// What the EKF also needs: the Jacobian F. It is the derivative with respect to the tangent
+// perturbation δ, so it depends on which side δ is applied, and there is one impl per side.
+// Only the EKF's `predict` calls these; the UKF never does.
 impl LinearizeProcess<So3<f64, Right>> for Gyroscope {
     /// $F = \operatorname{Exp}(\tilde\omega\Delta t)^\top$: a body-frame error is carried into
     /// the new body frame.
@@ -167,6 +176,7 @@ impl LinearizeProcess<So3<f64, Left>> for Gyroscope {
 /// let reading = accelerometer.observe(&pitched);
 /// assert!((reading - Vector3::new(-9.81, 0.0, 0.0)).norm() < 1e-12);
 /// ```
+// --8<-- [start:vector_sensor]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VectorSensor {
     /// The world-frame vector $\mathbf{v}$: $\mathbf{g}_0$ in m/s², or the unit $\mathbf{m}_0$.
@@ -175,11 +185,14 @@ pub struct VectorSensor {
     pub deviation: f64,
 }
 
-// --8<-- [start:vector_sensor]
+// What the model is: a sensor on a rotation whose reading is a 3-vector in the body frame. The
+// reading is a plain vector, so the innovation z ⊟ h(R) is a subtraction.
 impl<P: Perturbation> MeasurementModel<So3<f64, P>> for VectorSensor {
     type Z = Vector3<f64>;
 }
 
+// What it can compute for a Gaussian filter: the expected reading h(R) and its covariance R.
+// The EKF calls `observe` once per update, at its mean. The UKF calls it once per sigma point.
 impl<P: Perturbation> GaussianMeasurement<So3<f64, P>> for VectorSensor {
     /// $h(R) = R^\top \mathbf{v}$.
     fn observe(&self, state: &So3<f64, P>) -> Vector3<f64> {
@@ -192,6 +205,8 @@ impl<P: Perturbation> GaussianMeasurement<So3<f64, P>> for VectorSensor {
     }
 }
 
+// What the EKF also needs: the Jacobian H, once per perturbation side, as for the gyroscope.
+// Only the EKF's `update` calls these.
 impl LinearizeMeasurement<So3<f64, Right>> for VectorSensor {
     /// $H = [R^\top \mathbf{v}]_\times$.
     fn observation_jacobian(&self, state: &So3<f64, Right>) -> Result<Matrix3<f64>, FilterError> {

@@ -4,8 +4,40 @@
 //! The target switches between constant velocity and coordinated turns at ±3°/s, following a
 //! Markov chain. Given the mode the motion is linear, so this is a jump Markov linear system: the
 //! RBPF samples the mode sequence and runs one Kalman filter per particle on the kinematic state.
-//! The constant-velocity model and the position sensor are the v0.1 tracking example's, reused
-//! unchanged; only the turn and the mode are new. See `docs/examples/tracking.md` for the models.
+//! See `docs/examples/tracking.md` for the models.
+//!
+//! # The models
+//!
+//! The constant-velocity process and the position sensor are those of `tracking`, defined in
+//! `estimate-examples/src/tracking.rs`. The two models the RBPF needs are written in this file,
+//! and each `impl` block is the code you would write for a conditionally linear model of your own:
+//!
+//! | Model | What it is | Traits it implements | Defined in |
+//! |---|---|---|---|
+//! | `constant_velocity` | the motion in one mode at a fixed $\Delta t$, a `LinearProcess` from $F$ and $Q$ | none by hand | `src/tracking.rs` |
+//! | `position_sensor` | $z = H x + v$, a `LinearMeasurement` from $H$ and $R$ | none by hand | `src/tracking.rs` |
+//! | `Maneuvering` | the mode chain and the motion given the mode | `ProcessModel` of the pair `(Mode, Vector4<f64>)` (the input type), `ConditionallyLinearProcess` (`nonlinear_step`, `couple`, `linear_step`) | this file |
+//! | `ModeBlind` | the position sensor as the RBPF sees it | `MeasurementModel` of the pair (the measurement type), `ConditionallyLinearMeasurement` (`linear_observation`) | this file |
+//!
+//! The three Kalman filters call `GaussianProcess`, `LinearizeProcess`, `GaussianMeasurement` and
+//! `LinearizeMeasurement` on the two ready-made linear models. The RBPF calls `nonlinear_step`
+//! once per particle to draw that particle's next mode, then `linear_step` for the $F$ and $Q$ its
+//! Kalman filter predicts with, and `linear_observation` for the $H$ and $R$ it updates with.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `Mode` | the discrete state and its Markov chain $\Pi$ |
+//! | `Maneuvering`, `ModeBlind` | the two conditionally linear models |
+//! | `Models` | every model, built once from the constants below |
+//! | `Target` | the simulated truth: `Target::advance` draws the mode, moves the state and measures it |
+//! | `Filters` | the RBPF and the three Kalman filters; `Filters::step` is the predict/update recursion |
+//! | `Scores` | NEES, position errors, mode identification and turn detection over the runs |
+//! | `track_target` | one Monte Carlo run: simulate, filter, record |
+//! | `main` | runs every target, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
 //!
 //! Run it with `cargo run -p estimate-examples --example tracking_rbpf`. It prints the harness
 //! summary for each filter, the position error on straight and turning stretches, and how often
@@ -75,7 +107,11 @@ const DETECTABLE_TURN_STEPS: usize = 10;
 /// The fraction of detectable turns the RBPF must detect before they end.
 const MINIMUM_DETECTED: f64 = 0.8;
 
-/// The motion mode $m_k$.
+// --8<-- [start:mode]
+/// The motion mode $m_k$: the part of the state the RBPF samples.
+///
+/// It is a plain enum, not a manifold. A mode cannot be averaged or differentiated, and the RBPF
+/// asks for neither: it only clones a particle's mode and hands it back to the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Constant velocity, CV.
@@ -85,11 +121,13 @@ enum Mode {
     /// A coordinated turn at $-\omega_0$ (clockwise), CT($-\omega_0$).
     Right,
 }
+// --8<-- [end:mode]
 
 impl Mode {
     /// Every mode, in the order of the transition matrix's rows.
     const ALL: [Self; 3] = [Self::Straight, Self::Left, Self::Right];
 
+    // --8<-- [start:mode_chain]
     /// The row of the transition matrix $\Pi$ for this mode: the probabilities of the next mode,
     /// in the order of [`Mode::ALL`].
     fn transition_probabilities(self) -> [f64; 3] {
@@ -114,6 +152,7 @@ impl Mode {
         }
         self
     }
+    // --8<-- [end:mode_chain]
 
     /// The signed turn rate $\omega$, in radians per second: 0 when flying straight.
     fn turn_rate(self) -> f64 {
@@ -169,13 +208,18 @@ struct Maneuvering {
     process_noise: Matrix4<f64>,
 }
 
+// What the model is: a process on the pair (mode, kinematic state). Nothing drives it, so the
+// input is the unit type.
 impl ProcessModel<(Mode, Vector4<f64>)> for Maneuvering {
     type Input = ();
 }
 
+// What it can compute for the RBPF. `predict` calls these three once per particle, in this order.
 impl ConditionallyLinearProcess<Mode, f64, U4> for Maneuvering {
+    /// The mode does not depend on $x$, so no part of it is coupled to the linear state.
     type Coupling = U0;
 
+    /// The sampled part: draws $m_{k+1}$ from row $m_k$ of $\Pi$, with the filter's generator.
     fn nonlinear_step<R: Rng + ?Sized>(
         &self,
         mode: &Mode,
@@ -185,10 +229,14 @@ impl ConditionallyLinearProcess<Mode, f64, U4> for Maneuvering {
         Ok(NonlinearStep::uncoupled(mode.next(uniform(rng))))
     }
 
+    /// Applies the coupled increment to the sampled part. It has dimension zero here, so the
+    /// mode is returned as drawn.
     fn couple(&self, base: &Mode, _increment: &OVector<f64, U0>) -> Mode {
         *base
     }
 
+    /// The linear part given the mode just drawn: $x_{k+1} = F(m_{k+1})\, x_k + w_k$ with
+    /// $w_k \sim \mathcal{N}(0, Q)$. The particle's Kalman filter predicts with these.
     fn linear_step(&self, _previous: &Mode, next: &Mode, _input: &()) -> Result<LinearStep<f64, U4>, FilterError> {
         Ok(LinearStep {
             transition: self.transition(*next),
@@ -200,7 +248,12 @@ impl ConditionallyLinearProcess<Mode, f64, U4> for Maneuvering {
 // --8<-- [end:maneuvering]
 
 impl Maneuvering {
+    // --8<-- [start:maneuvering_new]
     /// Builds the model from the v0.1 constant-velocity process, adding the two turns.
+    ///
+    /// $F(\mathrm{CV})$ and $Q$ are read through the linear model's own trait methods, so the two
+    /// models cannot drift apart. The model is linear, so the state they are evaluated at does
+    /// not matter.
     ///
     /// * `straight` - The constant-velocity model, for $F(\mathrm{CV})$ and $Q$.
     fn new(straight: &LinearProcess<f64, U4, U0>) -> Result<Self, FilterError> {
@@ -214,6 +267,7 @@ impl Maneuvering {
             process_noise: straight.process_noise(&state, &input),
         })
     }
+    // --8<-- [end:maneuvering_new]
 
     /// $F(m)$.
     const fn transition(&self, mode: Mode) -> Matrix4<f64> {
@@ -230,6 +284,7 @@ impl Maneuvering {
     }
 }
 
+// --8<-- [start:turn]
 /// The coordinated-turn transition at a known rate $\omega \neq 0$.
 ///
 /// ```math
@@ -252,17 +307,23 @@ fn coordinated_turn(turn_rate: f64, time_step: f64) -> Matrix4<f64> {
         0.0, 0.0, sine, cosine,
     )
 }
+// --8<-- [end:turn]
 
 // --8<-- [start:sensor]
 /// The v0.1 position sensor as a conditionally linear measurement: $z = H x + v$ for every mode,
 /// so $h(x^n) = 0$ and $C = H$.
 struct ModeBlind<'sensor>(&'sensor LinearMeasurement<f64, U2, U4>);
 
+// What the model is: a sensor on the pair (mode, kinematic state) that reads a position.
 impl MeasurementModel<(Mode, Vector4<f64>)> for ModeBlind<'_> {
     type Z = Vector2<f64>;
 }
 
+// What it can compute for the RBPF. `update` calls this once per particle, and that particle's
+// Kalman filter updates with the result.
 impl ConditionallyLinearMeasurement<Mode, f64, U4> for ModeBlind<'_> {
+    /// $z = h(m) + C(m)\, x + e$ with $h = 0$, $C = H$ and $e \sim \mathcal{N}(0, R)$, whatever
+    /// the mode. $H$ and $R$ are read from the linear sensor through its own traits.
     fn linear_observation(&self, _mode: &Mode) -> Result<LinearObservation<Vector2<f64>, f64, U4>, FilterError> {
         let state = Vector4::zeros();
         Ok(LinearObservation {
@@ -500,11 +561,14 @@ impl Models {
     /// Builds every model from the constants above.
     fn new() -> Result<Self, FilterError> {
         // --8<-- [start:models]
+        // The two ready-made linear models of `tracking`, the process at two noise levels.
         let straight = constant_velocity(TIME_STEP, ACCELERATION_DENSITY)?;
         let inflated = constant_velocity(TIME_STEP, INFLATED_DENSITY)?;
         let sensor = position_sensor(POSITION_DEVIATION)?;
+        // The RBPF's process model reads F(CV) and Q from the first of them and adds the turns.
         let maneuvering = Maneuvering::new(&straight)?;
         // --8<-- [end:models]
+        // The same turns as plain linear models, which the simulator and the mode-matched KF use.
         let turns = (
             maneuvering.linear_process(Mode::Left)?,
             maneuvering.linear_process(Mode::Right)?,
@@ -528,6 +592,180 @@ impl Models {
     }
 }
 
+/// One step of the simulated target: what the filters are given, and what they are scored against.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    /// The step, counted from 0.
+    index: usize,
+    /// The true mode $m_k$. Only the mode-matched KF is told it.
+    mode: Mode,
+    /// The true state $x_k$.
+    truth: Vector4<f64>,
+    /// The position fix $z_k$.
+    measurement: Vector2<f64>,
+}
+
+/// The simulated target: its true state and mode.
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    /// The true state $x_k$.
+    truth: Vector4<f64>,
+    /// The true mode $m_k$.
+    mode: Mode,
+}
+
+impl Target {
+    /// Moves the target one step and measures it.
+    ///
+    /// The mode is drawn from the chain $\Pi$, the state is stepped with that mode's own linear
+    /// model and noise, and the position sensor reads the result. The RBPF's model is therefore
+    /// exact.
+    ///
+    /// * `index` - The step, counted from 0.
+    /// * `models` - The shared models.
+    /// * `simulator` - The process and measurement noise.
+    /// * `mode_draws` - The randomness of the mode switches.
+    fn advance(
+        &mut self,
+        index: usize,
+        models: &Models,
+        simulator: &mut Simulator,
+        mode_draws: &mut StdRng,
+    ) -> Result<Sample, FilterError> {
+        self.mode = self.mode.next(uniform(mode_draws));
+        self.truth = simulator.advance(models.process(self.mode), &self.truth, &SVector::zeros())?;
+        Ok(Sample {
+            index,
+            mode: self.mode,
+            truth: self.truth,
+            measurement: simulator.measure(&models.sensor, &self.truth)?,
+        })
+    }
+}
+
+/// The four filters that follow one target, on the same position fixes.
+struct Filters {
+    /// The RBPF: modes sampled from $\Pi$, one KF per particle.
+    rbpf: Rbpf,
+    /// A KF that assumes constant velocity at the target's $\tilde q$.
+    constant: Kf<Vector4<f64>>,
+    /// A KF that assumes constant velocity at the inflated $\tilde q$.
+    loose: Kf<Vector4<f64>>,
+    /// A KF that is given the true mode's model at every step.
+    matched: Kf<Vector4<f64>>,
+}
+
+/// The RBPF's posterior at one step, summarized.
+#[derive(Clone, Copy, Debug)]
+struct Mixture {
+    /// The mean of the particles' KFs, weighted.
+    mean: Vector4<f64>,
+    /// The covariance of the mixture: the KFs' covariances plus the spread of their means.
+    covariance: Matrix4<f64>,
+    /// The posterior probability of each mode, in the order of [`Mode::ALL`].
+    probabilities: [f64; 3],
+}
+
+impl Filters {
+    // --8<-- [start:filters]
+    /// Starts every filter from the same prior $\mathcal{N}(\bar x_0, P_0)$.
+    ///
+    /// * `prior_mean` - $\bar x_0$.
+    /// * `prior_covariance` - $P_0$.
+    /// * `seed` - The seed of the RBPF's own generator, which draws the modes and resamples.
+    fn new(prior_mean: Vector4<f64>, prior_covariance: Matrix4<f64>, seed: u64) -> Result<Self, FilterError> {
+        let start = Kf::new(prior_mean, Dense::new(prior_covariance)?)?;
+        // A particle is a mode and a KF on x. Every particle starts flying straight, as the
+        // target does, with equal weight.
+        let particles = vec![
+            Particle {
+                state: Conditional {
+                    nonlinear: Mode::Straight,
+                    linear: start.clone()
+                },
+                log_weight: 0.0,
+            };
+            PARTICLES
+        ];
+        let rbpf: Rbpf = RaoBlackwellizedParticleFilter::new(particles, StdRng::seed_from_u64(seed))?;
+        Ok(Self {
+            rbpf,
+            constant: start.clone(),
+            loose: start.clone(),
+            matched: start,
+        })
+    }
+    // --8<-- [end:filters]
+
+    // --8<-- [start:step]
+    /// One step of the RBPF, and its posterior as a mean, a covariance and mode probabilities.
+    fn step_rbpf(
+        &mut self,
+        models: &Models,
+        measurement: &Vector2<f64>,
+        metrics: &mut MonteCarlo,
+    ) -> Result<Mixture, FilterError> {
+        let rbpf = &mut self.rbpf;
+        metrics.time(|| {
+            // Predict: each particle draws its next mode, then its KF predicts with that mode's F.
+            rbpf.predict(&models.maneuvering, &())?;
+            // Update: each particle's KF updates on the fix, and the particle is reweighted by
+            // how well its KF predicted it. Resampling follows when the weights degenerate.
+            rbpf.update(&ModeBlind(&models.sensor), measurement)
+        })?;
+        // The point estimate is the moment-matched mixture of the particles' KFs.
+        let (mean, covariance) = rbpf.linear_mixture::<U4, Dense<f64, U4>>()?;
+        // P(m_k = m | z_{1:k}) is the weight of the particles in mode m.
+        let probabilities = Mode::ALL.map(|candidate| rbpf.probability(|particle| *particle == candidate));
+        Ok(Mixture {
+            mean,
+            covariance,
+            probabilities,
+        })
+    }
+    // --8<-- [end:step]
+
+    /// One step of every filter on one position fix, each timed and scored by the harness.
+    ///
+    /// * `models` - The shared models.
+    /// * `sample` - The step's fix, and the truth to score against.
+    /// * `metrics` - The harness accumulators, in the order of [`FILTER_NAMES`].
+    ///
+    /// Returns the RBPF's posterior.
+    fn step(
+        &mut self,
+        models: &Models,
+        sample: &Sample,
+        metrics: &mut [MonteCarlo; 4],
+    ) -> Result<Mixture, FilterError> {
+        let [rbpf_metrics, constant_metrics, loose_metrics, matched_metrics] = metrics;
+        let mixture = self.step_rbpf(models, &sample.measurement, rbpf_metrics)?;
+        // The RBPF has no single innovation, so it is scored on its estimate alone: NEES, no NIS.
+        rbpf_metrics.record_estimate(sample.index, &mixture.mean, &mixture.covariance, &sample.truth)?;
+        // The three KFs differ only in the process model they predict with. The last is handed
+        // the true mode's model, which no real filter could be.
+        for (filter, motion, accumulator) in [
+            (&mut self.constant, &models.straight, constant_metrics),
+            (&mut self.loose, &models.inflated, loose_metrics),
+            (&mut self.matched, models.process(sample.mode), matched_metrics),
+        ] {
+            let report = accumulator.time(|| {
+                filter.predict(motion, &SVector::zeros())?;
+                filter.update(&models.sensor, &sample.measurement)
+            })?;
+            let belief = filter.belief();
+            accumulator.record(
+                sample.index,
+                belief.mean(),
+                &belief.covariance().dense(),
+                &sample.truth,
+                &report,
+            )?;
+        }
+        Ok(mixture)
+    }
+}
+
 /// What the runs accumulate.
 struct Scores {
     /// The harness metrics, in the order of [`FILTER_NAMES`].
@@ -540,6 +778,49 @@ struct Scores {
     detection: TurnDetection,
 }
 
+impl Scores {
+    /// Empty scores for `runs` runs of `steps` steps.
+    fn new(runs: u32, steps: u32) -> Self {
+        Self {
+            metrics: core::array::from_fn(|_| MonteCarlo::new(runs, steps)),
+            errors: [PositionError::default(); 4],
+            modes: ModeScore::default(),
+            detection: TurnDetection::default(),
+        }
+    }
+
+    /// Scores one step beyond the harness metrics, and returns the step's record.
+    ///
+    /// Each filter's position error is tallied by whether the target was turning. The RBPF's
+    /// mode probabilities are compared with the true mode, which only a simulation knows.
+    fn record(&mut self, sample: &Sample, mixture: &Mixture, filters: &Filters) -> Result<Step, Box<dyn Error>> {
+        let (mode, truth) = (sample.mode, &sample.truth);
+        let means = [
+            &mixture.mean,
+            filters.constant.belief().mean(),
+            filters.loose.belief().mean(),
+            filters.matched.belief().mean(),
+        ];
+        for (error, mean) in self.errors.iter_mut().zip(means) {
+            error.add(mode, (truth.fixed_rows::<2>(0) - mean.fixed_rows::<2>(0)).norm());
+        }
+        self.modes.add(mode, mixture.probabilities);
+        let true_probability = mixture.probabilities.get(mode.index()).copied().unwrap_or(0.0);
+        self.detection.add(sample.index, mode, true_probability);
+        let position = |mean: &Vector4<f64>| mean.fixed_rows::<2>(0).into_owned();
+        Ok(Step {
+            time: index_time(sample.index)?,
+            mode,
+            truth: position(truth),
+            rbpf: position(&mixture.mean),
+            straight: position(filters.constant.belief().mean()),
+            inflated: position(filters.loose.belief().mean()),
+            matched: position(filters.matched.belief().mean()),
+            probabilities: mixture.probabilities,
+        })
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 42,
@@ -548,17 +829,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         figure: false,
     })?;
     let models = Models::new()?;
+    // Three random streams, so that changing a filter does not change the data: the simulator's
+    // noise, the true mode switches, and (seeded per run in `track_target`) the RBPF's own.
     let mut simulator = Simulator::new(options.seed);
     let mut mode_draws = StdRng::seed_from_u64(options.seed.wrapping_add(1));
-    let mut scores = Scores {
-        metrics: core::array::from_fn(|_| MonteCarlo::new(options.runs, options.steps)),
-        errors: [PositionError::default(); 4],
-        modes: ModeScore::default(),
-        detection: TurnDetection::default(),
-    };
+    let mut scores = Scores::new(options.runs, options.steps);
     let mut run_zero = Vec::new();
     for run in 0..options.runs {
-        let steps = simulate_run(run, &options, &models, &mut simulator, &mut mode_draws, &mut scores)?;
+        let steps = track_target(run, &options, &models, &mut simulator, &mut mode_draws, &mut scores)?;
         if run == 0 {
             run_zero = steps;
         }
@@ -584,7 +862,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(&summaries, &scores)
 }
 
-/// Simulates one run, runs every filter over it, and adds it to `scores`.
+/// One Monte Carlo run: simulates a target, runs every filter over it, and adds it to `scores`.
 ///
 /// * `run` - The run number, for the CSV name and the RBPF's seed.
 /// * `options` - The command-line options.
@@ -594,7 +872,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// * `scores` - The accumulators.
 ///
 /// Returns the run's steps, for the figures.
-fn simulate_run(
+fn track_target(
     run: u32,
     options: &Options,
     models: &Models,
@@ -602,90 +880,29 @@ fn simulate_run(
     mode_draws: &mut StdRng,
     scores: &mut Scores,
 ) -> Result<Vec<Step>, Box<dyn Error>> {
-    let input = SVector::<f64, 0>::zeros();
     let (prior_mean, prior_covariance) = prior();
-    let mut truth = prior_mean + simulator.tangent_noise(&prior_mean, &prior_covariance)?;
-    let mut mode = Mode::Straight;
-    // --8<-- [start:filters]
-    let start = Kf::new(prior_mean, Dense::new(prior_covariance)?)?;
-    // Every particle starts flying straight, as the target does.
-    let particles = vec![
-        Particle {
-            state: Conditional {
-                nonlinear: Mode::Straight,
-                linear: start.clone()
-            },
-            log_weight: 0.0,
-        };
-        PARTICLES
-    ];
-    let rng = StdRng::seed_from_u64(options.seed.wrapping_add(2).wrapping_add(u64::from(run)));
-    let mut rbpf: Rbpf = RaoBlackwellizedParticleFilter::new(particles, rng)?;
-    let mut constant = start.clone();
-    let mut loose = start.clone();
-    let mut matched = start;
-    // --8<-- [end:filters]
+    // The truth starts from a draw of the prior, flying straight.
+    let mut target = Target {
+        truth: prior_mean + simulator.tangent_noise(&prior_mean, &prior_covariance)?,
+        mode: Mode::Straight,
+    };
+    let rbpf_seed = options.seed.wrapping_add(2).wrapping_add(u64::from(run));
+    let mut filters = Filters::new(prior_mean, prior_covariance, rbpf_seed)?;
     let mut csv = Csv::create("tracking_rbpf", &format!("run-{run}.csv"), &Step::COLUMNS)?;
     let mut steps = Vec::new();
-    let [rbpf_metrics, constant_metrics, loose_metrics, matched_metrics] = &mut scores.metrics;
-    for index in 0..usize::try_from(options.steps)? {
-        mode = mode.next(uniform(mode_draws));
-        let process = models.process(mode);
-        truth = simulator.advance(process, &truth, &input)?;
-        let measurement = simulator.measure(&models.sensor, &truth)?;
-
-        // --8<-- [start:step]
-        rbpf_metrics.time(|| {
-            rbpf.predict(&models.maneuvering, &())?;
-            rbpf.update(&ModeBlind(&models.sensor), &measurement)
-        })?;
-        let (rbpf_mean, rbpf_covariance) = rbpf.linear_mixture::<U4, Dense<f64, U4>>()?;
-        let probabilities = Mode::ALL.map(|candidate| rbpf.probability(|particle| *particle == candidate));
-        // --8<-- [end:step]
-        rbpf_metrics.record_estimate(index, &rbpf_mean, &rbpf_covariance, &truth)?;
-        for (accumulator, (filter, motion)) in [&mut *constant_metrics, &mut *loose_metrics, &mut *matched_metrics]
-            .into_iter()
-            .zip([
-                (&mut constant, &models.straight),
-                (&mut loose, &models.inflated),
-                (&mut matched, process),
-            ])
-        {
-            let report = accumulator.time(|| {
-                filter.predict(motion, &input)?;
-                filter.update(&models.sensor, &measurement)
-            })?;
-            let belief = filter.belief();
-            accumulator.record(index, belief.mean(), &belief.covariance().dense(), &truth, &report)?;
-        }
-
-        let means = [
-            &rbpf_mean,
-            constant.belief().mean(),
-            loose.belief().mean(),
-            matched.belief().mean(),
-        ];
-        for (error, mean) in scores.errors.iter_mut().zip(means) {
-            error.add(mode, (truth.fixed_rows::<2>(0) - mean.fixed_rows::<2>(0)).norm());
-        }
-        scores.modes.add(mode, probabilities);
-        let true_probability = probabilities.get(mode.index()).copied().unwrap_or(0.0);
-        scores.detection.add(index, mode, true_probability);
-        let position = |mean: &Vector4<f64>| mean.fixed_rows::<2>(0).into_owned();
-        let step = Step {
-            time: index_time(index)?,
-            mode,
-            truth: position(&truth),
-            rbpf: position(&rbpf_mean),
-            straight: position(constant.belief().mean()),
-            inflated: position(loose.belief().mean()),
-            matched: position(matched.belief().mean()),
-            probabilities,
-        };
+    let step_count = usize::try_from(options.steps)?;
+    for index in 0..step_count {
+        // Simulate: draw the mode, move the target, take a position fix.
+        let sample = target.advance(index, models, simulator, mode_draws)?;
+        // Filter: predict and update all four filters on the fix.
+        let mixture = filters.step(models, &sample, &mut scores.metrics)?;
+        // Score: position errors, and the RBPF's mode probabilities against the true mode.
+        let step = scores.record(&sample, &mixture, &filters)?;
         csv.row(&step.row())?;
         steps.push(step);
     }
-    scores.detection.finish(usize::try_from(options.steps)?);
+    // A turn still under way when the run ends is closed here.
+    scores.detection.finish(step_count);
     csv.finish()?;
     Ok(steps)
 }

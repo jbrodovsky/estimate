@@ -7,6 +7,34 @@
 //! Three filters run on each simulated flight: `So3<Right>` and `So3<Left>` with both sensors, and
 //! `So3<Left>` with the magnetometer switched off after 5 s. See `docs/examples/attitude.md`.
 //!
+//! # The models
+//!
+//! The models are defined in `estimate-examples/src/attitude.rs`, where each `impl` block is the
+//! code you would write for a model of your own:
+//!
+//! | Model | What it is | Traits it implements |
+//! |---|---|---|
+//! | `Gyroscope` | the process, $f(R, \tilde\omega) = R \operatorname{Exp}(\tilde\omega \Delta t)$ and $Q$, with the gyro reading as its input | `ProcessModel` (the input type) and `GaussianProcess` (`transition`, `process_noise`), once for either side; `LinearizeProcess` (`transition_jacobian`), once per side |
+//! | `VectorSensor` | a known world vector seen in the body frame, $h(R) = R^\top \mathbf{v}$ and $R$; built twice, as the accelerometer and as the magnetometer | `MeasurementModel` (the measurement type) and `GaussianMeasurement` (`observe`, `measurement_noise`), once for either side; `LinearizeMeasurement` (`observation_jacobian`), once per side |
+//!
+//! The state type, `So3<f64, Right>` or `So3<f64, Left>`, is the library's. It implements
+//! `Manifold`, which is where $\boxplus$ and $\boxminus$ for a rotation come from; the example
+//! writes neither.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `body_rate`, `in_burst` | the true motion and the unmodeled acceleration bursts |
+//! | `Models` | the gyroscope, the two vector sensors and the accelerometer gate, built once |
+//! | `at_prior` | a filter at the prior, on either side |
+//! | `gated_update` | an update that is kept only if its NIS passes the gate |
+//! | `Ahrs` | one filter and its metrics: `Ahrs::step` is the predict/update recursion for one epoch, `Ahrs::score` compares the result with the truth |
+//! | `Experiment` | the three filters and the simulator: `Experiment::sense` simulates one epoch's readings, `Experiment::fly` is one Monte Carlo run |
+//! | `main`, `report` | runs every flight, prints the results, draws the figures and checks them |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example attitude`. It prints the harness summary
 //! for each filter and sensor, then attitude errors, accelerometer gating and the yaw deviation.
 //! It writes one CSV per run under `target/examples/attitude/`, and `--figure` redraws
@@ -126,6 +154,9 @@ struct Readings {
     field: Vector3<f64>,
     /// The epoch's time, in seconds.
     time: f64,
+    /// Whether the accelerometer reading carries an acceleration burst. The filters are not told;
+    /// it is here to score the gate.
+    burst: bool,
 }
 
 /// The models the filters share.
@@ -145,14 +176,19 @@ impl Models {
     /// The scenario's models.
     fn new() -> Self {
         // --8<-- [start:models]
+        // The process model. Its parameters are the gyro's sample period and noise density; the
+        // gyro's readings arrive later, as the input to each `predict`.
         let gyroscope = Gyroscope {
             time_step: GYRO_STEP,
             noise_density: GYRO_NOISE_DENSITY,
         };
+        // Two measurement models of one type. The accelerometer sees gravity, g₀ = (0, 0, g) in
+        // East-North-Up.
         let accelerometer = VectorSensor {
             reference: Vector3::new(0.0, 0.0, GRAVITY),
             deviation: ACCELEROMETER_DEVIATION,
         };
+        // The magnetometer sees the field direction, m₀ = (0, cos I, −sin I) for dip angle I.
         let dip = DIP_DEGREES.to_radians();
         let magnetometer = VectorSensor {
             reference: Vector3::new(0.0, dip.cos(), -dip.sin()),
@@ -191,6 +227,19 @@ where
     Ok(Some(report))
 }
 // --8<-- [end:gate]
+
+// --8<-- [start:filter]
+/// An EKF at the prior: the identity rotation, with covariance `prior` in the tangent space.
+///
+/// The side `P` is chosen by the caller's type, and nothing else about the filter depends on
+/// it. The covariance reset is on because the first corrections are large.
+fn at_prior<P: Perturbation>(prior: &Matrix3<f64>) -> Result<Ekf<So3<f64, P>>, FilterError> {
+    Ok(Ekf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true))
+}
+// --8<-- [end:filter]
+
+/// The accelerometer's and the magnetometer's update reports from one epoch, if each was applied.
+type Reports = (Option<GaussianReport<f64, U3>>, Option<GaussianReport<f64, U3>>);
 
 /// One filter, its magnetometer switch, and its metrics.
 #[derive(Debug)]
@@ -240,9 +289,7 @@ where
     /// A filter at the prior.
     fn new(prior: &Matrix3<f64>, magnetometer_until: f64, options: &Options) -> Result<Self, FilterError> {
         Ok(Self {
-            // --8<-- [start:filter]
-            filter: Ekf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true),
-            // --8<-- [end:filter]
+            filter: at_prior(prior)?,
             magnetometer_until,
             estimate: MonteCarlo::new(options.runs, options.steps),
             accelerometer: MonteCarlo::new(options.runs, options.steps),
@@ -256,23 +303,17 @@ where
         })
     }
 
-    /// Restarts the filter at the prior for the next run.
+    /// Restarts the filter at the prior for the next run. The metrics carry on.
     fn reset(&mut self, prior: &Matrix3<f64>) -> Result<(), FilterError> {
-        self.filter = Ekf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true);
+        self.filter = at_prior(prior)?;
         self.previous_error = None;
         Ok(())
     }
 
-    /// Runs one epoch: the gyro predictions, the gated accelerometer update and the magnetometer
-    /// update. Records the metrics against the truth.
-    fn epoch(
-        &mut self,
-        step: usize,
-        burst: bool,
-        readings: &Readings,
-        models: &Models,
-        truth: &So3<f64, Right>,
-    ) -> Result<Outcome, FilterError> {
+    // --8<-- [start:epoch]
+    /// One epoch of the estimation loop: ten gyro predictions, then the two vector updates.
+    fn step(&mut self, readings: &Readings, models: &Models) -> Result<Reports, FilterError> {
+        // Until the gate is armed, every accelerometer update is accepted.
         let gate = if readings.time >= GATE_ARMED_AFTER {
             models.gate
         } else {
@@ -280,30 +321,53 @@ where
         };
         let use_magnetometer = readings.time < self.magnetometer_until;
         let filter = &mut self.filter;
-        // --8<-- [start:epoch]
-        let (accelerometer, magnetometer) = self.estimate.time(|| {
+        self.estimate.time(|| {
+            // Predict: once per gyro sample. The reading is the process model's input, so the
+            // gyro never appears as a measurement.
             for rate in &readings.rates {
                 filter.predict(&models.gyroscope, rate)?;
             }
+            // Update on gravity, unless the NIS says the reading is not gravity alone.
             let accelerometer = gated_update(filter, &models.accelerometer, &readings.acceleration, gate)?;
+            // Update on the field direction: the same model type, another reference vector.
             let magnetometer = if use_magnetometer {
                 Some(filter.update(&models.magnetometer, &readings.field)?)
             } else {
                 None
             };
-            Ok::<_, FilterError>((accelerometer, magnetometer))
-        })?;
-        // --8<-- [end:epoch]
-        if let Some(report) = &magnetometer {
+            Ok((accelerometer, magnetometer))
+        })
+    }
+    // --8<-- [end:epoch]
+
+    /// Scores the posterior of one epoch against the truth, and tallies the gate's decisions.
+    ///
+    /// * `step` - The epoch's index, counted from 0.
+    /// * `readings` - The epoch's readings, for its time and whether it was in a burst.
+    /// * `truth` - The true attitude at the end of the epoch.
+    /// * `reports` - What [`Ahrs::step`] returned.
+    fn score(
+        &mut self,
+        step: usize,
+        readings: &Readings,
+        truth: &So3<f64, Right>,
+        reports: &Reports,
+    ) -> Result<Outcome, FilterError> {
+        let (accelerometer, magnetometer) = reports;
+        // NIS, per sensor: the innovations against the covariance the filter predicted for them.
+        if let Some(report) = magnetometer {
             self.magnetometer.record_innovation(step, report);
         }
-        if let Some(report) = &accelerometer {
+        if let Some(report) = accelerometer {
             self.accelerometer.record_innovation(step, report);
         }
+        // NEES: the error in the filter's own tangent space against its own covariance, so the
+        // truth is put on the filter's side first.
         let estimate = *self.filter.belief().mean();
         let covariance = self.filter.belief().covariance().dense();
         self.estimate
             .record_estimate(step, &estimate, &covariance, &on_side(truth))?;
+        // The attitude error, always in the body frame, so the two sides are comparable.
         let error = body_error(&estimate, truth).norm();
         let (tumble_start, tumble_duration) = TUMBLE;
         if (tumble_start..=tumble_start + tumble_duration).contains(&readings.time)
@@ -311,8 +375,9 @@ where
         {
             self.largest_error_step = self.largest_error_step.max((error - previous).abs());
         }
+        // The gate: it should reject every burst epoch and almost no other.
         let rejected = u32::from(accelerometer.is_none());
-        if burst {
+        if readings.burst {
             self.burst_rejections = (
                 self.burst_rejections.0.saturating_add(rejected),
                 self.burst_rejections.1.saturating_add(1),
@@ -322,7 +387,7 @@ where
             self.squared_error.0 += error.powi(2);
             self.squared_error.1 += 1.0;
             self.largest_error = self.largest_error.max(error);
-            if !burst {
+            if !readings.burst {
                 self.false_rejections = (
                     self.false_rejections.0.saturating_add(rejected),
                     self.false_rejections.1.saturating_add(1),
@@ -336,6 +401,18 @@ where
             accepted: accelerometer.is_some(),
             covariance,
         })
+    }
+
+    /// Runs one epoch and scores it: [`Ahrs::step`], then [`Ahrs::score`].
+    fn epoch(
+        &mut self,
+        step: usize,
+        readings: &Readings,
+        models: &Models,
+        truth: &So3<f64, Right>,
+    ) -> Result<Outcome, FilterError> {
+        let reports = self.step(readings, models)?;
+        self.score(step, readings, truth, &reports)
     }
 
     /// Prints the harness rows, then the attitude error and the accelerometer gating.
@@ -458,85 +535,162 @@ struct Experiment {
     run_zero: Vec<Epoch>,
 }
 
+/// What the three filters produced in one epoch.
+#[derive(Clone, Copy, Debug)]
+struct Outcomes {
+    /// The right-perturbation filter's.
+    right: Outcome,
+    /// The left-perturbation filter's.
+    left: Outcome,
+    /// The left-perturbation filter's, without the magnetometer after the cutoff.
+    without_magnetometer: Outcome,
+}
+
 impl Experiment {
-    /// Simulates one flight and runs the three filters on it.
+    /// The experiment before its first flight: the models, the prior and three filters at it.
+    fn new(options: &Options) -> Result<Self, FilterError> {
+        // The prior is isotropic: a third of the squared RMS error on each tangent axis. An
+        // isotropic covariance is the same matrix in the body frame and in the world frame, so
+        // the right and left filters start from the same belief.
+        let axis_deviation = INITIAL_ERROR_DEGREES.to_radians() / f64::from(STATE_DIMENSION).sqrt();
+        let prior = Matrix3::identity() * axis_deviation.powi(2);
+        Ok(Self {
+            models: Models::new(),
+            prior,
+            steps: options.steps,
+            simulator: Simulator::new(options.seed),
+            right: Ahrs::new(&prior, f64::INFINITY, options)?,
+            left: Ahrs::new(&prior, f64::INFINITY, options)?,
+            without_magnetometer: Ahrs::new(&prior, MAGNETOMETER_CUTOFF, options)?,
+            sides_differ: 0.0,
+            opposite_epochs: 0,
+            run_zero: Vec::new(),
+        })
+    }
+
+    /// Simulates one epoch: moves the truth through ten gyro samples and reads every sensor.
+    ///
+    /// The truth is stepped with the filters' own process model at the true rate, without noise.
+    /// The gyro reads that rate plus white noise. The accelerometer reads gravity plus, in a
+    /// burst, a linear acceleration that no model accounts for.
+    ///
+    /// * `step` - The epoch's index, counted from 0.
+    /// * `truth` - The true attitude, moved to the end of the epoch.
+    fn sense(&mut self, step: u32, truth: &mut So3<f64, Right>) -> Result<Readings, FilterError> {
+        let epoch = step.saturating_add(1);
+        // White rate noise of density σ_g, sampled every Δt, has standard deviation σ_g / √Δt.
+        let gyro_noise = GYRO_NOISE_DENSITY / GYRO_STEP.sqrt();
+        let start = f64::from(step) * f64::from(GYRO_STEPS_PER_EPOCH) * GYRO_STEP;
+        let mut rates = Vec::new();
+        for sample in 0..GYRO_STEPS_PER_EPOCH {
+            // The true rate at the middle of the sample.
+            let rate = body_rate((f64::from(sample) + 0.5).mul_add(GYRO_STEP, start));
+            *truth = canonical(&self.models.gyroscope.transition(truth, &rate));
+            let noise = Vector3::new(
+                self.simulator.standard_normal(),
+                self.simulator.standard_normal(),
+                self.simulator.standard_normal(),
+            );
+            rates.push(rate + noise * gyro_noise);
+        }
+        let burst = in_burst(epoch);
+        let [east, north, up] = BURST_ACCELERATION;
+        // What the accelerometer really senses: the filters' model with the burst added to its
+        // reference vector. Only the simulator has this model.
+        let specific_force = VectorSensor {
+            reference: self.models.accelerometer.reference
+                + if burst {
+                    Vector3::new(east, north, up)
+                } else {
+                    Vector3::zeros()
+                },
+            ..self.models.accelerometer
+        };
+        Ok(Readings {
+            rates,
+            acceleration: self.simulator.measure(&specific_force, truth)?,
+            field: self.simulator.measure(&self.models.magnetometer, truth)?,
+            time: f64::from(epoch) * f64::from(GYRO_STEPS_PER_EPOCH) * GYRO_STEP,
+            burst,
+        })
+    }
+
+    /// Compares the three filters' outcomes of one epoch, and returns the epoch's CSV row.
+    ///
+    /// * `run` - The run number; run 0 is kept for the figures.
+    /// * `time` - The epoch's time, in seconds.
+    /// * `truth` - The true attitude.
+    /// * `outcomes` - What each filter produced.
+    fn record(&mut self, run: u32, time: f64, truth: &So3<f64, Right>, outcomes: &Outcomes) -> [f64; 9] {
+        let Outcomes {
+            right,
+            left,
+            without_magnetometer: without,
+        } = outcomes;
+        // The two sides should be one filter in two frames.
+        self.sides_differ = self
+            .sides_differ
+            .max(body_error(&left.estimate, &right.estimate).norm());
+        // q and −q are the same rotation. Count the epochs on which the filter holds the other
+        // one, and compute the error a naive reading of the quaternions would give.
+        let estimate_quaternion = right.estimate.unit_quaternion();
+        let truth_quaternion = truth.unit_quaternion();
+        if estimate_quaternion.coords.dot(&truth_quaternion.coords) < 0.0 {
+            self.opposite_epochs = self.opposite_epochs.saturating_add(1);
+        }
+        let naive_error = 2.0
+            * (estimate_quaternion.inverse() * truth_quaternion)
+                .w
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees();
+        let truth_angle = truth.rotation_vector().norm().to_degrees();
+        if run == 0 {
+            self.run_zero.push(Epoch {
+                time,
+                truth_angle,
+                error: right.error,
+                naive_error,
+                deviations: yaw_and_tilt(&left.covariance),
+                deviations_without_magnetometer: yaw_and_tilt(&without.covariance),
+            });
+        }
+        [
+            time,
+            truth_angle,
+            right.error,
+            left.error,
+            without.error,
+            naive_error,
+            f64::from(u8::from(right.accepted)),
+            yaw_and_tilt(&left.covariance).0,
+            yaw_and_tilt(&without.covariance).0,
+        ]
+    }
+
+    /// One Monte Carlo run: simulates one flight and runs the three filters on it.
     fn fly(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
+        // The truth starts from a draw of the prior about the identity, so the prior is right.
         let identity = So3::<f64, Right>::identity();
         let mut truth = canonical(&identity.boxplus(&self.simulator.tangent_noise(&identity, &self.prior)?));
         self.right.reset(&self.prior)?;
         self.left.reset(&self.prior)?;
         self.without_magnetometer.reset(&self.prior)?;
         let mut csv = Csv::create("attitude", &format!("run-{run}.csv"), &COLUMNS)?;
-        let gyro_noise = GYRO_NOISE_DENSITY / GYRO_STEP.sqrt();
-        let [east, north, up] = BURST_ACCELERATION;
-        let burst_acceleration = Vector3::new(east, north, up);
-        for (step, epoch) in (0..self.steps).zip(1_u32..) {
-            let start = f64::from(step) * f64::from(GYRO_STEPS_PER_EPOCH) * GYRO_STEP;
-            let mut rates = Vec::new();
-            for sample in 0..GYRO_STEPS_PER_EPOCH {
-                let rate = body_rate((f64::from(sample) + 0.5).mul_add(GYRO_STEP, start));
-                truth = canonical(&self.models.gyroscope.transition(&truth, &rate));
-                let noise = Vector3::new(
-                    self.simulator.standard_normal(),
-                    self.simulator.standard_normal(),
-                    self.simulator.standard_normal(),
-                );
-                rates.push(rate + noise * gyro_noise);
-            }
-            let burst = in_burst(epoch);
-            let specific_force = VectorSensor {
-                reference: self.models.accelerometer.reference
-                    + if burst { burst_acceleration } else { Vector3::zeros() },
-                ..self.models.accelerometer
-            };
-            let readings = Readings {
-                rates,
-                acceleration: self.simulator.measure(&specific_force, &truth)?,
-                field: self.simulator.measure(&self.models.magnetometer, &truth)?,
-                time: f64::from(epoch) * f64::from(GYRO_STEPS_PER_EPOCH) * GYRO_STEP,
-            };
+        for step in 0..self.steps {
+            // Simulate: one epoch of truth and sensor readings.
+            let readings = self.sense(step, &mut truth)?;
+            // Filter and score: every filter gets the same readings.
             let index = usize::try_from(step)?;
-            let right = self.right.epoch(index, burst, &readings, &self.models, &truth)?;
-            let left = self.left.epoch(index, burst, &readings, &self.models, &truth)?;
-            let without = self
-                .without_magnetometer
-                .epoch(index, burst, &readings, &self.models, &truth)?;
-            self.sides_differ = self
-                .sides_differ
-                .max(body_error(&left.estimate, &right.estimate).norm());
-            let estimate_quaternion = right.estimate.unit_quaternion();
-            let truth_quaternion = truth.unit_quaternion();
-            if estimate_quaternion.coords.dot(&truth_quaternion.coords) < 0.0 {
-                self.opposite_epochs = self.opposite_epochs.saturating_add(1);
-            }
-            let naive_error = 2.0
-                * (estimate_quaternion.inverse() * truth_quaternion)
-                    .w
-                    .clamp(-1.0, 1.0)
-                    .acos()
-                    .to_degrees();
-            let truth_angle = truth.rotation_vector().norm().to_degrees();
-            csv.row(&[
-                readings.time,
-                truth_angle,
-                right.error,
-                left.error,
-                without.error,
-                naive_error,
-                f64::from(u8::from(right.accepted)),
-                yaw_and_tilt(&left.covariance).0,
-                yaw_and_tilt(&without.covariance).0,
-            ])?;
-            if run == 0 {
-                self.run_zero.push(Epoch {
-                    time: readings.time,
-                    truth_angle,
-                    error: right.error,
-                    naive_error,
-                    deviations: yaw_and_tilt(&left.covariance),
-                    deviations_without_magnetometer: yaw_and_tilt(&without.covariance),
-                });
-            }
+            let outcomes = Outcomes {
+                right: self.right.epoch(index, &readings, &self.models, &truth)?,
+                left: self.left.epoch(index, &readings, &self.models, &truth)?,
+                without_magnetometer: self
+                    .without_magnetometer
+                    .epoch(index, &readings, &self.models, &truth)?,
+            };
+            // Record: the filters against each other, and the CSV row.
+            csv.row(&self.record(run, readings.time, &truth, &outcomes))?;
         }
         csv.finish()?;
         Ok(())
@@ -563,28 +717,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 600,
         figure: false,
     })?;
-    let axis_deviation = INITIAL_ERROR_DEGREES.to_radians() / f64::from(STATE_DIMENSION).sqrt();
-    let prior = Matrix3::identity() * axis_deviation.powi(2);
-    let mut experiment = Experiment {
-        models: Models::new(),
-        prior,
-        steps: options.steps,
-        simulator: Simulator::new(options.seed),
-        right: Ahrs::new(&prior, f64::INFINITY, &options)?,
-        left: Ahrs::new(&prior, f64::INFINITY, &options)?,
-        without_magnetometer: Ahrs::new(&prior, MAGNETOMETER_CUTOFF, &options)?,
-        sides_differ: 0.0,
-        opposite_epochs: 0,
-        run_zero: Vec::new(),
-    };
+    let mut experiment = Experiment::new(&options)?;
     for run in 0..options.runs {
         experiment.fly(run)?;
     }
 
+    report(&experiment, options.runs);
+    if options.figure {
+        for path in figures(&experiment.run_zero, &experiment.right, options.runs)? {
+            println!("figure: {}", path.display());
+        }
+    }
+    check(&experiment, options.runs)
+}
+
+/// Prints each filter's results, how far the two sides differ, and run 0's yaw deviation.
+fn report(experiment: &Experiment, runs: u32) {
     println!("{}", Summary::HEADER);
-    experiment.right.print("EKF So3<Right>", options.runs);
-    experiment.left.print("EKF So3<Left>", options.runs);
-    experiment.without_magnetometer.print("  no magnetometer", options.runs);
+    experiment.right.print("EKF So3<Right>", runs);
+    experiment.left.print("EKF So3<Left>", runs);
+    experiment.without_magnetometer.print("  no magnetometer", runs);
     println!(
         "right and left estimates differ by at most {:.2e}°; the filter's quaternion was opposite the truth's on {} epochs",
         experiment.sides_differ, experiment.opposite_epochs,
@@ -605,12 +757,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             last.deviations.0,
         );
     }
-    if options.figure {
-        for path in figures(&experiment.run_zero, &experiment.right, options.runs)? {
-            println!("figure: {}", path.display());
-        }
-    }
-    check(&experiment, options.runs)
 }
 
 /// The figures: the right filter's run-averaged NEES against its 95% bounds, on a log scale, run 0's attitude

@@ -5,6 +5,30 @@
 //! variants use the same process model and the same filter type, `Kf<Vector4<f64>>`; only the
 //! measurement model differs. See `docs/examples/tracking.md` for the models.
 //!
+//! # The models
+//!
+//! The models are defined in `estimate-examples/src/tracking.rs`, where each `impl` block is the
+//! code you would write for a model of your own:
+//!
+//! | Model | What it is | Traits it implements |
+//! |---|---|---|
+//! | `ConstantVelocity` | the motion, $f$ and $Q$, with $\Delta t$ as its input | `ProcessModel` (the input type), `GaussianProcess` (`transition`, `process_noise`), `LinearizeProcess` (`transition_jacobian`) |
+//! | `position_sensor` | $z = H x + v$ | none by hand: the library's `LinearMeasurement`, from $H$ and $R$ |
+//! | `Radar` | range and bearing, $z = h(x) \boxplus v$ | `MeasurementModel` (the measurement type), `GaussianMeasurement` (`observe`, `measurement_noise`), `LinearizeMeasurement` (`observation_jacobian`) |
+//! | `RangeBearing` | the radar's measurement space | `Manifold` (`boxplus`, `boxminus`), so the bearing wraps |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | builds the three models from the constants below |
+//! | `Trackers` | the two filters; `Trackers::step` is the predict/update recursion |
+//! | `Scores` | RMSE, NEES and NIS over the runs, and the range and bearing tallies |
+//! | `track_target` | one Monte Carlo run: simulate, filter, record |
+//! | `main` | runs every target, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example tracking`. It prints the harness summary
 //! for each variant, both filters' NEES by true range to the radar, and the largest bearing
 //! innovation seen while the target was near the radar's ±π line. It writes one CSV per run under
@@ -16,14 +40,17 @@ use std::error::Error;
 use std::f64::consts::PI;
 use std::path::PathBuf;
 
+use estimate::FilterError;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
-use estimate::gaussian::Kf;
-use estimate::model::GaussianMeasurement;
+use estimate::gaussian::{GaussianReport, Kf};
+use estimate::model::{GaussianMeasurement, LinearMeasurement};
 use estimate_examples::figure::{Color, Figure};
-use estimate_examples::tracking::{Radar, constant_velocity, position_sensor};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees};
-use nalgebra::{Matrix4, SVector, Vector2, Vector4};
+use estimate_examples::tracking::{ConstantVelocity, Radar, RangeBearing, position_sensor};
+use estimate_examples::{
+    Csv, MonteCarlo, Options, Record, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees,
+};
+use nalgebra::{Matrix4, U2, U4, Vector2, Vector4};
 
 /// Seconds between steps, $\Delta t$.
 const TIME_STEP: f64 = 1.0;
@@ -154,6 +181,198 @@ impl RangeBin {
     }
 }
 
+/// The models of the scenario: one process, and two sensors that watch it.
+struct Models {
+    /// The target's motion, $f$ and $Q$. Shared by both filters.
+    motion: ConstantVelocity,
+    /// The Cartesian position sensor, linear: the KF's measurement model.
+    sensor: LinearMeasurement<f64, U2, U4>,
+    /// The range-bearing radar, nonlinear: the EKF's measurement model.
+    radar: Radar,
+}
+
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// The models are defined in `estimate_examples::tracking`: `ConstantVelocity` and `Radar` are
+/// structs with hand-written trait impls, and `position_sensor` fills in the library's
+/// `LinearMeasurement` from its $H$ and $R$ matrices.
+fn models() -> Result<Models, FilterError> {
+    Ok(Models {
+        motion: ConstantVelocity {
+            acceleration_density: ACCELERATION_DENSITY,
+        },
+        sensor: position_sensor(POSITION_DEVIATION)?,
+        radar: Radar {
+            position: Vector2::zeros(),
+            range_deviation: RANGE_DEVIATION,
+            bearing_deviation: BEARING_DEVIATION_DEGREES.to_radians(),
+        },
+    })
+}
+// --8<-- [end:models]
+
+/// The two filters that follow one target.
+struct Trackers {
+    /// Updated with position fixes. The models are linear, so this is the textbook KF.
+    kf: Kf<Vector4<f64>>,
+    /// Updated with radar echoes. The same type: a nonlinear model is what makes it an EKF.
+    ekf: Kf<Vector4<f64>>,
+}
+
+/// What the two updates of one step reported.
+struct Reports {
+    /// The KF's update report: innovation, NIS and log-likelihood.
+    kf: GaussianReport<f64, U2>,
+    /// The EKF's update report.
+    ekf: GaussianReport<f64, U2>,
+    /// The EKF's predicted bearing $h(x^-)$, in radians, for the wrap-around check.
+    predicted_bearing: f64,
+}
+
+// --8<-- [start:filters]
+impl Trackers {
+    /// Starts both filters from the same prior $\mathcal{N}(\bar x_0, P_0)$.
+    fn new(prior_mean: Vector4<f64>, prior_covariance: Matrix4<f64>) -> Result<Self, FilterError> {
+        Ok(Self {
+            kf: Kf::new(prior_mean, Dense::new(prior_covariance)?)?,
+            ekf: Kf::new(prior_mean, Dense::new(prior_covariance)?)?,
+        })
+    }
+
+    /// One step of the recursion for each filter: predict through the motion model, then update
+    /// on that filter's sensor. The calls are the same; only the measurement model differs.
+    fn step(
+        &mut self,
+        models: &Models,
+        time_step: f64,
+        position_fix: &Vector2<f64>,
+        echo: &RangeBearing,
+        scores: &mut Scores,
+    ) -> Result<Reports, FilterError> {
+        let (kf, ekf) = (&mut self.kf, &mut self.ekf);
+        let kf_report = scores.kf.time(|| {
+            kf.predict(&models.motion, &time_step)?;
+            kf.update(&models.sensor, position_fix)
+        })?;
+        // The innovation is taken at the prior, z ⊟ h(x⁻), so keep h(x⁻) for the record.
+        let mut predicted_bearing = 0.0;
+        let ekf_report = scores.ekf.time(|| {
+            ekf.predict(&models.motion, &time_step)?;
+            predicted_bearing = models.radar.observe(ekf.belief().mean()).bearing.radians();
+            ekf.update(&models.radar, echo)
+        })?;
+        Ok(Reports {
+            kf: kf_report,
+            ekf: ekf_report,
+            predicted_bearing,
+        })
+    }
+}
+// --8<-- [end:filters]
+
+/// Everything accumulated over the Monte Carlo runs.
+struct Scores {
+    /// The KF's RMSE, NEES, NIS and runtime.
+    kf: MonteCarlo,
+    /// The EKF's.
+    ekf: MonteCarlo,
+    /// Both filters' NEES, binned by true range to the radar.
+    range_bins: [RangeBin; RANGE_BINS.len()],
+    /// The 99% quantile of $\chi^2_4$: a NEES above it counts as an outlier.
+    threshold: f64,
+    /// The largest bearing innovation seen while the target was near the ±π line, in degrees.
+    largest_near_cut: f64,
+}
+
+impl Scores {
+    /// Empty scores for `runs` runs of `steps` steps.
+    fn new(runs: u32, steps: u32) -> Self {
+        Self {
+            kf: MonteCarlo::new(runs, steps),
+            ekf: MonteCarlo::new(runs, steps),
+            range_bins: [RangeBin::default(); RANGE_BINS.len()],
+            threshold: chi_squared_quantile(0.99, f64::from(STATE_DIMENSION)),
+            largest_near_cut: 0.0,
+        }
+    }
+
+    /// Scores both posteriors against the truth at one step, and returns the step's record.
+    fn record(
+        &mut self,
+        index: usize,
+        record: &Record<Vector4<f64>, f64, Vector2<f64>>,
+        trackers: &Trackers,
+        echo: &RangeBearing,
+        reports: &Reports,
+        radar: &Radar,
+    ) -> Result<Step, FilterError> {
+        let truth = &record.truth;
+        let (kf_belief, ekf_belief) = (trackers.kf.belief(), trackers.ekf.belief());
+        let (kf_covariance, ekf_covariance) = (kf_belief.covariance().dense(), ekf_belief.covariance().dense());
+        self.kf
+            .record(index, kf_belief.mean(), &kf_covariance, truth, &reports.kf)?;
+        self.ekf
+            .record(index, ekf_belief.mean(), &ekf_covariance, truth, &reports.ekf)?;
+        let seen = radar.observe(truth);
+        let step = Step {
+            time: record.time * TIME_STEP,
+            truth: truth.fixed_rows::<2>(0).into_owned(),
+            kf: kf_belief.mean().fixed_rows::<2>(0).into_owned(),
+            ekf: ekf_belief.mean().fixed_rows::<2>(0).into_owned(),
+            range: seen.range,
+            bearing: seen.bearing.radians(),
+            measured_bearing: echo.bearing.radians(),
+            predicted_bearing: reports.predicted_bearing,
+            bearing_innovation: reports.ekf.innovation().y,
+            kf_nees: nees(kf_belief.mean(), &kf_covariance, truth)?,
+            ekf_nees: nees(ekf_belief.mean(), &ekf_covariance, truth)?,
+        };
+        if let Some(bin) = RANGE_BINS
+            .iter()
+            .position(|&edge| step.range < edge)
+            .and_then(|bin| self.range_bins.get_mut(bin))
+        {
+            bin.add(&step, self.threshold);
+        }
+        if PI - step.bearing.abs() < NEAR_CUT_DEGREES.to_radians() {
+            self.largest_near_cut = self.largest_near_cut.max(step.bearing_innovation.abs().to_degrees());
+        }
+        Ok(step)
+    }
+}
+
+/// One Monte Carlo run: simulates a target, tracks it with both filters, and writes the run's CSV.
+///
+/// Returns the run's steps, for the figures.
+fn track_target(
+    run: u32,
+    models: &Models,
+    time_steps: &[f64],
+    simulator: &mut Simulator,
+    scores: &mut Scores,
+) -> Result<Vec<Step>, Box<dyn Error>> {
+    let (prior_mean, prior_covariance) = prior();
+    // The truth starts from a draw of the prior, so the filters' prior is the right one. The
+    // simulator steps the truth with the same motion model, and reads the position sensor.
+    let start = prior_mean + simulator.tangent_noise(&prior_mean, &prior_covariance)?;
+    let truth = simulator.simulate(&models.motion, &models.sensor, start, time_steps)?;
+
+    let mut trackers = Trackers::new(prior_mean, prior_covariance)?;
+    let mut csv = Csv::create("tracking", &format!("run-{run}.csv"), &Step::COLUMNS)?;
+    let mut steps = Vec::with_capacity(truth.len());
+    for (index, record) in truth.iter().enumerate() {
+        // The radar looks at the same true state the position sensor did.
+        let echo = simulator.measure(&models.radar, &record.truth)?;
+        let reports = trackers.step(models, record.input, &record.measurement, &echo, scores)?;
+        let step = scores.record(index, record, &trackers, &echo, &reports, &models.radar)?;
+        csv.row(&step.row())?;
+        steps.push(step);
+    }
+    csv.finish()?;
+    Ok(steps)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 42,
@@ -161,97 +380,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 100,
         figure: false,
     })?;
-    // --8<-- [start:models]
-    let motion = constant_velocity(TIME_STEP, ACCELERATION_DENSITY)?;
-    let sensor = position_sensor(POSITION_DEVIATION)?;
-    let radar = Radar {
-        position: Vector2::zeros(),
-        range_deviation: RANGE_DEVIATION,
-        bearing_deviation: BEARING_DEVIATION_DEGREES.to_radians(),
-    };
-    // --8<-- [end:models]
-    let inputs = vec![SVector::<f64, 0>::zeros(); usize::try_from(options.steps)?];
-    let (prior_mean, prior_covariance) = prior();
-    let threshold = chi_squared_quantile(0.99, f64::from(STATE_DIMENSION));
+    let models = models()?;
+    // The process model's input is the time step, the same on every step.
+    let time_steps = vec![TIME_STEP; usize::try_from(options.steps)?];
 
     let mut simulator = Simulator::new(options.seed);
-    let mut kf_metrics = MonteCarlo::new(options.runs, options.steps);
-    let mut ekf_metrics = MonteCarlo::new(options.runs, options.steps);
-    let mut range_bins = [RangeBin::default(); RANGE_BINS.len()];
-    let mut largest_near_cut = 0.0_f64;
+    let mut scores = Scores::new(options.runs, options.steps);
     let mut run_zero = Vec::new();
     for run in 0..options.runs {
-        // The truth starts from a draw of the prior, so the filters' prior is the right one.
-        let start = prior_mean + simulator.tangent_noise(&prior_mean, &prior_covariance)?;
-        let truth = simulator.simulate(&motion, &sensor, start, &inputs)?;
-        // --8<-- [start:filters]
-        let mut kf = Kf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        let mut ekf = Kf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        let mut csv = Csv::create("tracking", &format!("run-{run}.csv"), &Step::COLUMNS)?;
-        for (index, record) in truth.iter().enumerate() {
-            let echo = simulator.measure(&radar, &record.truth)?;
-            let kf_report = kf_metrics.time(|| {
-                kf.predict(&motion, &record.input)?;
-                kf.update(&sensor, &record.measurement)
-            })?;
-            // The innovation is taken at the prior, z ⊟ h(x⁻), so keep h(x⁻) for the record.
-            let mut predicted_bearing = 0.0;
-            let ekf_report = ekf_metrics.time(|| {
-                ekf.predict(&motion, &record.input)?;
-                predicted_bearing = radar.observe(ekf.belief().mean()).bearing.radians();
-                ekf.update(&radar, &echo)
-            })?;
-            // --8<-- [end:filters]
-            let (kf_belief, ekf_belief) = (kf.belief(), ekf.belief());
-            let (kf_covariance, ekf_covariance) = (kf_belief.covariance().dense(), ekf_belief.covariance().dense());
-            kf_metrics.record(index, kf_belief.mean(), &kf_covariance, &record.truth, &kf_report)?;
-            ekf_metrics.record(index, ekf_belief.mean(), &ekf_covariance, &record.truth, &ekf_report)?;
-            let seen = radar.observe(&record.truth);
-            let step = Step {
-                time: record.time * TIME_STEP,
-                truth: record.truth.fixed_rows::<2>(0).into_owned(),
-                kf: kf_belief.mean().fixed_rows::<2>(0).into_owned(),
-                ekf: ekf_belief.mean().fixed_rows::<2>(0).into_owned(),
-                range: seen.range,
-                bearing: seen.bearing.radians(),
-                measured_bearing: echo.bearing.radians(),
-                predicted_bearing,
-                bearing_innovation: ekf_report.innovation().y,
-                kf_nees: nees(kf_belief.mean(), &kf_covariance, &record.truth)?,
-                ekf_nees: nees(ekf_belief.mean(), &ekf_covariance, &record.truth)?,
-            };
-            if let Some(bin) = RANGE_BINS
-                .iter()
-                .position(|&edge| step.range < edge)
-                .and_then(|bin| range_bins.get_mut(bin))
-            {
-                bin.add(&step, threshold);
-            }
-            if PI - step.bearing.abs() < NEAR_CUT_DEGREES.to_radians() {
-                largest_near_cut = largest_near_cut.max(step.bearing_innovation.abs().to_degrees());
-            }
-            csv.row(&step.row())?;
-            if run == 0 {
-                run_zero.push(step);
-            }
+        let steps = track_target(run, &models, &time_steps, &mut simulator, &mut scores)?;
+        if run == 0 {
+            run_zero = steps;
         }
-        csv.finish()?;
     }
 
-    let kf_summary = kf_metrics.summary("KF position");
-    let ekf_summary = ekf_metrics.summary("EKF radar");
+    let kf_summary = scores.kf.summary("KF position");
+    let ekf_summary = scores.ekf.summary("EKF radar");
     println!("{}\n{kf_summary}\n{ekf_summary}", Summary::HEADER);
-    print_range_table(&range_bins, threshold);
+    print_range_table(&scores.range_bins, scores.threshold);
     println!(
-        "\nlargest bearing innovation within {NEAR_CUT_DEGREES}° of ±π: {largest_near_cut:.2}° \
-         (plain subtraction would show spikes of about 360°)"
+        "\nlargest bearing innovation within {NEAR_CUT_DEGREES}° of ±π: {:.2}° \
+         (plain subtraction would show spikes of about 360°)",
+        scores.largest_near_cut
     );
     if options.figure {
-        for path in figures(&run_zero, &kf_metrics, &ekf_metrics, options.runs)? {
+        for path in figures(&run_zero, &scores.kf, &scores.ekf, options.runs)? {
             println!("figure: {}", path.display());
         }
     }
-    check(&kf_summary, largest_near_cut)
+    check(&kf_summary, scores.largest_near_cut)
 }
 
 /// The prior $\mathcal{N}(\bar x_0, P_0)$: a target on the nominal track, `APPROACH_DISTANCE`

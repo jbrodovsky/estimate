@@ -4,8 +4,37 @@
 //! filter starts from $Y_0 = 0$, no information at all, which the covariance form cannot
 //! represent. Each scan, each radar's contribution $(H_j^\top R_j^{-1} H_j, \dots)$ is computed on
 //! its own and the three are fused as one sum. The example checks every scan that the sum gives
-//! the same $(Y, y)$ as three ordinary updates one after another. The process and radar models
-//! are those of `tracking` (#23), unchanged. See `docs/examples/tracking.md`.
+//! the same $(Y, y)$ as three ordinary updates one after another. See `docs/examples/tracking.md`.
+//!
+//! # The models
+//!
+//! No model is written for this example. The process and the radar are those of `tracking` (#23),
+//! defined in `estimate-examples/src/tracking.rs`:
+//!
+//! | Model | What it is | Traits it implements | Which of them the information filter calls |
+//! |---|---|---|---|
+//! | `constant_velocity` | the motion at a fixed $\Delta t$, a `LinearProcess` built from $F$ and $Q$ | none by hand: `ProcessModel`, `GaussianProcess`, `LinearizeProcess` come with the type | `predict` calls `transition_jacobian` ($F$), `process_noise` ($Q$) and `transition` ($f$) |
+//! | `Radar`, three of them | range and bearing, $z = h(x) \boxplus v$ | `MeasurementModel`, `GaussianMeasurement`, `LinearizeMeasurement` | `InformationContribution::from_measurement` calls `observe` ($h_j$), `observation_jacobian` ($H_j$) and `measurement_noise` ($R_j$), all at the point it is given |
+//! | `RangeBearing` | the radar's measurement space | `Manifold` | `boxminus`, for the residual $z \boxminus h_j(\bar x)$ |
+//! | `linearized` (in this file) | one radar as the linear sensor it is at $\bar x$, a `LinearMeasurement` built from $H_j$ and $R_j$ | none by hand | the ordinary `update`, in the check against sequential updates |
+//!
+//! The information filter needs the Jacobians, as the EKF does, so it takes models with the
+//! `Linearize*` capabilities. It is the EKF's update written in $Y = P^{-1}$ and $y = Y \hat x$.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | builds the process and the three radars from the constants below |
+//! | `uninformed` | the filter at $Y_0 = 0$ |
+//! | `linearization_guess`, `triangulate` | where to linearize while $Y$ is singular |
+//! | `fuse_scan` | one predict and one fused update: the estimation step |
+//! | `score` | the mean and covariance, once they exist, against the truth |
+//! | `linearized`, `check_sum`, `relinearized_shift` | the fused update against sequential ones |
+//! | `Experiment::track` | one Monte Carlo run: simulate, filter, check, record |
+//! | `main`, `report` | runs every target, prints the results, draws the figures and checks them |
+//!
+//! # Running it
 //!
 //! Run it with `cargo run -p estimate-examples --example tracking_eif`. It prints the harness
 //! summary, what the filter knows after its first scans, and the largest difference between the
@@ -53,6 +82,9 @@ const MINIMUM_FRACTION_INSIDE: f64 = 0.8;
 /// State dimension $n$, the NEES degrees of freedom.
 const STATE_DIMENSION: u32 = 4;
 
+/// A posterior mean $\hat x = Y^{-1} y$ and covariance $P = Y^{-1}$.
+type Moments = (Vector4<f64>, Matrix4<f64>);
+
 /// One scan of one run: what the CSV and the figures need.
 #[derive(Clone, Copy, Debug)]
 struct Scan {
@@ -63,7 +95,7 @@ struct Scan {
     /// The triangulated guess, while the radars are linearized at it.
     guess: Option<Vector2<f64>>,
     /// The posterior mean and covariance, once $Y$ is positive definite.
-    posterior: Option<(Vector4<f64>, Matrix4<f64>)>,
+    posterior: Option<Moments>,
 }
 
 impl Scan {
@@ -158,13 +190,145 @@ impl Totals {
     }
 }
 
+/// The models of the scenario: one process, and three radars that watch it.
+#[derive(Debug)]
+struct Models {
+    /// The target's motion. The truth is stepped with it and the filter predicts with it.
+    motion: LinearProcess<f64, U4, U0>,
+    /// The three radars, each the `Radar` of `tracking` at its own position.
+    radars: [Radar; 3],
+}
+
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// `constant_velocity` is the ready-made `LinearProcess` at a fixed $\Delta t$, so its input is
+/// the empty vector. The radars differ only in the `position` field: one model type, three
+/// values.
+fn models() -> Result<Models, FilterError> {
+    Ok(Models {
+        motion: constant_velocity(TIME_STEP, ACCELERATION_DENSITY)?,
+        radars: RADAR_POSITIONS.map(|(east, north)| Radar {
+            position: Vector2::new(east, north),
+            range_deviation: RANGE_DEVIATION,
+            bearing_deviation: BEARING_DEVIATION_DEGREES.to_radians(),
+        }),
+    })
+}
+// --8<-- [end:models]
+
+/// The distribution each run's true start is drawn from: the nominal start and its covariance.
+///
+/// Only the simulator uses it. The filter is not given it as a prior.
+fn start_distribution() -> (Vector4<f64>, Matrix4<f64>) {
+    let [east, north, east_speed, north_speed] = NOMINAL_START;
+    let (position_deviation, velocity_deviation) = START_DEVIATION;
+    let covariance = Matrix4::from_diagonal(&Vector4::new(
+        position_deviation.powi(2),
+        position_deviation.powi(2),
+        velocity_deviation.powi(2),
+        velocity_deviation.powi(2),
+    ));
+    (Vector4::new(east, north, east_speed, north_speed), covariance)
+}
+
+// --8<-- [start:filter]
+/// The filter before any measurement: $Y_0 = 0$, $y_0 = 0$.
+///
+/// Nothing is known about the target, not even roughly where it is. A Kalman filter cannot start
+/// here, because $P_0 = Y_0^{-1}$ does not exist.
+fn uninformed() -> Result<InformationFilter<f64, U4>, FilterError> {
+    Ok(InformationFilter::new(Information::new(
+        Vector4::zeros(),
+        Matrix4::zeros(),
+    )?))
+}
+// --8<-- [end:filter]
+
+/// What one fused scan leaves behind, besides the filter's new belief.
+#[derive(Debug)]
+struct Fused {
+    /// The linearization point $\bar x$ every radar shared.
+    point: Vector4<f64>,
+    /// The filter after the prediction and before the update, which the checks against
+    /// sequential updates start from.
+    before_fusion: InformationFilter<f64, U4>,
+}
+
+// --8<-- [start:scan]
+/// Where to linearize the radars while the filter has no mean, or `None` once it has one.
+///
+/// $Y^-$ is singular until the velocity is fixed, so for the first scans the point is a guess
+/// from that scan's bearings.
+fn linearization_guess(
+    scan_number: usize,
+    radars: &[Radar],
+    echoes: &[RangeBearing],
+) -> Result<Option<Vector4<f64>>, Box<dyn Error>> {
+    if scan_number <= SCANS_TO_FIX_VELOCITY {
+        Ok(Some(triangulate(radars, echoes)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// One scan of the estimation loop: predict to the scan's time, then fuse the three radars.
+fn fuse_scan(
+    filter: &mut InformationFilter<f64, U4>,
+    models: &Models,
+    echoes: &[RangeBearing],
+    guess: Option<Vector4<f64>>,
+) -> Result<Fused, Box<dyn Error>> {
+    // Predict: Y and y through the motion model. This works on a singular Y.
+    filter.predict(&models.motion, &SVector::zeros())?;
+    // The linearization point: the prior mean when there is one, else the guess.
+    let point = match guess {
+        Some(guess) => guess,
+        None => filter.belief().mean()?,
+    };
+    // Each radar's (ΔY, Δy) on its own, all linearized at the same point, as each radar's node
+    // would compute and send it. This is where the radar model's h, H and R are called.
+    let contributions = models
+        .radars
+        .iter()
+        .zip(echoes)
+        .map(|(radar, echo)| InformationContribution::from_measurement(radar, echo, &point))
+        .collect::<Result<Vec<_>, _>>()?;
+    let before_fusion = filter.clone();
+    // Update: add the sum to (Y, y). In information form an update is an addition.
+    filter.fuse(&sum(&contributions)?)?;
+    Ok(Fused { point, before_fusion })
+}
+// --8<-- [end:scan]
+
+// --8<-- [start:score]
+/// The posterior mean and covariance against the truth, once they exist.
+///
+/// $Y$ is positive definite once the velocity is fixed; only then is there a mean and a
+/// covariance to score. Before that, nothing asks for either.
+fn score(
+    filter: &InformationFilter<f64, U4>,
+    index: usize,
+    truth: &Vector4<f64>,
+    metrics: &mut MonteCarlo,
+) -> Result<Option<Moments>, FilterError> {
+    let scan_number = index.saturating_add(1);
+    if scan_number < SCANS_TO_FIX_VELOCITY {
+        return Ok(None);
+    }
+    let belief = filter.belief();
+    // x̂ = Y⁻¹ y and P = Y⁻¹: the information form is converted only to be scored.
+    let (mean, covariance) = (belief.mean()?, belief.covariance()?);
+    metrics.record_estimate(index, &mean, &covariance, truth)?;
+    Ok(Some((mean, covariance)))
+}
+// --8<-- [end:score]
+
 /// Everything the Monte Carlo runs share.
 #[derive(Debug)]
 struct Experiment {
-    /// The target's motion, which the filter also predicts with.
-    motion: LinearProcess<f64, U4, U0>,
-    /// The three radars.
-    radars: [Radar; 3],
+    /// The process and the radars.
+    models: Models,
     /// The distribution of each run's true start; the filter is not told it.
     start: (Vector4<f64>, Matrix4<f64>),
     /// Scans per run.
@@ -182,68 +346,79 @@ struct Experiment {
 }
 
 impl Experiment {
+    /// The experiment before its first run.
+    fn new(options: &Options) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            models: models()?,
+            start: start_distribution(),
+            steps: usize::try_from(options.steps)?,
+            simulator: Simulator::new(options.seed),
+            metrics: MonteCarlo::new(options.runs, options.steps),
+            totals: Totals::default(),
+            run_zero: Vec::new(),
+            first_scans: Vec::new(),
+        })
+    }
+
+    /// Moves the truth one step and has every radar measure it.
+    fn scan(&mut self, truth: &Vector4<f64>) -> Result<(Vector4<f64>, Vec<RangeBearing>), FilterError> {
+        let truth = self.simulator.advance(&self.models.motion, truth, &SVector::zeros())?;
+        let echoes = self
+            .models
+            .radars
+            .iter()
+            .map(|radar| self.simulator.measure(radar, &truth))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((truth, echoes))
+    }
+
+    /// Checks one fused update against the same radars applied one after another, and keeps the
+    /// largest differences seen.
+    ///
+    /// * `fused` - The filter after the fused update.
+    /// * `before_fusion` - The filter after the prediction, before the update.
+    /// * `echoes` - The scan's measurements.
+    /// * `point` - The linearization point $\bar x$ of the fused update.
+    /// * `relinearize` - Whether the filter had a mean before the update, so that its own update
+    ///   can be run radar by radar too.
+    fn compare_with_sequential(
+        &mut self,
+        fused: &Information<f64, U4>,
+        before_fusion: &InformationFilter<f64, U4>,
+        echoes: &[RangeBearing],
+        point: &Vector4<f64>,
+        relinearize: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let radars = &self.models.radars;
+        let difference = check_sum(fused, before_fusion, radars, echoes, point)?;
+        self.totals.largest_difference = self.totals.largest_difference.max(difference);
+        if relinearize {
+            let shift = relinearized_shift(fused, before_fusion, radars, echoes)?;
+            self.totals.largest_relinearized_shift = self.totals.largest_relinearized_shift.max(shift);
+        }
+        Ok(())
+    }
+
     /// Tracks one simulated target from $Y_0 = 0$, recording into the metrics and the run's CSV.
     fn track(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let (motion, radars) = (&self.motion, &self.radars);
-        let input = SVector::<f64, 0>::zeros();
         let (nominal_start, start_covariance) = &self.start;
         let mut truth = nominal_start + self.simulator.tangent_noise(nominal_start, start_covariance)?;
-        // --8<-- [start:filter]
-        // Y₀ = 0, y₀ = 0: nothing is known about the target, not even roughly where it is.
-        let mut filter = InformationFilter::new(Information::new(Vector4::zeros(), Matrix4::zeros())?);
-        // --8<-- [end:filter]
+        let mut filter = uninformed()?;
         let mut csv = Csv::create("tracking_eif", &format!("run-{run}.csv"), &Scan::COLUMNS)?;
         for index in 0..self.steps {
             let scan_number = index.saturating_add(1);
-            truth = self.simulator.advance(motion, &truth, &input)?;
-            let echoes = radars
-                .iter()
-                .map(|radar| self.simulator.measure(radar, &truth))
-                .collect::<Result<Vec<_>, _>>()?;
-            // --8<-- [start:scan]
-            // Y⁻ is singular until the velocity is fixed, so until then there is no mean to
-            // linearize at: use a guess from the bearings.
-            let guess = if scan_number <= SCANS_TO_FIX_VELOCITY {
-                Some(triangulate(radars, &echoes)?)
-            } else {
-                None
-            };
-            let (point, before_fusion) = self.metrics.time(|| {
-                filter.predict(motion, &input)?;
-                let point = match guess {
-                    Some(guess) => guess,
-                    None => filter.belief().mean()?,
-                };
-                // Each radar's (ΔY, Δy) on its own, all linearized at the same point, as each
-                // radar's node would send it.
-                let contributions = radars
-                    .iter()
-                    .zip(&echoes)
-                    .map(|(radar, echo)| InformationContribution::from_measurement(radar, echo, &point))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let before_fusion = filter.clone();
-                filter.fuse(&sum(&contributions)?)?;
-                Ok::<_, Box<dyn Error>>((point, before_fusion))
-            })?;
-            // --8<-- [end:scan]
-            let difference = check_sum(filter.belief(), &before_fusion, radars, &echoes, &point)?;
-            self.totals.largest_difference = self.totals.largest_difference.max(difference);
-            if guess.is_none() {
-                let shift = relinearized_shift(filter.belief(), &before_fusion, radars, &echoes)?;
-                self.totals.largest_relinearized_shift = self.totals.largest_relinearized_shift.max(shift);
-            }
-            // --8<-- [start:score]
-            // Y is positive definite once the velocity is fixed; only then do a mean and a
-            // covariance exist to score.
-            let posterior = if scan_number >= SCANS_TO_FIX_VELOCITY {
-                let belief = filter.belief();
-                let (mean, covariance) = (belief.mean()?, belief.covariance()?);
-                self.metrics.record_estimate(index, &mean, &covariance, &truth)?;
-                Some((mean, covariance))
-            } else {
-                None
-            };
-            // --8<-- [end:score]
+            // Simulate: the target moves, then every radar measures it.
+            let (moved, echoes) = self.scan(&truth)?;
+            truth = moved;
+            // Filter: predict, then fuse the three radars' contributions as one sum.
+            let guess = linearization_guess(scan_number, &self.models.radars, &echoes)?;
+            let models = &self.models;
+            let Fused { point, before_fusion } =
+                self.metrics.time(|| fuse_scan(&mut filter, models, &echoes, guess))?;
+            // Check: the sum against the radars applied one at a time.
+            self.compare_with_sequential(filter.belief(), &before_fusion, &echoes, &point, guess.is_none())?;
+            // Score and record.
+            let posterior = score(&filter, index, &truth, &mut self.metrics)?;
             let scan = Scan {
                 time: f64::from(u32::try_from(scan_number)?) * TIME_STEP,
                 truth,
@@ -271,37 +446,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 100,
         figure: false,
     })?;
-    // --8<-- [start:models]
-    let motion = constant_velocity(TIME_STEP, ACCELERATION_DENSITY)?;
-    let radars = RADAR_POSITIONS.map(|(east, north)| Radar {
-        position: Vector2::new(east, north),
-        range_deviation: RANGE_DEVIATION,
-        bearing_deviation: BEARING_DEVIATION_DEGREES.to_radians(),
-    });
-    // --8<-- [end:models]
-    let [east, north, east_speed, north_speed] = NOMINAL_START;
-    let (position_deviation, velocity_deviation) = START_DEVIATION;
-    let start_covariance = Matrix4::from_diagonal(&Vector4::new(
-        position_deviation.powi(2),
-        position_deviation.powi(2),
-        velocity_deviation.powi(2),
-        velocity_deviation.powi(2),
-    ));
-    let mut experiment = Experiment {
-        motion,
-        radars,
-        start: (Vector4::new(east, north, east_speed, north_speed), start_covariance),
-        steps: usize::try_from(options.steps)?,
-        simulator: Simulator::new(options.seed),
-        metrics: MonteCarlo::new(options.runs, options.steps),
-        totals: Totals::default(),
-        run_zero: Vec::new(),
-        first_scans: Vec::new(),
-    };
+    let mut experiment = Experiment::new(&options)?;
     for run in 0..options.runs {
         experiment.track(run)?;
     }
 
+    let summary = report(&experiment)?;
+    if options.figure {
+        for path in figures(
+            &experiment.run_zero,
+            &experiment.models.radars,
+            &experiment.metrics,
+            options.runs,
+        )? {
+            println!("figure: {}", path.display());
+        }
+    }
+    check(&summary)
+}
+
+/// Prints the harness summary, what the first scans know, and the sum check.
+///
+/// Returns the summary, for the final check.
+fn report(experiment: &Experiment) -> Result<Summary, FilterError> {
     let summary = experiment.metrics.summary("EIF 3 radars");
     println!("{}\n{summary}", Summary::HEADER);
     print_first_scans(&experiment.first_scans, &experiment.totals)?;
@@ -313,17 +480,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "largest shift if the filter's own update relinearizes between radars instead: {:.2} m",
         experiment.totals.largest_relinearized_shift
     );
-    if options.figure {
-        for path in figures(
-            &experiment.run_zero,
-            &experiment.radars,
-            &experiment.metrics,
-            options.runs,
-        )? {
-            println!("figure: {}", path.display());
-        }
-    }
-    check(&summary)
+    Ok(summary)
 }
 
 // --8<-- [start:triangulate]

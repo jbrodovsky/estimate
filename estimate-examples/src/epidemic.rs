@@ -69,7 +69,6 @@ use rand_distr::{Binomial, Distribution, Gamma, Poisson, StandardNormal};
 /// One day, $\Delta t = 1$: the time step of every model here.
 const DAY: f64 = 1.0;
 
-// --8<-- [start:positive]
 /// A point of the positive reals $\mathbb{R}_{>0}^n$, with elementwise $\boxplus$ and $\boxminus$.
 ///
 /// ```math
@@ -100,11 +99,43 @@ const DAY: f64 = 1.0;
 /// assert!((moved.boxminus(&state).y + 10.0).abs() < 1e-12);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:positive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Positive<const N: usize> {
     /// The components $x_i > 0$.
     values: SVector<f64, N>,
 }
+
+// A state type of your own needs one trait, `Manifold`: how to move a point along a tangent
+// vector (⊞) and how to take the tangent vector between two points (⊟). Gaussian and ensemble
+// filters keep the mean as a `Positive` and the covariance in the tangent space, and touch the
+// state only through these two methods.
+impl<const N: usize> Manifold for Positive<N> {
+    type Scalar = f64;
+    type Dim = Const<N>;
+
+    fn tangent_dim(&self) -> usize {
+        N
+    }
+
+    /// $x \boxplus \delta = x \odot e^{\delta}$.
+    fn boxplus(&self, delta: &SVector<f64, N>) -> Self {
+        Self {
+            values: self.values.component_mul(&delta.map(f64::exp)),
+        }
+    }
+
+    /// $y \boxminus x = \log(y \oslash x)$.
+    fn boxminus(&self, base: &Self) -> SVector<f64, N> {
+        self.values.component_div(&base.values).map(f64::ln)
+    }
+
+    /// $G = I$: $(x \odot e^{c + \delta}) \boxminus (x \odot e^{c}) = \delta$ exactly.
+    fn reset_jacobian(&self, _correction: &SVector<f64, N>) -> Option<OMatrix<f64, Const<N>, Const<N>>> {
+        Some(SMatrix::identity())
+    }
+}
+// --8<-- [end:positive]
 
 impl<const N: usize> Positive<N> {
     /// A point of $\mathbb{R}_{>0}^n$.
@@ -170,33 +201,6 @@ impl<const N: usize> Positive<N> {
         })
     }
 }
-
-impl<const N: usize> Manifold for Positive<N> {
-    type Scalar = f64;
-    type Dim = Const<N>;
-
-    fn tangent_dim(&self) -> usize {
-        N
-    }
-
-    /// $x \boxplus \delta = x \odot e^{\delta}$.
-    fn boxplus(&self, delta: &SVector<f64, N>) -> Self {
-        Self {
-            values: self.values.component_mul(&delta.map(f64::exp)),
-        }
-    }
-
-    /// $y \boxminus x = \log(y \oslash x)$.
-    fn boxminus(&self, base: &Self) -> SVector<f64, N> {
-        self.values.component_div(&base.values).map(f64::ln)
-    }
-
-    /// $G = I$: $(x \odot e^{c + \delta}) \boxminus (x \odot e^{c}) = \delta$ exactly.
-    fn reset_jacobian(&self, _correction: &SVector<f64, N>) -> Option<OMatrix<f64, Const<N>, Const<N>>> {
-        Some(SMatrix::identity())
-    }
-}
-// --8<-- [end:positive]
 
 /// The disease and reporting parameters, known to every filter.
 ///
@@ -355,7 +359,6 @@ fn log_demographic_noise<const C: usize, const F: usize>(
 /// definite along the conserved total $S + E + I + R$, which the flows never perturb.
 const LOG_VARIANCE_FLOOR: f64 = 1e-8;
 
-// --8<-- [start:flow]
 /// The SEIR process on [`Positive`] states $x = (S, E, I, R, \beta)$, for the UKF and the EnKF.
 ///
 /// The compartments $c = (S, E, I, R)$ move by the mean of one day of the chain binomial
@@ -392,23 +395,31 @@ const LOG_VARIANCE_FLOOR: f64 = 1e-8;
 /// assert!((total - 1_000_000.0).abs() < 1e-6);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:flow]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeirFlow {
     /// The disease parameters.
     pub parameters: Parameters,
 }
 
+// Layer 1, what the model is: a process on the positive-reals state (S, E, I, R, β). A day is
+// the fixed time step and nothing drives the outbreak, so there is no input.
 impl ProcessModel<Positive<5>> for SeirFlow {
     type Input = ();
 }
 
+// Layer 2, what it can compute: a mean and a covariance. The UKF calls both in `predict`. The
+// ensemble filters reach them through the library's blanket `SampleProcess`, which draws
+// Φ(x) ⊞ Lξ with L Lᵀ = Q(x).
 impl GaussianProcess<Positive<5>> for SeirFlow {
+    /// $f(x) = \Phi(x) = (c + B \bar n,\ \beta)$: the compartments move by the mean flows.
     fn transition(&self, state: &Positive<5>, _input: &()) -> Positive<5> {
         let [flow_mean, _] = seir_flows(&self.parameters, state);
         let compartments = state.values().fixed_rows::<4>(0) + SEIR_STOICHIOMETRY * flow_mean;
         Positive::or_nan(compartments.push(state.values().a))
     }
 
+    /// $Q(x)$: the flows' binomial variance in log space, and $\sigma_\beta^2$ for $\log\beta$.
     fn process_noise(&self, state: &Positive<5>, input: &()) -> Matrix5<f64> {
         let [_, flow_variance] = seir_flows(&self.parameters, state);
         let predicted = self.transition(state, input).values().fixed_rows::<4>(0).into_owned();
@@ -452,17 +463,20 @@ pub struct SirFlow {
     pub parameters: Parameters,
 }
 
+// The same two layers as `SeirFlow`, on the four-component state (S, I, R, β).
 impl ProcessModel<Positive<4>> for SirFlow {
     type Input = ();
 }
 
 impl GaussianProcess<Positive<4>> for SirFlow {
+    /// $f(x) = (c + B \bar n,\ \beta)$ with the two SIR flows.
     fn transition(&self, state: &Positive<4>, _input: &()) -> Positive<4> {
         let [flow_mean, _] = sir_flows(&self.parameters, state);
         let compartments = state.values().fixed_rows::<3>(0) + SIR_STOICHIOMETRY * flow_mean;
         Positive::or_nan(compartments.push(state.values().w))
     }
 
+    /// $Q(x)$, built as for [`SeirFlow`].
     fn process_noise(&self, state: &Positive<4>, input: &()) -> Matrix4<f64> {
         let [_, flow_variance] = sir_flows(&self.parameters, state);
         let predicted = self.transition(state, input).values().fixed_rows::<3>(0).into_owned();
@@ -477,7 +491,6 @@ impl GaussianProcess<Positive<4>> for SirFlow {
     }
 }
 
-// --8<-- [start:expected]
 /// Reported cases as a Gaussian, moment-matched to the negative binomial, for the UKF and EnKF.
 ///
 /// The cases reported for day $k$ are the onsets during day $k$, so they measure the state at the
@@ -511,6 +524,7 @@ impl GaussianProcess<Positive<4>> for SirFlow {
 /// assert!((sensor.measurement_noise(&state).x - (expected + expected * expected / 10.0)).abs() < 1e-9);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:expected]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExpectedCases {
     /// The disease and reporting parameters.
@@ -524,37 +538,48 @@ impl ExpectedCases {
     }
 }
 
+// Layer 1: the measurement is one number, the day's reported cases, as a 1-vector.
 impl MeasurementModel<Positive<5>> for ExpectedCases {
     type Z = Vector1<f64>;
 }
 
+// Layer 2: a mean and a variance, the negative binomial's first two moments. The UKF, the EnKF
+// and the EAKF call both in `update`.
 impl GaussianMeasurement<Positive<5>> for ExpectedCases {
+    /// $h(x) = \mu = \rho\, p_{EI}\, E$: the expected reported cases.
     fn observe(&self, state: &Positive<5>) -> Vector1<f64> {
         let exposed = state.values().y;
         Vector1::new(self.parameters.reporting_fraction * self.parameters.onset_probability() * exposed)
     }
 
+    /// $R(x) = \mu + \mu^2 / \phi$: it depends on the state, through $\mu$.
     fn measurement_noise(&self, state: &Positive<5>) -> Matrix1<f64> {
         self.variance(self.observe(state).x)
     }
 }
 // --8<-- [end:expected]
 
+// --8<-- [start:expected_sir]
+// The same struct is also a measurement model of the SIR state (S, I, R, β). The state is the
+// trait's type parameter, so one model can implement the traits once per state type.
 impl MeasurementModel<Positive<4>> for ExpectedCases {
     type Z = Vector1<f64>;
 }
 
 impl GaussianMeasurement<Positive<4>> for ExpectedCases {
+    /// $h(x) = \rho\, S\, p_{SI}$: with no latent period, the onsets are the new infections.
     fn observe(&self, state: &Positive<4>) -> Vector1<f64> {
         let [susceptible, infectious, _removed, transmission_rate]: [f64; 4] = (*state.values()).into();
         let infections = susceptible * self.parameters.infection_probability(transmission_rate, infectious);
         Vector1::new(self.parameters.reporting_fraction * infections)
     }
 
+    /// $R(x) = \mu + \mu^2 / \phi$.
     fn measurement_noise(&self, state: &Positive<4>) -> Matrix1<f64> {
         self.variance(self.observe(state).x)
     }
 }
+// --8<-- [end:expected_sir]
 
 /// Draws $n \sim \operatorname{Bin}(\text{trials}, p)$.
 fn binomial<R: Rng + ?Sized>(trials: f64, probability: f64, rng: &mut R) -> Result<f64, FilterError> {
@@ -571,7 +596,6 @@ fn walk<R: Rng + ?Sized>(transmission_rate: f64, deviation: f64, rng: &mut R) ->
     transmission_rate * (deviation * step).exp()
 }
 
-// --8<-- [start:chain]
 /// The chain-binomial SEIR process on $(S, E, I, R, \beta, C) \in \mathbb{R}^6$, for the particle filter.
 ///
 /// Over day $k$, each person moves on independently with the daily probabilities of the SEIR
@@ -614,17 +638,23 @@ fn walk<R: Rng + ?Sized>(transmission_rate: f64, deviation: f64, rng: &mut R) ->
 /// assert!(0.0 <= next.b && next.b <= state.y);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:chain]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeirChain {
     /// The disease parameters.
     pub parameters: Parameters,
 }
 
+// Layer 1, what the model is: a process on the count state (S, E, I, R, β, C), with no input.
 impl ProcessModel<Vector6<f64>> for SeirChain {
     type Input = ();
 }
 
+// Layer 2, what it can compute: one random draw of the next state. There is no
+// `GaussianProcess` impl, because binomial flows are not a mean plus Gaussian noise. The
+// particle filter calls `sample` once per particle in `predict`, with its own generator.
 impl SampleProcess<Vector6<f64>> for SeirChain {
+    /// A draw $x_{k+1} \sim p(\cdot \mid x_k)$: three binomial flows and a step of $\log\beta$.
     fn sample<R: Rng + ?Sized>(
         &self,
         state: &Vector6<f64>,
@@ -633,6 +663,7 @@ impl SampleProcess<Vector6<f64>> for SeirChain {
     ) -> Result<Vector6<f64>, FilterError> {
         let [susceptible, exposed, infectious, removed, transmission_rate, _onsets]: [f64; 6] = (*state).into();
         let parameters = &self.parameters;
+        // The flows S → E, E → I and I → R of one day.
         let infections = binomial(
             susceptible,
             parameters.infection_probability(transmission_rate, infectious),
@@ -682,11 +713,13 @@ pub struct SirChain {
     pub parameters: Parameters,
 }
 
+// The same two layers as `SeirChain`, on the five-component state (S, I, R, β, C).
 impl ProcessModel<Vector5<f64>> for SirChain {
     type Input = ();
 }
 
 impl SampleProcess<Vector5<f64>> for SirChain {
+    /// A draw of the next state: two binomial flows and a step of $\log\beta$.
     fn sample<R: Rng + ?Sized>(
         &self,
         state: &Vector5<f64>,
@@ -798,6 +831,7 @@ pub fn log_gamma(value: f64) -> f64 {
 /// assert!((total - 1.0).abs() < 1e-9);
 /// assert_eq!(log_negative_binomial(3.0, 0.0, 10.0), f64::NEG_INFINITY);
 /// ```
+// --8<-- [start:negative_binomial]
 pub fn log_negative_binomial(count: f64, mean: f64, overdispersion: f64) -> f64 {
     if mean <= 0.0 {
         return if count == 0.0 { 0.0 } else { f64::NEG_INFINITY };
@@ -807,8 +841,8 @@ pub fn log_negative_binomial(count: f64, mean: f64, overdispersion: f64) -> f64 
         + overdispersion * (overdispersion / total).ln()
         + count * (mean / total).ln()
 }
+// --8<-- [end:negative_binomial]
 
-// --8<-- [start:counts]
 /// Reported cases as a negative-binomial count of the day's onsets, for the particle filter.
 ///
 /// A fraction $\rho$ of the onsets $C_k$ carried in the state is reported, with overdispersion
@@ -837,11 +871,63 @@ pub fn log_negative_binomial(count: f64, mean: f64, overdispersion: f64) -> f64 
 /// assert!(sensor.log_likelihood(&state, &30.0)? > sensor.log_likelihood(&state, &60.0)?);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:counts]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaseCounts {
     /// The disease and reporting parameters.
     pub parameters: Parameters,
 }
+
+impl CaseCounts {
+    /// $\log p(z \mid C)$ for the day's onsets $C$.
+    fn log_probability(&self, onsets: f64, cases: f64) -> Result<f64, FilterError> {
+        let value = log_negative_binomial(
+            cases,
+            self.parameters.reporting_fraction * onsets,
+            self.parameters.overdispersion,
+        );
+        if value.is_nan() {
+            Err(FilterError::NonFinite)
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+// Layer 1: the measurement is the day's reported count, a plain number.
+impl MeasurementModel<Vector6<f64>> for CaseCounts {
+    type Z = f64;
+}
+
+// Layer 2: the log-density of a count given a state. There is no `GaussianMeasurement` impl,
+// because a count has no covariance R that describes it. The particle filter calls
+// `log_likelihood` once per particle in `update` and adds the result to that particle's log
+// weight.
+impl Likelihood<Vector6<f64>> for CaseCounts {
+    type Scalar = f64;
+
+    /// $\log p(z_k \mid x_k)$, the negative binomial at $\mu = \rho\, C_k$.
+    fn log_likelihood(&self, state: &Vector6<f64>, cases: &f64) -> Result<f64, FilterError> {
+        self.log_probability(state.b, *cases)
+    }
+}
+// --8<-- [end:counts]
+
+// --8<-- [start:counts_sir]
+// The same count model for the SIR state (S, I, R, β, C): only the position of C differs.
+impl MeasurementModel<Vector5<f64>> for CaseCounts {
+    type Z = f64;
+}
+
+impl Likelihood<Vector5<f64>> for CaseCounts {
+    type Scalar = f64;
+
+    /// $\log p(z_k \mid x_k)$, with $C_k$ the fifth component.
+    fn log_likelihood(&self, state: &Vector5<f64>, cases: &f64) -> Result<f64, FilterError> {
+        self.log_probability(state.a, *cases)
+    }
+}
+// --8<-- [end:counts_sir]
 
 impl CaseCounts {
     /// Draws a reported count for a day's onsets, as a gamma-Poisson mixture.
@@ -897,45 +983,6 @@ impl CaseCounts {
         }
         Ok(Poisson::new(rate).map_err(|_| FilterError::NonFinite)?.sample(rng))
     }
-
-    /// $\log p(z \mid C)$ for the day's onsets $C$.
-    fn log_probability(&self, onsets: f64, cases: f64) -> Result<f64, FilterError> {
-        let value = log_negative_binomial(
-            cases,
-            self.parameters.reporting_fraction * onsets,
-            self.parameters.overdispersion,
-        );
-        if value.is_nan() {
-            Err(FilterError::NonFinite)
-        } else {
-            Ok(value)
-        }
-    }
-}
-
-impl MeasurementModel<Vector6<f64>> for CaseCounts {
-    type Z = f64;
-}
-
-impl Likelihood<Vector6<f64>> for CaseCounts {
-    type Scalar = f64;
-
-    fn log_likelihood(&self, state: &Vector6<f64>, cases: &f64) -> Result<f64, FilterError> {
-        self.log_probability(state.b, *cases)
-    }
-}
-// --8<-- [end:counts]
-
-impl MeasurementModel<Vector5<f64>> for CaseCounts {
-    type Z = f64;
-}
-
-impl Likelihood<Vector5<f64>> for CaseCounts {
-    type Scalar = f64;
-
-    fn log_likelihood(&self, state: &Vector5<f64>, cases: &f64) -> Result<f64, FilterError> {
-        self.log_probability(state.a, *cases)
-    }
 }
 
 /// The Poisson log-probability of a count with mean $\mu$.
@@ -973,7 +1020,6 @@ pub fn log_poisson(count: f64, mean: f64) -> f64 {
     count * mean.ln() - mean - log_gamma(count + 1.0)
 }
 
-// --8<-- [start:delay]
 /// The reporting delay: the probability $\pi_d$ that a case is reported $d$ days after onset.
 ///
 /// A reported case with onset on day $k$ is reported on day $k + d$, for $d = 0, \dots, D$. A
@@ -1005,11 +1051,13 @@ pub fn log_poisson(count: f64, mean: f64) -> f64 {
 /// assert!(delay.fraction(0, 3) > 0.5);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:delay]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReportingDelay {
     /// $\pi_0, \dots, \pi_D$, summing to one.
     probabilities: Vec<f64>,
 }
+// --8<-- [end:delay]
 
 impl ReportingDelay {
     /// A gamma delay with integer shape, rounded to whole days and truncated at `longest` days.
@@ -1213,6 +1261,7 @@ impl ReportingDelay {
     /// assert!(increments[3] > increments[0]);
     /// # Ok::<(), FilterError>(())
     /// ```
+    // --8<-- [start:delay_draw]
     pub fn draw<R: Rng + ?Sized>(&self, expected: f64, rng: &mut R) -> Result<Vec<f64>, FilterError> {
         if !expected.is_finite() || expected < 0.0 {
             return Err(FilterError::NonFinite);
@@ -1228,8 +1277,8 @@ impl ReportingDelay {
             })
             .collect()
     }
+    // --8<-- [end:delay_draw]
 }
-// --8<-- [end:delay]
 
 /// Reports for one onset day: the count that arrived with delays $d_1$ through $d_2$.
 ///
@@ -1246,6 +1295,7 @@ impl ReportingDelay {
 /// assert_eq!((late.first_delay, late.last_delay), (3, 3));
 /// assert_eq!(Reports::through(14, 40.0).first_delay, 0);
 /// ```
+// --8<-- [start:reports_type]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reports {
     /// The number of reports, $z$.
@@ -1255,6 +1305,7 @@ pub struct Reports {
     /// The longest delay $d_2$ the count includes, in days.
     pub last_delay: usize,
 }
+// --8<-- [end:reports_type]
 
 impl Reports {
     /// The reports that arrived exactly `delay` days after onset, $\Delta z_{k,d}$.
@@ -1310,7 +1361,6 @@ impl Reports {
     }
 }
 
-// --8<-- [start:reports]
 /// Reported cases by reporting delay, as Poisson counts of the day's onsets.
 ///
 /// This is the measurement model of the particle filter under rollback. A fraction $\rho$ of the onsets $C_k$ is reported, a fraction $\pi_d$ of those $d$ days late.
@@ -1353,6 +1403,7 @@ impl Reports {
 /// assert!((gap(60.0)? - gap(150.0)?).abs() < 1e-9);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:reports]
 #[derive(Clone, Debug, PartialEq)]
 pub struct DelayedReports {
     /// The disease and reporting parameters; the overdispersion is unused.
@@ -1361,13 +1412,18 @@ pub struct DelayedReports {
     pub delay: ReportingDelay,
 }
 
+// Layer 1: the measurement is a `Reports`, a count together with the range of delays it covers.
+// A measurement type under `Likelihood` can be any type: nothing subtracts two of them.
 impl MeasurementModel<Vector6<f64>> for DelayedReports {
     type Z = Reports;
 }
 
+// Layer 2: the log-density of that count given a state. The particle filter calls it in
+// `update`, whether the update is today's or one that rollback replays at an earlier day.
 impl Likelihood<Vector6<f64>> for DelayedReports {
     type Scalar = f64;
 
+    /// $\log p(z \mid x_k)$, Poisson with mean $\rho\, C_k \sum_{d = d_1}^{d_2} \pi_d$.
     fn log_likelihood(&self, state: &Vector6<f64>, reports: &Reports) -> Result<f64, FilterError> {
         let fraction = self.delay.fraction(reports.first_delay, reports.last_delay);
         let value = log_poisson(reports.count, self.parameters.reporting_fraction * fraction * state.b);

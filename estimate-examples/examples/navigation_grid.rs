@@ -11,6 +11,35 @@
 //! of `navigation_pf` runs on the same simulated drives, so cost and accuracy compare like for like.
 //! See `docs/examples/navigation.md`.
 //!
+//! # The models
+//!
+//! A histogram filter's state is a cell index, a `usize`, so its models are declared for
+//! `ProcessModel<usize>` and `MeasurementModel<usize>`. It asks each model for one number: the
+//! log-probability of a move between two cells, and the log-likelihood of a reading at one cell.
+//!
+//! | Model | What it is | Traits it implements | Defined in |
+//! |---|---|---|---|
+//! | `CorridorMotion` | a move of $u$ cells round the ring, one short or one past with small probability | `ProcessModel<usize>` (the input is the move), `TransitionDensity<usize>` (`log_transition`), `Neighbourhood` (`sources`) | this file |
+//! | `DoorSensor` | door or wall, right most of the time | `MeasurementModel<usize>` (the reading is a `bool`), `Likelihood<usize>` (`log_likelihood`) | this file |
+//! | `GridMotion` | the `Unicycle` between cells of the pose grid, for one odometry reading | `ProcessModel<usize>`, `TransitionDensity<usize>`, `Neighbourhood` | `src/navigation.rs` |
+//! | `GridRangeFinder` | the `RangeFinder` at each cell's centre, from ranges cast once | `MeasurementModel<usize>`, `Likelihood<usize>` | `src/navigation.rs` |
+//! | `Unicycle`, `RangeFinder` | the particle filter's models, as in `navigation_pf` | `GaussianProcess` (sampled through the blanket `SampleProcess`); `Likelihood` | `src/navigation.rs` |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `CorridorMotion`, `DoorSensor` | the corridor's two models, written out in full |
+//! | `corridor_run`, `corridor` | one corridor run (simulate, predict, update), and the Monte Carlo loop over runs |
+//! | `models` | builds the room's models: `navigation_pf`'s, the grid and the range table |
+//! | `Drive` | one simulated drive round the room, which both filters then see |
+//! | `Experiment::run_grid` | the histogram filter on a drive: `grid_filter` and `grid_step` are the filter and its recursion |
+//! | `Experiment::run_particles` | `navigation_pf`'s particle filter on the same drive |
+//! | `Experiment::score` | grades a finished run and writes its CSV |
+//! | `main`, `report`, `check` | run both parts, print the tables, draw the figures and check the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example navigation_grid`. It prints the corridor's
 //! belief step by step, then the harness summary of both filters over the epochs where both are
 //! localized and settled, their time to localize, and their runtime and memory. It writes one CSV
@@ -132,11 +161,14 @@ const DRAWN_PARTICLES: usize = 300;
 #[derive(Clone, Copy, Debug)]
 struct CorridorMotion;
 
+// Layer 1, what the model is: a process on a cell index, driven by the commanded move.
 impl ProcessModel<usize> for CorridorMotion {
     /// The commanded move $u$, in cells.
     type Input = isize;
 }
 
+// Layer 2, what the histogram filter asks of a process: the log-probability of landing on `next`
+// from `cell`. `predict` sums it, times the belief, over the sources of every cell.
 impl TransitionDensity<usize> for CorridorMotion {
     type Scalar = f64;
 
@@ -152,6 +184,8 @@ impl TransitionDensity<usize> for CorridorMotion {
     }
 }
 
+// A hint, not a capability: the only cells a move can have come from. With it `predict` adds
+// three terms per cell, not N.
 impl Neighbourhood for CorridorMotion {
     /// The cells $(j - u - e) \bmod N$ for $e \in \lbrace -1, 0, 1 \rbrace$.
     fn sources(&self, cell: usize, _cell_count: usize, command: &isize) -> impl Iterator<Item = usize> {
@@ -171,11 +205,15 @@ fn landing(cell: usize, command: isize, error: isize) -> Option<usize> {
 #[derive(Clone, Copy, Debug)]
 struct DoorSensor;
 
+// Layer 1, what the model is: a sensor on a cell index whose reading is yes or no. A measurement
+// can be any type; only Gaussian filters need it to be a manifold.
 impl MeasurementModel<usize> for DoorSensor {
     /// Whether a door was seen.
     type Z = bool;
 }
 
+// Layer 2, what the histogram filter asks of a sensor: the log-probability of the reading at one
+// cell. `update` adds it to every cell's log-probability and renormalizes.
 impl Likelihood<usize> for DoorSensor {
     type Scalar = f64;
 
@@ -220,18 +258,25 @@ struct CorridorOutcome {
 fn corridor_run(start: usize, rng: &mut StdRng) -> Result<Vec<CorridorStep>, Box<dyn Error>> {
     let (at_door, elsewhere) = DOOR_DETECTION;
     // --8<-- [start:corridor_filter]
+    // The belief is one log-probability per cell. Equal values are the uniform prior: the filter
+    // normalizes them.
     let mut filter: CorridorFilter = HistogramFilter::new([0.0; CORRIDOR_CELLS])?;
     let mut truth = start;
     let mut steps = Vec::with_capacity(CORRIDOR_MOVES.saturating_add(1));
     for step in 0..=CORRIDOR_MOVES {
+        // The first reading is taken before the robot moves.
         if step > 0 {
+            // Simulate the move, which may slip a cell either way.
             truth = landing(truth, 1, move_error(StandardUniform.sample(rng)))
                 .ok_or("the corridor's truth left the corridor")?;
+            // Predict: P⁻(j) = Σ_i T(j | i, u) P(i), with the commanded move u = 1 as the input.
             filter.predict(&CorridorMotion, &1)?;
         }
+        // Simulate the detector at the true cell.
         let detection = if DOORS.contains(&truth) { at_door } else { elsewhere };
         let draw: f64 = StandardUniform.sample(rng);
         let door_seen = draw < detection;
+        // Update: P(j) ∝ p(z | j) P⁻(j).
         filter.update(&DoorSensor, &door_seen)?;
         // --8<-- [end:corridor_filter]
         let mut belief = [0.0; CORRIDOR_CELLS];
@@ -247,10 +292,8 @@ fn corridor_run(start: usize, rng: &mut StdRng) -> Result<Vec<CorridorStep>, Box
     Ok(steps)
 }
 
-/// Runs the corridor `CORRIDOR_RUNS` times from a seeded generator, prints the first run's belief
-/// at every step, and averages the final beliefs.
-fn corridor(seed: u64) -> Result<CorridorOutcome, Box<dyn Error>> {
-    let mut rng = StdRng::seed_from_u64(seed);
+/// Prints what the corridor is, and the header rows of its belief table.
+fn print_corridor_header() {
     let (at_door, elsewhere) = DOOR_DETECTION;
     println!(
         "1-D corridor: a ring of {CORRIDOR_CELLS} cells, doors at {DOORS:?}; each step moves 1 cell, one short \
@@ -270,9 +313,46 @@ fn corridor(seed: u64) -> Result<CorridorOutcome, Box<dyn Error>> {
         print!("{}", if DOORS.contains(&cell) { "   D" } else { "    " });
     }
     println!();
+}
+
+/// Sums over the corridor runs of what each run's final belief says about the truth.
+#[derive(Clone, Copy, Debug, Default)]
+struct CorridorTally {
+    /// The probability on the true cell.
+    on_truth: f64,
+    /// $\sum_j P(j)^2$: the probability the filter itself expects to have put on the truth.
+    expected_on_truth: f64,
+    /// The runs whose most probable cell is within one cell of the truth.
+    nearby: f64,
+}
+
+impl CorridorTally {
+    /// Adds one run's final step.
+    fn add(&mut self, last: &CorridorStep) {
+        self.on_truth += last.belief.get(last.truth).copied().unwrap_or(0.0);
+        self.expected_on_truth += last.belief.iter().map(|probability| probability.powi(2)).sum::<f64>();
+        let most_probable = last
+            .belief
+            .iter()
+            .enumerate()
+            .max_by(|first, second| first.1.total_cmp(second.1))
+            .map_or(0, |(cell, _)| cell);
+        if ring_distance(most_probable, last.truth) <= 1 {
+            self.nearby += 1.0;
+        }
+    }
+}
+
+/// Runs the corridor `CORRIDOR_RUNS` times from a seeded generator, prints the first run's belief
+/// at every step, and averages the final beliefs.
+fn corridor(seed: u64) -> Result<CorridorOutcome, Box<dyn Error>> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    print_corridor_header();
     let mut first = Vec::new();
-    let (mut on_truth, mut expected_on_truth, mut nearby) = (0.0, 0.0, 0.0);
+    let mut tally = CorridorTally::default();
     for run in 0..CORRIDOR_RUNS {
+        // The truth starts at a draw from the filter's uniform prior, which is what makes the
+        // calibration check below valid.
         let start = rng.random_range(0..CORRIDOR_CELLS);
         let steps = corridor_run(start, &mut rng)?;
         if run == 0 {
@@ -281,25 +361,14 @@ fn corridor(seed: u64) -> Result<CorridorOutcome, Box<dyn Error>> {
             }
             first.clone_from(&steps);
         }
-        let last = steps.last().ok_or("a corridor run has no steps")?;
-        on_truth += last.belief.get(last.truth).copied().unwrap_or(0.0);
-        expected_on_truth += last.belief.iter().map(|probability| probability.powi(2)).sum::<f64>();
-        let most_probable = last
-            .belief
-            .iter()
-            .enumerate()
-            .max_by(|first, second| first.1.total_cmp(second.1))
-            .map_or(0, |(cell, _)| cell);
-        if ring_distance(most_probable, last.truth) <= 1 {
-            nearby += 1.0;
-        }
+        tally.add(steps.last().ok_or("a corridor run has no steps")?);
     }
     let runs = f64::from(CORRIDOR_RUNS);
     let outcome = CorridorOutcome {
         steps: first,
-        on_truth: on_truth / runs,
-        expected_on_truth: expected_on_truth / runs,
-        nearby: nearby / runs,
+        on_truth: tally.on_truth / runs,
+        expected_on_truth: tally.expected_on_truth / runs,
+        nearby: tally.nearby / runs,
     };
     println!(
         "over {CORRIDOR_RUNS} runs from uniform starts, the final belief puts {:.3} on the true cell (uniform: {:.3}; calibrated: \
@@ -359,46 +428,49 @@ struct Models {
     casting: Duration,
 }
 
-impl Models {
-    /// The scenario's models: `navigation_pf`'s, and the grid.
-    fn new() -> Result<Self, FilterError> {
-        let (slip_position, slip_heading) = SLIP_RATE;
-        let unicycle = Unicycle {
-            time_step: TIME_STEP,
-            speed_deviation: SPEED_DEVIATION,
-            turn_rate_deviation: TURN_RATE_DEVIATION,
-            slip: Matrix3::from_diagonal(&Vector3::new(
-                slip_position.powi(2),
-                slip_position.powi(2),
-                slip_heading.powi(2),
-            )) * TIME_STEP,
-        };
-        let range_finder = RangeFinder {
-            map: Map::localization_room(),
-            beam_angles: RangeFinder::<BEAMS>::evenly_spaced(),
-            max_range: MAX_RANGE,
-            hit_deviation: HIT_DEVIATION,
-            hit_weight: HIT_WEIGHT,
-        };
-        let start = Instant::now();
-        // --8<-- [start:grid_models]
-        let grid = Grid::new(&range_finder.map, CELL_SIZE, HEADING_BINS)?;
-        let grid_range_finder = GridRangeFinder::new(&range_finder, &grid);
-        // --8<-- [end:grid_models]
-        let casting = start.elapsed();
-        Ok(Self {
-            unicycle,
-            truth_motion: Unicycle {
-                speed_deviation: 0.0,
-                turn_rate_deviation: 0.0,
-                ..unicycle
-            },
-            range_finder,
-            grid,
-            grid_range_finder,
-            casting,
-        })
-    }
+/// Builds the room's models: `navigation_pf`'s unicycle and range finder, and their forms on the
+/// grid.
+fn models() -> Result<Models, FilterError> {
+    let (slip_position, slip_heading) = SLIP_RATE;
+    let unicycle = Unicycle {
+        time_step: TIME_STEP,
+        speed_deviation: SPEED_DEVIATION,
+        turn_rate_deviation: TURN_RATE_DEVIATION,
+        slip: Matrix3::from_diagonal(&Vector3::new(
+            slip_position.powi(2),
+            slip_position.powi(2),
+            slip_heading.powi(2),
+        )) * TIME_STEP,
+    };
+    let range_finder = RangeFinder {
+        map: Map::localization_room(),
+        beam_angles: RangeFinder::<BEAMS>::evenly_spaced(),
+        max_range: MAX_RANGE,
+        hit_deviation: HIT_DEVIATION,
+        hit_weight: HIT_WEIGHT,
+    };
+    let start = Instant::now();
+    // --8<-- [start:grid_models]
+    // The cells, and the measurement model on them: every free cell's expected ranges, cast once.
+    // The motion model on the grid is not built here. It depends on the odometry reading, so the
+    // prediction builds one per step.
+    let grid = Grid::new(&range_finder.map, CELL_SIZE, HEADING_BINS)?;
+    let grid_range_finder = GridRangeFinder::new(&range_finder, &grid);
+    // --8<-- [end:grid_models]
+    let casting = start.elapsed();
+    Ok(Models {
+        unicycle,
+        // The odometry noise is in the readings the filters get, not in the truth's motion.
+        truth_motion: Unicycle {
+            speed_deviation: 0.0,
+            turn_rate_deviation: 0.0,
+            ..unicycle
+        },
+        range_finder,
+        grid,
+        grid_range_finder,
+        casting,
+    })
 }
 
 /// The loop's commanded input: constant speed and turn rate.
@@ -607,6 +679,77 @@ fn thin(filter: &PoseFilter, count: usize, rng: &mut StdRng) -> Result<ParticleV
         .collect())
 }
 
+// --8<-- [start:grid_filter]
+/// The histogram filter over the pose grid, from the uniform prior over the free cells: no idea
+/// where the robot is, stated exactly.
+fn grid_filter(grid: &Grid) -> Result<GridFilter, FilterError> {
+    HistogramFilter::new(grid.uniform_prior())
+}
+// --8<-- [end:grid_filter]
+
+// --8<-- [start:grid_update]
+/// One epoch of the grid filter's recursion.
+///
+/// The first epoch has a scan and no odometry reading, so it only updates.
+fn grid_step(
+    filter: &mut GridFilter,
+    models: &Models,
+    reading: Option<&Odometry>,
+    scan: &SVector<f64, BEAMS>,
+) -> Result<(), FilterError> {
+    if let Some(reading) = reading {
+        // Predict: P⁻(j) = Σ_i T(j | i, ũ) P(i). The transition depends on the reading, so the
+        // model is built from it, and the model's own input is empty.
+        let motion = GridMotion::new(&models.grid, &models.unicycle, reading)?;
+        filter.predict(&motion, &())?;
+    }
+    // Update: P(j) ∝ p(z | j) P⁻(j), at every cell.
+    filter.update(&models.grid_range_finder, scan)?;
+    Ok(())
+}
+// --8<-- [end:grid_update]
+
+/// The grid belief's marginals over position, row by row, and over heading, for the figures.
+fn grid_marginals(filter: &GridFilter, grid: &Grid) -> Result<(Vec<f64>, Vec<f64>), FilterError> {
+    let mut position = vec![0.0; grid.columns().saturating_mul(grid.rows())];
+    filter.marginal(|cell| grid.position_cell(cell).unwrap_or(usize::MAX), &mut position)?;
+    let mut heading = vec![0.0; grid.headings()];
+    filter.marginal(
+        |cell| grid.coordinates(cell).map_or(usize::MAX, |(_, _, heading)| heading),
+        &mut heading,
+    )?;
+    Ok((position, heading))
+}
+
+/// `navigation_pf`'s particle filter, from `INITIAL_PARTICLES` poses drawn uniformly over the free
+/// space.
+fn particle_filter(map: &Map, rng: &mut StdRng) -> Result<PoseFilter, Box<dyn Error>> {
+    let mut particles: ParticleVec<Pose> = Vec::with_capacity(INITIAL_PARTICLES);
+    for _ in 0..INITIAL_PARTICLES {
+        particles.push(Particle::new(
+            map.random_free_pose(rng).ok_or("no free space in the map")?,
+        ));
+    }
+    Ok(ParticleFilter::new(particles, StdRng::seed_from_u64(rng.next_u64()))?)
+}
+
+/// The particle filter's belief: its weighted mean and sample covariance, and its weight near the
+/// truth and near the twin.
+fn particle_belief(filter: &PoseFilter, truth: &Pose) -> Result<Belief, FilterError> {
+    let estimate = filter.estimate()?;
+    let samples = filter
+        .belief()
+        .iter()
+        .map(|particle| (&particle.state, particle.log_weight.exp()));
+    Ok(Belief {
+        estimate: (estimate, weighted_covariance(&estimate, samples)),
+        weights: (
+            particle_weight_near(filter.belief(), truth),
+            particle_weight_near(filter.belief(), &turned(truth, 180.0)),
+        ),
+    })
+}
+
 /// One epoch of a run: the truth and both filters' beliefs, and the snapshots for the figures.
 #[derive(Clone, Debug)]
 struct Epoch {
@@ -705,7 +848,9 @@ struct Experiment {
 }
 
 impl Experiment {
-    /// Runs both filters on one simulated drive.
+    /// One Monte Carlo run: simulates a drive, runs each filter over it, and scores the pair.
+    ///
+    /// The drive is simulated in full first, so both filters see the same odometry and scans.
     fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
         let drive = Drive::simulate(&self.models, self.steps, &mut self.simulator, &mut self.scan_rng)?;
         let mut epochs = self.run_grid(&drive)?;
@@ -715,42 +860,26 @@ impl Experiment {
 
     /// Runs the grid filter on a drive and returns its belief at every epoch.
     fn run_grid(&mut self, drive: &Drive) -> Result<Vec<Epoch>, Box<dyn Error>> {
-        let Models {
-            unicycle,
-            grid,
-            grid_range_finder,
-            ..
-        } = &self.models;
-        let area = grid.columns().saturating_mul(grid.rows());
-        // --8<-- [start:grid_filter]
-        let mut filter: GridFilter = HistogramFilter::new(grid.uniform_prior())?;
-        // --8<-- [end:grid_filter]
+        let models = &self.models;
+        let grid = &models.grid;
+        let mut filter = grid_filter(grid)?;
         let mut epochs = Vec::with_capacity(self.steps);
         let mut time = 0.0;
         for ((truth, reading), scan) in drive.truths.iter().zip(&drive.readings).zip(&drive.scans) {
-            // --8<-- [start:grid_update]
-            self.grid.metrics.time(|| -> Result<_, FilterError> {
-                if let Some(reading) = reading {
-                    filter.predict(&GridMotion::new(grid, unicycle, reading)?, &())?;
-                }
-                filter.update(grid_range_finder, scan)
-            })?;
-            // --8<-- [end:grid_update]
+            // Filter: predict over the stencil, update at every cell. Timed for the runtime column.
+            self.grid
+                .metrics
+                .time(|| grid_step(&mut filter, models, reading.as_ref(), scan))?;
             if reading.is_some() {
                 time += TIME_STEP;
             }
             let (position_marginal, heading_marginal) = if self.figure {
-                let mut position = vec![0.0; area];
-                filter.marginal(|cell| grid.position_cell(cell).unwrap_or(usize::MAX), &mut position)?;
-                let mut heading = vec![0.0; grid.headings()];
-                filter.marginal(
-                    |cell| grid.coordinates(cell).map_or(usize::MAX, |(_, _, heading)| heading),
-                    &mut heading,
-                )?;
-                (position, heading)
+                grid_marginals(&filter, grid)?
             } else {
                 (Vec::new(), Vec::new())
             };
+            // Record: the belief's mean and covariance, and its probability near the truth and
+            // near the twin. The particle filter's half is filled in by `run_particles`.
             epochs.push(Epoch {
                 time,
                 truth: *truth,
@@ -779,21 +908,14 @@ impl Experiment {
             unicycle, range_finder, ..
         } = &self.models;
         let map = &range_finder.map;
-        let mut particles: ParticleVec<Pose> = Vec::with_capacity(INITIAL_PARTICLES);
-        for _ in 0..INITIAL_PARTICLES {
-            particles.push(Particle::new(
-                map.random_free_pose(&mut self.particle_rng)
-                    .ok_or("no free space in the map")?,
-            ));
-        }
-        let mut filter: PoseFilter =
-            ParticleFilter::new(particles, StdRng::seed_from_u64(self.particle_rng.next_u64()))?;
+        let mut filter = particle_filter(map, &mut self.particle_rng)?;
         let mut recovery = Recovery::default();
         for (step, (epoch, (reading, scan))) in epochs
             .iter_mut()
             .zip(drive.readings.iter().zip(&drive.scans))
             .enumerate()
         {
+            // Filter: sample the unicycle for every particle, then reweight with the scan.
             let report = self.particles.metrics.time(|| {
                 if let Some(reading) = reading {
                     filter.predict(unicycle, reading)?;
@@ -801,18 +923,8 @@ impl Experiment {
                 filter.update(range_finder, scan)
             })?;
             let injection = recovery.observe(&report);
-            let estimate = filter.estimate()?;
-            let samples = filter
-                .belief()
-                .iter()
-                .map(|particle| (&particle.state, particle.log_weight.exp()));
-            epoch.particles = Belief {
-                estimate: (estimate, weighted_covariance(&estimate, samples)),
-                weights: (
-                    particle_weight_near(filter.belief(), &epoch.truth),
-                    particle_weight_near(filter.belief(), &turned(&epoch.truth, 180.0)),
-                ),
-            };
+            // Record the posterior before anything edits the particle set.
+            epoch.particles = particle_belief(&filter, &epoch.truth)?;
             if self.figure {
                 // With its own generator, so drawing the figures does not change the results.
                 let mut figure_rng = StdRng::seed_from_u64(u64::try_from(step)?);
@@ -821,6 +933,8 @@ impl Experiment {
                     .map(|particle| (particle.state.position.x, particle.state.position.y))
                     .collect();
             }
+            // Augmented MCL, as in `navigation_pf`: thin the first scan's cloud, and inject random
+            // poses after a resampling if the evidence has dropped.
             if step == 0 {
                 let thinned = thin(&filter, PARTICLES, &mut self.particle_rng)?;
                 filter = ParticleFilter::new(thinned, StdRng::seed_from_u64(self.particle_rng.next_u64()))?;
@@ -913,7 +1027,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let steps = usize::try_from(options.steps)?;
     let mut experiment = Experiment {
-        models: Models::new()?,
+        models: models()?,
         steps,
         simulator: Simulator::new(options.seed),
         scan_rng: StdRng::seed_from_u64(options.seed),

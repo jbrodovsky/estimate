@@ -80,6 +80,19 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Changed
 
+- User guide: the Models page now explains why a model is declared in two layers (a base trait
+  for its types, capability traits for what it can compute) and shows each capability as compiled
+  code (`estimate/tests/models_guide.rs`). The example pages show every model's trait impls, with
+  short theory recaps, and the example programs are split into named components with a table of
+  their models in each file's header. `estimate_examples::tracking::ConstantVelocity` is the
+  constant-velocity process written out trait by trait; `tracking` and `tracking_ukf` use it, with
+  bit-identical results.
+- User guide: code that depends on how the state is stored is shown in two linked tabs, "Fixed
+  size (embedded)" (the default: stack-allocated, `no_std`) and "Dynamic (OS)" (`DVector`, needs
+  `alloc`), on Getting started, Models, tracking and Lorenz-96. Both tabs are compiled and
+  tested. To support them, `ConstantVelocity` and `Radar` also implement the model traits for
+  `DVector<f64>`, and `Lorenz96` for every `SVector<f64, N>`. The other example pages say why they
+  are fixed-size only.
 - `fusion::Rollback` keeps a filter snapshot only for stored predicts, not for updates, which
   never needed one: a late measurement always restarts at a predict. An update no longer clones
   the filter, a replay clones it once per predict instead of once per step, and a filter that

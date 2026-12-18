@@ -2,9 +2,36 @@
 //!
 //! The scenario is the radar variant of `tracking` (#23), unchanged: a target at nearly constant
 //! velocity passes close to a range-bearing radar at the origin, from 1 km out. The UKF and the
-//! EKF use the same `constant_velocity` process and the same `Radar` measurement; only the filter
-//! type differs. The UKF calls only `GaussianProcess` and `GaussianMeasurement`, so the radar's
-//! analytic Jacobian goes unused. See `docs/examples/tracking.md`.
+//! EKF are handed the same `ConstantVelocity` process and the same `Radar` measurement; only the
+//! filter type differs. See `docs/examples/tracking.md`.
+//!
+//! # The models
+//!
+//! No model is written for this example. They are the ones `tracking` uses, defined in
+//! `estimate-examples/src/tracking.rs`:
+//!
+//! | Model | What it is | Traits it implements | Which of them the UKF calls |
+//! |---|---|---|---|
+//! | `ConstantVelocity` | the motion, $f$ and $Q$, with $\Delta t$ as its input | `ProcessModel`, `GaussianProcess`, `LinearizeProcess` | `GaussianProcess`: `transition` at each sigma point, `process_noise` once |
+//! | `Radar` | range and bearing, $z = h(x) \boxplus v$ | `MeasurementModel`, `GaussianMeasurement`, `LinearizeMeasurement` | `GaussianMeasurement`: `observe` at each sigma point, `measurement_noise` once |
+//! | `RangeBearing` | the radar's measurement space | `Manifold` | `boxminus`, to average the sigma points' bearings and to take the innovation |
+//! | `position_sensor` | $z = H x + v$, a `LinearMeasurement` | none by hand | not called: no filter here uses it |
+//!
+//! The EKF calls the same methods at the mean alone, and the two Jacobians besides
+//! (`LinearizeProcess::transition_jacobian`, `LinearizeMeasurement::observation_jacobian`). The
+//! UKF never asks for a Jacobian, so a model without the `Linearize*` impls would still run in it.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | builds the models from the constants below |
+//! | `Trackers` | the two filters; `Trackers::step` is the predict/update recursion |
+//! | `Scores` | RMSE, NEES and NIS over the runs, and the tallies by range to the radar |
+//! | `track_target` | one Monte Carlo run: simulate, filter, record |
+//! | `main` | runs every target, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
 //!
 //! Run it with `cargo run -p estimate-examples --example tracking_ukf`. It prints the harness
 //! summary for each filter and both filters' NEES and position error by true range to the radar.
@@ -16,13 +43,17 @@
 use std::error::Error;
 use std::path::PathBuf;
 
+use estimate::FilterError;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
-use estimate::gaussian::{Ekf, Ukf};
+use estimate::gaussian::{Ekf, GaussianReport, Ukf};
+use estimate::model::LinearMeasurement;
 use estimate_examples::figure::{Color, Corner, Figure};
-use estimate_examples::tracking::{Radar, constant_velocity, position_sensor};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees};
-use nalgebra::{Matrix4, SVector, Vector2, Vector4};
+use estimate_examples::tracking::{ConstantVelocity, Radar, RangeBearing, position_sensor};
+use estimate_examples::{
+    Csv, MonteCarlo, Options, Record, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees,
+};
+use nalgebra::{Matrix4, U2, U4, Vector2, Vector4};
 
 /// Seconds between steps, $\Delta t$.
 const TIME_STEP: f64 = 1.0;
@@ -195,6 +226,199 @@ impl RangeTable {
     }
 }
 
+/// The models of the scenario: one process and one radar, shared by both filters.
+struct Models {
+    /// The target's motion, $f$ and $Q$.
+    motion: ConstantVelocity,
+    /// The range-bearing radar: the measurement model of both filters.
+    radar: Radar,
+    /// The Cartesian position sensor. No filter here reads it. The simulator does, so that the
+    /// random stream is the one `tracking` draws.
+    sensor: LinearMeasurement<f64, U2, U4>,
+}
+
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// These are the calls `tracking` makes. Nothing about a model says which filter will use it, so
+/// there is no UKF version of either.
+fn models() -> Result<Models, FilterError> {
+    Ok(Models {
+        motion: ConstantVelocity {
+            acceleration_density: ACCELERATION_DENSITY,
+        },
+        radar: Radar {
+            position: Vector2::zeros(),
+            range_deviation: RANGE_DEVIATION,
+            bearing_deviation: BEARING_DEVIATION_DEGREES.to_radians(),
+        },
+        sensor: position_sensor(POSITION_DEVIATION)?,
+    })
+}
+// --8<-- [end:models]
+
+/// The two filters that follow one target, on the same radar echoes.
+struct Trackers {
+    /// The EKF: linearizes the radar at the prior mean. `Ekf<X>` is another name for `Kf<X>`.
+    extended: Ekf<Vector4<f64>>,
+    /// The UKF: sends $2n + 1 = 9$ sigma points through the same radar model.
+    unscented: Ukf<Vector4<f64>>,
+}
+
+/// What the two updates of one step reported: innovation, NIS and log-likelihood.
+struct Reports {
+    /// The EKF's update report.
+    extended: GaussianReport<f64, U2>,
+    /// The UKF's update report.
+    unscented: GaussianReport<f64, U2>,
+}
+
+// --8<-- [start:filters]
+impl Trackers {
+    /// Starts both filters from the same prior $\mathcal{N}(\bar x_0, P_0)$.
+    ///
+    /// The filter type is the only difference between them: neither constructor is told which
+    /// models it will be handed.
+    fn new(prior_mean: Vector4<f64>, prior_covariance: Matrix4<f64>) -> Result<Self, FilterError> {
+        Ok(Self {
+            extended: Ekf::new(prior_mean, Dense::new(prior_covariance)?)?,
+            unscented: Ukf::new(prior_mean, Dense::new(prior_covariance)?)?,
+        })
+    }
+
+    /// One step of the recursion for each filter: predict through the motion model, then update
+    /// on the radar echo. The two make the same calls with the same arguments.
+    fn step(
+        &mut self,
+        models: &Models,
+        time_step: f64,
+        echo: &RangeBearing,
+        scores: &mut Scores,
+    ) -> Result<Reports, FilterError> {
+        let (extended, unscented) = (&mut self.extended, &mut self.unscented);
+        // The EKF evaluates f, F, h and H once each, at its mean.
+        let extended_report = scores.extended.time(|| {
+            extended.predict(&models.motion, &time_step)?;
+            extended.update(&models.radar, echo)
+        })?;
+        // The UKF evaluates f and h at each of its nine sigma points, and never asks for F or H.
+        let unscented_report = scores.unscented.time(|| {
+            unscented.predict(&models.motion, &time_step)?;
+            unscented.update(&models.radar, echo)
+        })?;
+        Ok(Reports {
+            extended: extended_report,
+            unscented: unscented_report,
+        })
+    }
+}
+// --8<-- [end:filters]
+
+/// Everything accumulated over the Monte Carlo runs.
+struct Scores {
+    /// The EKF's RMSE, NEES, NIS and runtime.
+    extended: MonteCarlo,
+    /// The UKF's.
+    unscented: MonteCarlo,
+    /// Both filters' samples in the bins of the printed table.
+    range_table: RangeTable,
+    /// The same samples in the finer bins of the range figure.
+    range_figure: RangeTable,
+    /// The 99% quantile of $\chi^2_4$: a NEES above it counts as an outlier.
+    threshold: f64,
+}
+
+impl Scores {
+    /// Empty scores for `runs` runs of `steps` steps.
+    fn new(runs: u32, steps: u32) -> Self {
+        let (figure_bin_width, figure_bins) = FIGURE_BINS;
+        Self {
+            extended: MonteCarlo::new(runs, steps),
+            unscented: MonteCarlo::new(runs, steps),
+            range_table: RangeTable::new(RANGE_BINS.to_vec()),
+            range_figure: RangeTable::new((1..=figure_bins).map(|bin| figure_bin_width * f64::from(bin)).collect()),
+            threshold: chi_squared_quantile(0.99, f64::from(STATE_DIMENSION)),
+        }
+    }
+
+    /// Scores both posteriors against the truth at one step, and returns the step's record.
+    ///
+    /// The harness gets each posterior and its update report, for the RMSE, NEES and NIS over
+    /// the runs. The range tables get the same posteriors under the step's true range, which is
+    /// what shows where each filter stops being consistent.
+    fn record(
+        &mut self,
+        index: usize,
+        record: &Record<Vector4<f64>, f64, Vector2<f64>>,
+        trackers: &Trackers,
+        reports: &Reports,
+        radar: &Radar,
+    ) -> Result<Step, Box<dyn Error>> {
+        let truth = &record.truth;
+        let (extended_belief, unscented_belief) = (trackers.extended.belief(), trackers.unscented.belief());
+        let extended_covariance = extended_belief.covariance().dense();
+        let unscented_covariance = unscented_belief.covariance().dense();
+        self.extended.record(
+            index,
+            extended_belief.mean(),
+            &extended_covariance,
+            truth,
+            &reports.extended,
+        )?;
+        self.unscented.record(
+            index,
+            unscented_belief.mean(),
+            &unscented_covariance,
+            truth,
+            &reports.unscented,
+        )?;
+        let step = Step {
+            time: record.time * TIME_STEP,
+            truth: truth.fixed_rows::<2>(0).into_owned(),
+            range: (truth.fixed_rows::<2>(0) - radar.position).norm(),
+            extended: Scored::new(extended_belief.mean(), &extended_covariance, truth)?,
+            unscented: Scored::new(unscented_belief.mean(), &unscented_covariance, truth)?,
+        };
+        self.range_table.add(&step, self.threshold);
+        self.range_figure.add(&step, self.threshold);
+        Ok(step)
+    }
+}
+
+/// One Monte Carlo run: simulates a target, tracks it with both filters, and writes the run's CSV.
+///
+/// Returns the run's steps, for the figures.
+fn track_target(
+    run: u32,
+    models: &Models,
+    time_steps: &[f64],
+    simulator: &mut Simulator,
+    scores: &mut Scores,
+) -> Result<Vec<Step>, Box<dyn Error>> {
+    let (prior_mean, prior_covariance) = prior();
+    // The truth starts from a draw of the prior and is stepped with the filters' own motion
+    // model. It is drawn exactly as in `tracking`, position fixes included, so the radar echoes
+    // below are that example's.
+    let start = prior_mean + simulator.tangent_noise(&prior_mean, &prior_covariance)?;
+    let truth = simulator.simulate(&models.motion, &models.sensor, start, time_steps)?;
+
+    let mut trackers = Trackers::new(prior_mean, prior_covariance)?;
+    let mut csv = Csv::create("tracking_ukf", &format!("run-{run}.csv"), &Step::COLUMNS)?;
+    let mut steps = Vec::with_capacity(truth.len());
+    for (index, record) in truth.iter().enumerate() {
+        // Measure: the radar looks at the true state. Both filters get this one echo.
+        let echo = simulator.measure(&models.radar, &record.truth)?;
+        // Filter: predict and update each tracker.
+        let reports = trackers.step(models, record.input, &echo, scores)?;
+        // Score: compare each posterior with the truth.
+        let step = scores.record(index, record, &trackers, &reports, &models.radar)?;
+        csv.row(&step.row())?;
+        steps.push(step);
+    }
+    csv.finish()?;
+    Ok(steps)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 42,
@@ -202,89 +426,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 100,
         figure: false,
     })?;
-    let motion = constant_velocity(TIME_STEP, ACCELERATION_DENSITY)?;
-    let radar = Radar {
-        position: Vector2::zeros(),
-        range_deviation: RANGE_DEVIATION,
-        bearing_deviation: BEARING_DEVIATION_DEGREES.to_radians(),
-    };
-    let sensor = position_sensor(POSITION_DEVIATION)?;
-    let inputs = vec![SVector::<f64, 0>::zeros(); usize::try_from(options.steps)?];
-    let (prior_mean, prior_covariance) = prior();
-    let threshold = chi_squared_quantile(0.99, f64::from(STATE_DIMENSION));
+    let models = models()?;
+    // The process model's input is the time step, the same on every step.
+    let time_steps = vec![TIME_STEP; usize::try_from(options.steps)?];
 
     let mut simulator = Simulator::new(options.seed);
-    let mut extended_metrics = MonteCarlo::new(options.runs, options.steps);
-    let mut unscented_metrics = MonteCarlo::new(options.runs, options.steps);
-    let mut range_table = RangeTable::new(RANGE_BINS.to_vec());
-    let (figure_bin_width, figure_bins) = FIGURE_BINS;
-    let mut range_figure = RangeTable::new((1..=figure_bins).map(|bin| figure_bin_width * f64::from(bin)).collect());
+    let mut scores = Scores::new(options.runs, options.steps);
     let mut run_zero = Vec::new();
     for run in 0..options.runs {
-        // Drawn exactly as in `tracking`, position fixes included, so the radar echoes are the same.
-        let start = prior_mean + simulator.tangent_noise(&prior_mean, &prior_covariance)?;
-        let truth = simulator.simulate(&motion, &sensor, start, &inputs)?;
-        // --8<-- [start:filters]
-        let mut extended = Ekf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        let mut unscented = Ukf::new(prior_mean, Dense::new(prior_covariance)?)?;
-        // --8<-- [end:filters]
-        let mut csv = Csv::create("tracking_ukf", &format!("run-{run}.csv"), &Step::COLUMNS)?;
-        for (index, record) in truth.iter().enumerate() {
-            let echo = simulator.measure(&radar, &record.truth)?;
-            // --8<-- [start:step]
-            let extended_report = extended_metrics.time(|| {
-                extended.predict(&motion, &record.input)?;
-                extended.update(&radar, &echo)
-            })?;
-            let unscented_report = unscented_metrics.time(|| {
-                unscented.predict(&motion, &record.input)?;
-                unscented.update(&radar, &echo)
-            })?;
-            // --8<-- [end:step]
-            let (extended_belief, unscented_belief) = (extended.belief(), unscented.belief());
-            let extended_covariance = extended_belief.covariance().dense();
-            let unscented_covariance = unscented_belief.covariance().dense();
-            extended_metrics.record(
-                index,
-                extended_belief.mean(),
-                &extended_covariance,
-                &record.truth,
-                &extended_report,
-            )?;
-            unscented_metrics.record(
-                index,
-                unscented_belief.mean(),
-                &unscented_covariance,
-                &record.truth,
-                &unscented_report,
-            )?;
-            let step = Step {
-                time: record.time * TIME_STEP,
-                truth: record.truth.fixed_rows::<2>(0).into_owned(),
-                range: (record.truth.fixed_rows::<2>(0) - radar.position).norm(),
-                extended: Scored::new(extended_belief.mean(), &extended_covariance, &record.truth)?,
-                unscented: Scored::new(unscented_belief.mean(), &unscented_covariance, &record.truth)?,
-            };
-            range_table.add(&step, threshold);
-            range_figure.add(&step, threshold);
-            csv.row(&step.row())?;
-            if run == 0 {
-                run_zero.push(step);
-            }
+        let steps = track_target(run, &models, &time_steps, &mut simulator, &mut scores)?;
+        if run == 0 {
+            run_zero = steps;
         }
-        csv.finish()?;
     }
 
-    let extended_summary = extended_metrics.summary("EKF radar");
-    let unscented_summary = unscented_metrics.summary("UKF radar");
+    let extended_summary = scores.extended.summary("EKF radar");
+    let unscented_summary = scores.unscented.summary("UKF radar");
     println!("{}\n{extended_summary}\n{unscented_summary}", Summary::HEADER);
-    print_range_table(&range_table, threshold);
+    print_range_table(&scores.range_table, scores.threshold);
     if options.figure {
         for path in figures(
             &run_zero,
-            &extended_metrics,
-            &unscented_metrics,
-            &range_figure,
+            &scores.extended,
+            &scores.unscented,
+            &scores.range_figure,
             options.runs,
         )? {
             println!("figure: {}", path.display());

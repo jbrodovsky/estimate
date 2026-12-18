@@ -111,6 +111,8 @@ pub struct Pose {
     pub heading: So2<f64>,
 }
 
+// The state's geometry, written once. Every filter moves a pose with ⊞ and compares two poses with
+// ⊟, so no filter and no model below has to know that the heading wraps.
 impl Manifold for Pose {
     type Scalar = f64;
     // Two position components and one heading component.
@@ -153,6 +155,7 @@ impl Manifold for Pose {
 /// let reading = Odometry { speed: 5.0, turn_rate: -0.2 };
 /// assert!(reading.turn_rate < 0.0);
 /// ```
+// --8<-- [start:odometry]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Odometry {
     /// The measured forward speed $\tilde v$, in m/s.
@@ -160,6 +163,7 @@ pub struct Odometry {
     /// The measured yaw rate $\tilde\omega$, in rad/s, anticlockwise positive.
     pub turn_rate: f64,
 }
+// --8<-- [end:odometry]
 
 /// The unicycle process: a pose driven by odometry over a fixed step $\Delta t$.
 ///
@@ -197,6 +201,7 @@ pub struct Odometry {
 /// let moved = unicycle.transition(&north, &Odometry { speed: 10.0, turn_rate: 0.0 });
 /// assert!((moved.position - Vector2::new(0.0, 1.0)).norm() < 1e-12);
 /// ```
+// --8<-- [start:unicycle_struct]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Unicycle {
     /// The odometry step $\Delta t$, in seconds.
@@ -208,6 +213,7 @@ pub struct Unicycle {
     /// The additive slip noise $Q_0$ per step, in the tangent space.
     pub slip: Matrix3<f64>,
 }
+// --8<-- [end:unicycle_struct]
 
 impl Unicycle {
     /// The input Jacobian $G = \partial f / \partial u$ at heading $\theta$.
@@ -248,10 +254,15 @@ impl Unicycle {
 }
 
 // --8<-- [start:unicycle]
+// Layer 1, what the model is: a process on a `Pose`, driven by one odometry reading per step.
+// Every capability below inherits these two types.
 impl ProcessModel<Pose> for Unicycle {
     type Input = Odometry;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: the mean f(x, ũ) and the covariance Q.
+// The EKF and the UKF call both in `predict`. The particle filter draws its samples from them
+// too, through the library's blanket `SampleProcess` for every `GaussianProcess`.
 impl GaussianProcess<Pose> for Unicycle {
     /// $f(x, \tilde u) = (p + \tilde v \Delta t (\cos\theta, \sin\theta),\ \theta \boxplus \tilde\omega \Delta t)$.
     fn transition(&self, state: &Pose, odometry: &Odometry) -> Pose {
@@ -273,6 +284,8 @@ impl GaussianProcess<Pose> for Unicycle {
     }
 }
 
+// Layer 2, what the EKF also needs: the Jacobian F, in tangent coordinates. Only the EKF's
+// `predict` calls it. Leaving the impl empty would compute F by central differences.
 impl LinearizeProcess<Pose> for Unicycle {
     /// The analytic $F$: only the heading moves the position.
     fn transition_jacobian(&self, state: &Pose, odometry: &Odometry) -> Result<Matrix3<f64>, FilterError> {
@@ -310,16 +323,20 @@ impl LinearizeProcess<Pose> for Unicycle {
 /// let pose = Pose { position: Vector2::new(3.0, 4.0), heading: So2::identity() };
 /// assert_eq!(Gnss { deviation: 2.0 }.observe(&pose), Vector2::new(3.0, 4.0));
 /// ```
+// --8<-- [start:gnss]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gnss {
     /// The noise $\sigma_g$ on each axis, in metres.
     pub deviation: f64,
 }
 
+// Layer 1, what the model is: a sensor on a `Pose` whose reading is a position in the plane.
 impl MeasurementModel<Pose> for Gnss {
     type Z = Vector2<f64>;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: the expected reading h(x) and its
+// covariance R. The EKF and the UKF call both in `update`.
 impl GaussianMeasurement<Pose> for Gnss {
     /// $h(x) = p$.
     fn observe(&self, state: &Pose) -> Vector2<f64> {
@@ -332,12 +349,14 @@ impl GaussianMeasurement<Pose> for Gnss {
     }
 }
 
+// Layer 2, what the EKF also needs: the Jacobian H. A fix reads the position and not the heading.
 impl LinearizeMeasurement<Pose> for Gnss {
     /// $H = [I_2 \quad 0]$.
     fn observation_jacobian(&self, _state: &Pose) -> Result<Matrix2x3<f64>, FilterError> {
         Ok(Matrix2x3::new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
     }
 }
+// --8<-- [end:gnss]
 
 /// A compass: $z = \theta \boxplus v \in SO(2)$, with $v \sim \mathcal{N}(0, \sigma_c^2)$.
 ///
@@ -362,16 +381,20 @@ impl LinearizeMeasurement<Pose> for Gnss {
 /// let innovation = So2::from_degrees(-179.0).boxminus(&predicted);
 /// assert!((innovation.x.to_degrees() - 2.0).abs() < 1e-9);
 /// ```
+// --8<-- [start:compass]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Compass {
     /// The noise $\sigma_c$, in radians.
     pub deviation: f64,
 }
 
+// Layer 1, what the model is: a sensor on a `Pose` whose reading is an angle. Declaring the
+// reading as `So2`, not `f64`, is what makes the filter's innovation z ⊟ h(x) wrap.
 impl MeasurementModel<Pose> for Compass {
     type Z = So2<f64>;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: h(x) and R, called in `update`.
 impl GaussianMeasurement<Pose> for Compass {
     /// $h(x) = \theta$.
     fn observe(&self, state: &Pose) -> So2<f64> {
@@ -384,12 +407,14 @@ impl GaussianMeasurement<Pose> for Compass {
     }
 }
 
+// Layer 2, what the EKF also needs: the Jacobian H. A compass reads the heading and nothing else.
 impl LinearizeMeasurement<Pose> for Compass {
     /// $H = [0 \quad 0 \quad 1]$.
     fn observation_jacobian(&self, _state: &Pose) -> Result<Matrix1x3<f64>, FilterError> {
         Ok(Matrix1x3::new(0.0, 0.0, 1.0))
     }
 }
+// --8<-- [end:compass]
 
 /// The commanded drive of the v0.1 scenario: a steady speed, weaving about due west.
 ///
@@ -512,6 +537,7 @@ impl Weave {
 /// let innovation = measured.boxminus(&predicted);
 /// assert!((innovation.x - 0.5).abs() < 1e-12 && (innovation.y.to_degrees() - 2.0).abs() < 1e-9);
 /// ```
+// --8<-- [start:range_bearing]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RangeBearing {
     /// The range $r$, in metres.
@@ -520,6 +546,8 @@ pub struct RangeBearing {
     pub bearing: So2<f64>,
 }
 
+// A measurement type needs ⊞ and ⊟ as a state does: the filter takes the innovation as
+// z ⊟ h(x), and the UKF averages predicted readings with them.
 impl Manifold for RangeBearing {
     type Scalar = f64;
     // One range component and one bearing component.
@@ -547,6 +575,7 @@ impl Manifold for RangeBearing {
         Some(Matrix2::identity())
     }
 }
+// --8<-- [end:range_bearing]
 
 // --8<-- [start:landmark]
 /// The range and bearing to a known landmark $m$, with a known correspondence.
@@ -588,10 +617,12 @@ pub struct Landmark {
     pub bearing_deviation: f64,
 }
 
+// Layer 1, what the model is: a sensor on a `Pose` whose reading is a range and a bearing.
 impl MeasurementModel<Pose> for Landmark {
     type Z = RangeBearing;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: h(x) and R. This is all the UKF calls.
 impl GaussianMeasurement<Pose> for Landmark {
     /// $h(x) = (\lVert \Delta \rVert,\ \operatorname{atan2}(\Delta_y, \Delta_x) \boxminus \theta)$.
     fn observe(&self, state: &Pose) -> RangeBearing {
@@ -609,6 +640,8 @@ impl GaussianMeasurement<Pose> for Landmark {
     }
 }
 
+// Layer 2, what the EKF also needs. The impl is empty, so `observation_jacobian` is the trait's
+// default.
 /// $H$ by central differences through $\boxplus$ and $\boxminus$, for the EKF.
 impl LinearizeMeasurement<Pose> for Landmark {}
 // --8<-- [end:landmark]
@@ -922,6 +955,7 @@ pub struct RangeFinder<const BEAMS: usize> {
     /// The probability $w_{\mathrm{hit}} \in (0, 1]$ that a reading is a hit, not clutter.
     pub hit_weight: f64,
 }
+// --8<-- [end:range_finder]
 
 impl<const BEAMS: usize> RangeFinder<BEAMS> {
     /// `BEAMS` beam angles evenly spaced around the vehicle, the first straight ahead.
@@ -1025,10 +1059,15 @@ impl<const BEAMS: usize> RangeFinder<BEAMS> {
     }
 }
 
+// --8<-- [start:range_finder_likelihood]
+// Layer 1, what the model is: a sensor on a `Pose` whose reading is one range per beam.
 impl<const BEAMS: usize> MeasurementModel<Pose> for RangeFinder<BEAMS> {
     type Z = SVector<f64, BEAMS>;
 }
 
+// Layer 2, the only capability this model has: the number log p(z | x). The particle filter
+// calls it once per particle in `update`. There is no `GaussianMeasurement` impl, because the
+// clutter term leaves no R to return, so handing this model to an EKF or a UKF does not compile.
 impl<const BEAMS: usize> Likelihood<Pose> for RangeFinder<BEAMS> {
     type Scalar = f64;
 
@@ -1053,7 +1092,7 @@ impl<const BEAMS: usize> Likelihood<Pose> for RangeFinder<BEAMS> {
         }
     }
 }
-// --8<-- [end:range_finder]
+// --8<-- [end:range_finder_likelihood]
 
 /// $\log(e^a + e^b)$, without overflow, and $-\infty$ when both are.
 fn log_sum_exp(first: f64, second: f64) -> f64 {
@@ -1882,10 +1921,14 @@ impl<'grid> GridMotion<'grid> {
 }
 
 // --8<-- [start:grid_motion_density]
+// Layer 1, what the model is: a process on a cell index. The odometry reading was used to build
+// the stencils, so nothing is left to pass in as the input.
 impl ProcessModel<usize> for GridMotion<'_> {
     type Input = ();
 }
 
+// Layer 2, what the histogram filter asks of a process: the number log T(j | i), for a pair of
+// cells. `predict` sums it over the sources of every cell.
 impl TransitionDensity<usize> for GridMotion<'_> {
     type Scalar = f64;
 
@@ -1914,6 +1957,8 @@ impl TransitionDensity<usize> for GridMotion<'_> {
     }
 }
 
+// Not a model capability but a hint to the histogram filter: which sources can reach a cell at
+// all. With it `predict` visits a few dozen pairs per cell, not every pair.
 impl Neighbourhood for GridMotion<'_> {
     /// The cells whose stencil reaches `cell`; none for a cell inside an obstacle.
     fn sources(&self, cell: usize, _cell_count: usize, _input: &()) -> impl Iterator<Item = usize> {
@@ -2088,11 +2133,14 @@ impl<const BEAMS: usize> GridRangeFinder<BEAMS> {
     }
 }
 
+// --8<-- [start:grid_range_finder_likelihood]
+// Layer 1, what the model is: a sensor on a cell index, with the range finder's reading.
 impl<const BEAMS: usize> MeasurementModel<usize> for GridRangeFinder<BEAMS> {
     type Z = SVector<f64, BEAMS>;
 }
 
-// --8<-- [start:grid_range_finder_likelihood]
+// Layer 2, what the histogram filter asks of a sensor: the number log p(z | j), for one cell.
+// `update` calls it at every cell.
 impl<const BEAMS: usize> Likelihood<usize> for GridRangeFinder<BEAMS> {
     type Scalar = f64;
 

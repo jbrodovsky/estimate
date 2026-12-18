@@ -9,6 +9,55 @@
 //! truth gets $\mathcal{N}(0, qI)$ per cycle and the filters know $q$. See
 //! `docs/examples/lorenz96.md`.
 //!
+//! # The models
+//!
+//! The models are defined in `estimate-examples/src/lorenz96.rs`, where each `impl` block is the
+//! code you would write for a model of your own:
+//!
+//! | Model | What it is | Traits it implements |
+//! |---|---|---|
+//! | `Lorenz96` | the flow map $f = \Phi_{\Delta t}$ and $Q = qI$ | `ProcessModel` (no input), `GaussianProcess` (`transition`, `process_noise`), `LinearizeProcess` (empty: $F$ by finite differences) |
+//! | `TangentLinear` | the same process, with an analytic $F$ | `ProcessModel`, `GaussianProcess` (both passed through), `LinearizeProcess` (`transition_jacobian`) |
+//! | `EveryOther` | $z = H x + v$, every other variable | `MeasurementModel` (`Z = DVector<f64>`), `GaussianMeasurement` (`observe`, `measurement_noise`), `LinearizeMeasurement` (`observation_jacobian`) |
+//!
+//! The state and the measurement are plain vectors, so there is no manifold to write: $\boxplus$
+//! and $\boxminus$ are $+$ and $-$.
+//!
+//! # Dynamic dimensions
+//!
+//! This is the suite's example of dynamically sized (`Dyn`) states. `--dimension N` picks $n$ at
+//! run time, so the state is a `DVector<f64>` and every matrix a `DMatrix<f64>`. They are
+//! heap-allocated and need the library's `alloc` feature, which the default `std` feature turns
+//! on. Every example outside the Lorenz-96 pair uses fixed dimensions (`Vector4<f64>`,
+//! `Const<N>`), which live on the stack and work without an allocator.
+//!
+//! What changes in the code when the state is dynamic:
+//!
+//! - the trait impls name the dynamic type: `ProcessModel<DVector<f64>>`,
+//!   `MeasurementModel<DVector<f64>>` with `type Z = DVector<f64>`;
+//! - a model sizes what it returns from the state it is given: `process_noise` builds $Q$ from
+//!   `state.len()`;
+//! - the prior is built from run-time sizes, `DMatrix::identity(dimension, dimension)`;
+//! - the filter type is `Ekf<DVector<f64>>` (the library's alias is `EkfDyn`) or
+//!   `Ukf<DVector<f64>>`;
+//! - a wrongly sized vector or matrix is a `FilterError::DimensionMismatch` at run time, not a
+//!   compile error.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `SCENARIOS` | the two experiments: the truth's process and the one the filters assume |
+//! | `setup` | builds the sensor and draws the initial truths |
+//! | `Filters` | the three filters; `Filters::cycle` is one predict and update of each |
+//! | `assimilate` | the predict/update pair on one filter, timed and scored |
+//! | `Metrics` | one filter's scores in one scenario |
+//! | `Experiment` | one scenario over the Monte Carlo runs; `Experiment::run` is one run |
+//! | `scaling`, `time_per_cycle` | the cost sweep over $n$ |
+//! | `main` | runs both scenarios, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run --release -p estimate-examples --example lorenz96`. It prints the
 //! harness summary for each filter and scenario, then time-averaged RMSE over all and over the
 //! unobserved variables, the spread-skill ratio and the time per cycle. It writes one CSV per run
@@ -63,6 +112,10 @@ type Belief = Gaussian<DVector<f64>, Dense<f64, Dyn>>;
 type Sensor = EveryOther;
 
 /// A filter that runs one assimilation cycle with process `P` and the sensor.
+///
+/// The EKF and the UKF are different types, and the two EKFs take different process models. This
+/// trait names what [`assimilate`] needs of any of them: a Gaussian belief on a `DVector`, a
+/// `predict` that accepts `P`, and an `update` that accepts the sensor.
 trait Cycle<P: ProcessModel<DVector<f64>, Input = ()>>:
     Filter<State = DVector<f64>, Belief = Belief> + Predict<P> + Update<Sensor, Report = GaussianReport<f64, Dyn>>
 {
@@ -209,6 +262,75 @@ struct Snapshot {
     ukf: f64,
 }
 
+/// The three filters that assimilate one run.
+struct Filters {
+    /// The EKF whose process model leaves $F$ to the library's finite differences.
+    ekf: Ekf<DVector<f64>>,
+    /// The EKF whose process model supplies $F$ from the tangent-linear model.
+    ekf_tangent_linear: Ekf<DVector<f64>>,
+    /// The UKF, which needs no $F$.
+    ukf: Ukf<DVector<f64>>,
+}
+
+// --8<-- [start:filters]
+impl Filters {
+    /// Starts all three filters from the same prior, $\mathcal{N}(\bar x_0, I)$.
+    ///
+    /// The dimension is read from the mean at run time: nothing here fixes $n$.
+    fn new(mean: DVector<f64>) -> Result<Self, FilterError> {
+        let dimension = mean.len();
+        let prior = Dense::new(DMatrix::identity(dimension, dimension))?;
+        Ok(Self {
+            ekf: Ekf::new(mean.clone(), prior.clone())?,
+            ekf_tangent_linear: Ekf::new(mean.clone(), prior.clone())?,
+            ukf: Ukf::new(mean, prior)?,
+        })
+    }
+
+    /// One assimilation cycle of every filter on the same measurement.
+    ///
+    /// The two EKFs are the same type. They differ only in the process model they are handed:
+    /// `Lorenz96`, whose Jacobian is the default, or `TangentLinear`, which overrides it.
+    fn cycle(
+        &mut self,
+        process: &Lorenz96,
+        sensor: Sensor,
+        (truth, measurement): (&DVector<f64>, &DVector<f64>),
+        scored_step: Option<usize>,
+        metrics: &mut [Metrics; 3],
+    ) -> Result<(), FilterError> {
+        let [ekf_metrics, tangent_linear_metrics, ukf_metrics] = metrics;
+        assimilate(
+            &mut self.ekf,
+            process,
+            sensor,
+            measurement,
+            truth,
+            scored_step,
+            ekf_metrics,
+        )?;
+        assimilate(
+            &mut self.ekf_tangent_linear,
+            &TangentLinear(*process),
+            sensor,
+            measurement,
+            truth,
+            scored_step,
+            tangent_linear_metrics,
+        )?;
+        assimilate(
+            &mut self.ukf,
+            process,
+            sensor,
+            measurement,
+            truth,
+            scored_step,
+            ukf_metrics,
+        )
+    }
+}
+// --8<-- [end:filters]
+
 /// Runs the cycle on one filter, timed into its metrics, and records it once burn-in is over.
 fn assimilate<P, F>(
     filter: &mut F,
@@ -224,6 +346,10 @@ where
     F: Cycle<P>,
 {
     // --8<-- [start:cycle]
+    // Forecast: carry the belief over one observation interval. Both filters call `transition`
+    // and `process_noise`; the EKF also calls `transition_jacobian`.
+    // Analysis: fuse the measurement. Both call `observe` and `measurement_noise`; the EKF also
+    // calls `observation_jacobian`.
     let report = metrics.harness.time(|| {
         filter.predict(process, &())?;
         filter.update(&sensor, measurement)
@@ -233,6 +359,82 @@ where
         metrics.record(step, filter.belief(), truth, &report)?;
     }
     Ok(())
+}
+
+/// One cycle of one run, as the CSV and the figure need it.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    /// Model time.
+    time: f64,
+    /// The true value of `FIGURE_VARIABLE`.
+    truth: f64,
+    /// Each filter's estimate of it and its standard deviation, in `FILTER_NAMES` order.
+    variable: [(f64, f64); 3],
+    /// Each filter's per-variable RMSE over the whole state.
+    rmse: [f64; 3],
+}
+
+impl Row {
+    /// Reads the row off the filters' posteriors.
+    fn new(time: f64, truth: &DVector<f64>, filters: &Filters) -> Self {
+        let per_variable_rmse = |belief: &Belief| {
+            ((truth - belief.mean()).norm_squared() / f64::from(u32::try_from(truth.len()).unwrap_or(u32::MAX))).sqrt()
+        };
+        let variable = |belief: &Belief| {
+            let value = belief.mean().get(FIGURE_VARIABLE).copied().unwrap_or(f64::NAN);
+            let variance = belief
+                .covariance()
+                .dense()
+                .get((FIGURE_VARIABLE, FIGURE_VARIABLE))
+                .copied()
+                .unwrap_or(f64::NAN);
+            (value, variance.sqrt())
+        };
+        let beliefs = [
+            filters.ekf.belief(),
+            filters.ekf_tangent_linear.belief(),
+            filters.ukf.belief(),
+        ];
+        Self {
+            time,
+            truth: truth.get(FIGURE_VARIABLE).copied().unwrap_or(f64::NAN),
+            variable: beliefs.map(variable),
+            rmse: beliefs.map(per_variable_rmse),
+        }
+    }
+
+    /// The CSV row, in `COLUMNS` order.
+    const fn values(&self) -> [f64; 10] {
+        let [
+            (ekf_value, ekf_deviation),
+            (tangent_linear_value, _),
+            (ukf_value, ukf_deviation),
+        ] = self.variable;
+        let [ekf_rmse, tangent_linear_rmse, ukf_rmse] = self.rmse;
+        [
+            self.time,
+            self.truth,
+            ekf_value,
+            ekf_deviation,
+            tangent_linear_value,
+            ukf_value,
+            ukf_deviation,
+            ekf_rmse,
+            tangent_linear_rmse,
+            ukf_rmse,
+        ]
+    }
+
+    /// The part of the row the figure draws.
+    const fn snapshot(&self) -> Snapshot {
+        let [ekf, _, (ukf, _)] = self.variable;
+        Snapshot {
+            time: self.time,
+            truth: self.truth,
+            ekf,
+            ukf,
+        }
+    }
 }
 
 /// Everything the Monte Carlo runs of one scenario share.
@@ -255,6 +457,39 @@ struct Experiment {
 }
 
 impl Experiment {
+    /// One scenario, ready to run: empty scores and its own random stream.
+    fn new(scenario: Scenario, sensor: Sensor, climatology: &Climatology, options: &Options) -> Self {
+        let burn_in = options.steps / BURN_IN_DIVISOR;
+        let scored = options.steps.saturating_sub(burn_in);
+        Self {
+            scenario,
+            sensor,
+            climatology: climatology.clone(),
+            steps: (options.steps, burn_in),
+            // Both scenarios use the same stream, so they see the same priors.
+            simulator: Simulator::new(options.seed.wrapping_add(1)),
+            metrics: [
+                Metrics::new(options.runs, scored),
+                Metrics::new(options.runs, scored),
+                Metrics::new(options.runs, scored),
+            ],
+            run_zero: Vec::new(),
+        }
+    }
+
+    /// Moves the truth over one observation interval.
+    ///
+    /// With model error the truth takes the flow map plus a draw of $\mathcal{N}(0, qI)$. In the
+    /// perfect-model twin it takes the flow map alone, and no random number is drawn.
+    fn advance_truth(&mut self, truth: &DVector<f64>) -> Result<DVector<f64>, FilterError> {
+        let truth_model = self.scenario.truth;
+        if truth_model.model_error > 0.0 {
+            self.simulator.advance(&truth_model, truth, &())
+        } else {
+            Ok(truth_model.flow(truth))
+        }
+    }
+
     /// Simulates one run and assimilates it with every filter.
     fn run(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
         let Scenario {
@@ -264,98 +499,39 @@ impl Experiment {
             ..
         } = self.scenario;
         let index = usize::try_from(run)?;
+        // Each run starts from its own state on the attractor.
         let mut truth = self
             .climatology
             .starts
             .get(index)
             .cloned()
             .ok_or("fewer initial truths than runs")?;
-        let dimension = truth.len();
-        // --8<-- [start:filters]
-        // The prior: the truth plus N(0, I), and the filters are told so.
-        let mean = &truth + DVector::from_fn(dimension, |_, _| self.simulator.standard_normal());
-        let prior = Dense::new(DMatrix::identity(dimension, dimension))?;
-        let mut ekf = Ekf::new(mean.clone(), prior.clone())?;
-        let mut ekf_tangent_linear = Ekf::new(mean.clone(), prior.clone())?;
-        let mut ukf = Ukf::new(mean, prior)?;
-        // --8<-- [end:filters]
+        // The prior mean: the truth plus N(0, I), and the filters are told so (P₀ = I).
+        let mean = &truth + DVector::from_fn(truth.len(), |_, _| self.simulator.standard_normal());
+        let mut filters = Filters::new(mean)?;
         let file = format!("{}-run-{run}.csv", name.replace(' ', "-"));
         let mut csv = Csv::create("lorenz96", &file, &COLUMNS)?;
         let (steps, burn_in) = self.steps;
-        let [ekf_metrics, tangent_linear_metrics, ukf_metrics] = &mut self.metrics;
         for step in 0..steps {
-            truth = if truth_model.model_error > 0.0 {
-                self.simulator.advance(&truth_model, &truth, &())?
-            } else {
-                truth_model.flow(&truth)
-            };
+            // 1. The truth moves, and the sensor reads it.
+            truth = self.advance_truth(&truth)?;
             let measurement = self.simulator.measure(&self.sensor, &truth)?;
+            // 2. Every filter forecasts over the interval and takes the measurement. The first
+            //    cycles are burn-in: the filters run, but are not scored.
             let scored_step = step.checked_sub(burn_in).map(usize::try_from).transpose()?;
-            assimilate(
-                &mut ekf,
+            filters.cycle(
                 &filter_model,
                 self.sensor,
-                &measurement,
-                &truth,
+                (&truth, &measurement),
                 scored_step,
-                ekf_metrics,
+                &mut self.metrics,
             )?;
-            assimilate(
-                &mut ekf_tangent_linear,
-                &TangentLinear(filter_model),
-                self.sensor,
-                &measurement,
-                &truth,
-                scored_step,
-                tangent_linear_metrics,
-            )?;
-            assimilate(
-                &mut ukf,
-                &filter_model,
-                self.sensor,
-                &measurement,
-                &truth,
-                scored_step,
-                ukf_metrics,
-            )?;
-
+            // 3. Record the cycle.
             let time = f64::from(step.saturating_add(1)) * truth_model.observation_interval();
-            let per_variable_rmse = |belief: &Belief| {
-                ((&truth - belief.mean()).norm_squared() / f64::from(u32::try_from(dimension).unwrap_or(u32::MAX)))
-                    .sqrt()
-            };
-            let variable = |belief: &Belief| {
-                let value = belief.mean().get(FIGURE_VARIABLE).copied().unwrap_or(f64::NAN);
-                let variance = belief
-                    .covariance()
-                    .dense()
-                    .get((FIGURE_VARIABLE, FIGURE_VARIABLE))
-                    .copied()
-                    .unwrap_or(f64::NAN);
-                (value, variance.sqrt())
-            };
-            let true_value = truth.get(FIGURE_VARIABLE).copied().unwrap_or(f64::NAN);
-            let (ekf_value, ekf_deviation) = variable(ekf.belief());
-            let (ukf_value, ukf_deviation) = variable(ukf.belief());
-            csv.row(&[
-                time,
-                true_value,
-                ekf_value,
-                ekf_deviation,
-                variable(ekf_tangent_linear.belief()).0,
-                ukf_value,
-                ukf_deviation,
-                per_variable_rmse(ekf.belief()),
-                per_variable_rmse(ekf_tangent_linear.belief()),
-                per_variable_rmse(ukf.belief()),
-            ])?;
+            let row = Row::new(time, &truth, &filters);
+            csv.row(&row.values())?;
             if run == 0 {
-                self.run_zero.push(Snapshot {
-                    time,
-                    truth: true_value,
-                    ekf: (ekf_value, ekf_deviation),
-                    ukf: ukf_value,
-                });
+                self.run_zero.push(row.snapshot());
             }
         }
         csv.finish()?;
@@ -409,6 +585,21 @@ const COLUMNS: [&str; 10] = [
     "ukf_rmse",
 ];
 
+// --8<-- [start:setup]
+/// Builds the sensor, and draws one initial truth per run from a long free run of the model.
+///
+/// `EveryOther` is a struct with hand-written trait impls, in `estimate_examples::lorenz96`. The
+/// process models are the constants in `SCENARIOS`.
+fn setup(options: &Options, dimension: usize) -> Result<(Sensor, Climatology), FilterError> {
+    let sensor = EveryOther {
+        deviation: OBSERVATION_DEVIATION,
+    };
+    let mut simulator = Simulator::new(options.seed);
+    let climatology = Climatology::new(&Lorenz96::standard(0.0), dimension, options.runs, &mut simulator)?;
+    Ok((sensor, climatology))
+}
+// --8<-- [end:setup]
+
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments = Arguments::from_env(Options {
         seed: 35,
@@ -418,14 +609,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     let Arguments { options, dimension, .. } = arguments;
     let burn_in = options.steps / BURN_IN_DIVISOR;
-    let scored = options.steps.saturating_sub(burn_in);
-    // --8<-- [start:setup]
-    let sensor = EveryOther {
-        deviation: OBSERVATION_DEVIATION,
-    };
-    let mut simulator = Simulator::new(options.seed);
-    let climatology = Climatology::new(&Lorenz96::standard(0.0), dimension, options.runs, &mut simulator)?;
-    // --8<-- [end:setup]
+    let (sensor, climatology) = setup(&options, dimension)?;
     println!(
         "Lorenz-96, n = {dimension}, {} of them observed with σ_o = {OBSERVATION_DEVIATION}; {} runs of {} cycles, \
          the first {burn_in} not scored; climatological spread {:.2}",
@@ -437,19 +621,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!();
     let mut experiments = Vec::new();
     for scenario in SCENARIOS {
-        let mut experiment = Experiment {
-            scenario,
-            sensor,
-            climatology: climatology.clone(),
-            steps: (options.steps, burn_in),
-            simulator: Simulator::new(options.seed.wrapping_add(1)),
-            metrics: [
-                Metrics::new(options.runs, scored),
-                Metrics::new(options.runs, scored),
-                Metrics::new(options.runs, scored),
-            ],
-            run_zero: Vec::new(),
-        };
+        let mut experiment = Experiment::new(scenario, sensor, &climatology, &options);
         for run in 0..options.runs {
             experiment.run(run)?;
         }
@@ -511,21 +683,33 @@ fn scaling(seed: u64) -> Result<Vec<ScalingRow>, Box<dyn Error>> {
         let mut simulator = Simulator::new(seed);
         let climatology = Climatology::new(&twin.truth, dimension, 1, &mut simulator)?;
         let truth = climatology.starts.first().cloned().ok_or("no initial truth")?;
-        let prior = Dense::new(DMatrix::identity(dimension, dimension))?;
-        let mut ekf = Ekf::new(truth.clone(), prior.clone())?;
-        let mut ekf_tangent_linear = Ekf::new(truth.clone(), prior.clone())?;
-        let mut ukf = Ukf::new(truth.clone(), prior)?;
+        // Timing only: the filters start at the truth, and nothing is scored.
+        let mut filters = Filters::new(truth.clone())?;
         let times = [
-            time_per_cycle(&mut ekf, &twin.filter, sensor, &twin.truth, &truth, &mut simulator)?,
             time_per_cycle(
-                &mut ekf_tangent_linear,
+                &mut filters.ekf,
+                &twin.filter,
+                sensor,
+                &twin.truth,
+                &truth,
+                &mut simulator,
+            )?,
+            time_per_cycle(
+                &mut filters.ekf_tangent_linear,
                 &TangentLinear(twin.filter),
                 sensor,
                 &twin.truth,
                 &truth,
                 &mut simulator,
             )?,
-            time_per_cycle(&mut ukf, &twin.filter, sensor, &twin.truth, &truth, &mut simulator)?,
+            time_per_cycle(
+                &mut filters.ukf,
+                &twin.filter,
+                sensor,
+                &twin.truth,
+                &truth,
+                &mut simulator,
+            )?,
         ];
         let [fd, tlm, unscented] = times;
         println!("{dimension:5} {fd:11.1} {tlm:11.1} {unscented:11.1}");

@@ -53,6 +53,72 @@ and CI runs it on every pull request.
 cargo run -p estimate-examples --example random_walk -- --figure
 ```
 
+### The models
+
+!!! note "Fixed size only"
+    The random walk has one state and uses the fixed-size `Vector1<f64>`, the default throughout
+    the examples. See [Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-
+    dimensions) for when a dynamic state is the right choice.
+
+A model is a struct holding its parameters, a base trait that names its types, and one capability
+trait per thing a filter may ask of it. [Models](../concepts/models.md) explains the two layers.
+The process is written out in full, since this file is the template. `ProcessModel` names the
+input, which here is `()` because nothing drives the walk. `GaussianProcess` is the model itself:
+`transition` is $f(x) = x$ and `process_noise` is $Q = 0.1$. `LinearizeProcess` is the Jacobian
+$F = 1$, which the Kalman filter uses to move its covariance:
+
+```rust
+--8<-- "estimate-examples/examples/random_walk.rs:random_walk"
+```
+
+`transition` returns the noise-free prediction. The model never adds the noise: it describes it
+with $Q$, and each caller decides what to do with that. The filter adds $Q$ to its covariance,
+and the simulator draws $w_k$ from it.
+
+The sensor is linear with fixed matrices, so it needs no impls of its own. `LinearMeasurement`
+implements `MeasurementModel`, `GaussianMeasurement` ($h(x) = Hx$ as `observe`, $R$ as
+`measurement_noise`) and `LinearizeMeasurement` ($H$) from the two matrices:
+
+```rust
+--8<-- "estimate-examples/examples/random_walk.rs:position_sensor"
+```
+
+The example builds both once, from the constants at the top of the file:
+
+```rust
+--8<-- "estimate-examples/examples/random_walk.rs:models"
+```
+
+### The filter
+
+The Kalman filter keeps a Gaussian belief, a mean $\hat x$ and a covariance $P$, and alternates
+two steps:
+
+$$
+\begin{aligned}
+\text{predict:}\quad & \hat x^- = f(\hat x, u), \qquad P^- = F P F^\top + Q \\
+\text{update:}\quad & y = z \boxminus h(\hat x^-), \qquad S = H P^- H^\top + R, \qquad K = P^- H^\top S^{-1} \\
+& \hat x = \hat x^- \boxplus K y, \qquad P = (I - K H) P^- (I - K H)^\top + K R K^\top
+\end{aligned}
+$$
+
+`predict` takes the process model and its input, and `update` takes the measurement model and a
+reading. Every quantity in the equations comes from a model method. The harness times the two
+calls together:
+
+```rust
+--8<-- "estimate-examples/examples/random_walk.rs:step"
+```
+
+One Monte Carlo run simulates a truth from the same two models, runs the filter over it, and
+scores each posterior against the truth:
+
+```rust
+--8<-- "estimate-examples/examples/random_walk.rs:run"
+```
+
+### Results
+
 With the defaults (seed 42, 50 runs, 200 steps):
 
 ```text
@@ -68,14 +134,31 @@ The runtime column is a debug build on a CI-class machine; use `--release` for r
 
 ## Writing an example
 
-1. Add `estimate-examples/examples/<name>.rs`. It runs with
-   `cargo run -p estimate-examples --example <name>`.
-2. Read `Options::from_env` with the example's defaults, build the models, and call
-   `Simulator::simulate` once per run.
-3. Wrap each `predict` and `update` in `MonteCarlo::time`, then `record` the posterior and the
-   update's report.
-4. Print `Summary::HEADER` and the summary, and write a `Csv` per run.
-5. When `options.figure` is set, build a `Figure` from run 0 and `save` it, then embed the SVG on
-   the example's page.
+`estimate-examples/examples/random_walk.rs` is the template. Its header lists the models and the
+functions of the file in two tables, and every example follows the same layout:
 
-`estimate-examples/examples/random_walk.rs` is the template.
+1. Add `estimate-examples/examples/<name>.rs`. It runs with
+   `cargo run -p estimate-examples --example <name>`. Start the file with a `//!` header that
+   says what the example shows, lists the models and the traits each implements ("The models"),
+   and lists the file's functions ("How this file is laid out").
+2. Define the models. For each one, write a struct holding its parameters, implement the base
+   trait (`ProcessModel<X>` with `type Input`, or `MeasurementModel<X>` with `type Z`), and add
+   the capability traits its filters need, as `RandomWalk` does.
+   [Which traits do I write?](../concepts/models.md#which-traits-do-i-write) has the table. A
+   model with fixed matrices uses `LinearProcess` or `LinearMeasurement` instead. Models shared
+   by several examples go in a module of the `estimate-examples` crate, such as
+   `estimate_examples::tracking`.
+3. Build the models once, in a `models` function, from the scenario's named constants.
+4. Write one filter step as its own function: `predict`, then `update`, wrapped in
+   `MonteCarlo::time`.
+5. Write one Monte Carlo run as its own function: call `Simulator::simulate`, start the filter
+   from its prior, and for each step call the filter step, `record` the posterior and the
+   update's report, and write a `Csv` row.
+6. Keep `main` short: read `Options::from_env` with the example's defaults, loop over the runs,
+   print `Summary::HEADER` and the summary, and finish with a `check` that fails the example if
+   the result is out of bounds.
+7. When `options.figure` is set, build a `Figure` from run 0 and `save` it, then embed the SVG on
+   the example's page.
+8. Mark the model code and the filter step with `// --8<-- [start:name]` and
+   `// --8<-- [end:name]`, and include them in the example's page with `--8<-- "path:name"`, so
+   the page shows the code that runs.

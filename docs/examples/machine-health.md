@@ -4,6 +4,12 @@ Infer the hidden condition of a machine from vibration readings, and decide when
 maintenance. The first version has a purely discrete state, filtered exactly. The second adds a
 continuous trend whose dynamics switch with the hidden condition, the setting the RBPF is built for.
 
+The page assumes you know Bayes' rule and the Kalman filter. It does not assume hidden Markov
+models, the histogram filter or the Rao-Blackwellized particle filter (RBPF); each is recapped
+where it is first used. The sections below give the two models as equations, and [Code](#code)
+then shows how each equation is written as a model. This is the example to read for a model that
+has no Gaussian description at all.
+
 Issues: [#36](https://github.com/jbrodovsky/estimate/issues/36) (histogram),
 [#40](https://github.com/jbrodovsky/estimate/issues/40) (RBPF)
 
@@ -44,6 +50,13 @@ $$
 The levels overlap, so a single reading is ambiguous and evidence has to accumulate over time.
 
 ### Filter
+
+A state that takes one of finitely many values, moves by a transition matrix, and is seen only
+through noisy readings is a hidden Markov model (HMM). This model is one. For an HMM the Bayes
+recursion needs no approximation. The belief is one probability per value. The predict step's
+integral over the previous state becomes a sum, and the update multiplies each probability by the
+likelihood of the reading and normalizes. The histogram filter is that recursion for a finite set
+of cells, here the three modes. (The HMM literature calls it the forward algorithm.)
 
 The histogram filter is exact here: the belief is a vector of three probabilities $\alpha_k$:
 
@@ -107,8 +120,19 @@ $$
 ### Filter
 
 This is a jump Markov linear system. The exact posterior is a mixture of $3^k$ Gaussians, one per
-mode history, so it has to be approximated. The RBPF samples mode histories and runs one KF per
-particle on $\xi$:
+mode history, so it has to be approximated.
+
+A particle filter approximates a belief by $N$ weighted samples of the state, the particles. Each
+step it moves every particle by a random draw from the process model, multiplies its weight by
+the likelihood of the reading, and resamples when a few particles hold most of the weight. It
+handles any model, but it needs many particles for every dimension it samples.
+Rao-Blackwellization samples only the part of the state that has to be sampled. Here that is the
+mode. Given a whole mode history, the trend is an ordinary linear-Gaussian system, and a Kalman
+filter gives its distribution exactly. So each particle carries a mode and a Kalman filter on the
+trend, in place of a sampled trend, and its weight is updated by how well its Kalman filter
+predicted the reading.
+
+The RBPF samples mode histories and runs one KF per particle on $\xi$:
 
 $$
 \begin{aligned}
@@ -174,80 +198,212 @@ calibration error or accuracy is out of bounds, and the RBPF example also if its
 
 ## Code
 
+!!! note "Fixed size only"
+    The hidden state is one of three conditions, held in a fixed-size array of three
+    probabilities, and the trend in the hybrid variant is a `Vector2`. Nothing here has a size
+    chosen at run time, and both filters run without an allocator. See [Fixed and dynamic
+    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
+    the right choice.
+
 The models live in `estimate_examples::machine_health`, shared by both examples:
-`estimate-examples/src/machine_health.rs`.
+`estimate-examples/src/machine_health.rs`. Each model is a struct holding its parameters, a base
+trait that names its types, and one capability trait per thing a filter may ask of it.
+[Models](../concepts/models.md) explains why they are layered that way; this section is the code
+for each.
 
 ### Discrete state (histogram filter)
 
-The transition matrix, one row per current mode:
-
-```rust
---8<-- "estimate-examples/src/machine_health.rs:row"
-```
-
-The model provides only the capability the histogram filter asks for, `TransitionDensity<usize>`,
-as $\log \Pi_{ij}(u)$. `Neighbourhood` keeps its default, every cell, since three cells need no
-stencil:
-
-```rust
---8<-- "estimate-examples/src/machine_health.rs:transition"
-```
-
-The sensor provides `Likelihood<usize>` on the log reading $y_k = \log z_k$:
-
-```rust
---8<-- "estimate-examples/src/machine_health.rs:likelihood"
-```
-
-The example builds the two models from the scenario's values:
-
-```rust
---8<-- "estimate-examples/examples/machine_health.rs:models"
-```
-
-The filter is `HistogramFilter<f64, HistogramArray<f64, 3>>`: three cells of $\log \alpha_k(j)$ in
-a fixed-size array, so it runs without an allocator. It is the same type as
-[grid localization](navigation.md#variant-grid-localization-histogram-filter) uses, with a
-different `TransitionDensity` and `Likelihood` and, there, a `Vec` of grid cells. Each hour it
-predicts with the maintenance input and updates with the reading:
-
-```rust
---8<-- "estimate-examples/examples/machine_health.rs:filter"
-```
+The example is `estimate-examples/examples/machine_health.rs`.
 
 ```sh
 cargo run --release -p estimate-examples --example machine_health -- --figure
 ```
 
+#### A model with no Gaussian description
+
+Most examples in this guide describe a model by a mean and a covariance: $f$ and $Q$ for the
+process, $h$ and $R$ for the sensor. This one cannot. The state is one of three modes. Modes have
+no mean, the difference of two modes is not a vector, and a function of a mode has no derivative.
+So there is nothing correct to return from `transition`, `process_noise` or a Jacobian, and the
+models implement none of `GaussianProcess`, `GaussianMeasurement` or the linearization traits.
+
+What the models do have is their densities, the two terms of the Bayes recursion themselves. The
+transition density $p(m_{k+1} \mid m_k, u_k)$ is an entry of $\Pi$, and the likelihood
+$p(y_k \mid m_k)$ is a Gaussian density in $y$. Those are the capabilities `TransitionDensity`
+and `Likelihood`, and they are all the histogram filter asks for.
+
+This is the case the two layers exist for (see
+[why split it this way](../concepts/models.md#why-split-it-this-way)). The base traits say what
+the model is and put no demands on the state, so a mode index is as good a state as a vector. The
+capability traits say what the model can compute, and a model implements only the ones that are
+true of it. A Gaussian capability does require the state to be a manifold, which `usize` is not.
+Handing these models to a Kalman filter is therefore a compile error, not a wrong answer at run
+time.
+
+| Math | In the code | Called by |
+|---|---|---|
+| The state $m_k$ | `usize`, a cell index: `HEALTHY`, `WORN` or `FAULTY` | |
+| The input $u_k$ | `ProcessModel<usize>`, `type Input = Maintenance` | |
+| $\log \Pi_{ij}(u)$ | `TransitionDensity<usize>`, `log_transition(next, mode, input)` | `HistogramFilter::predict`, once for every pair of cells |
+| The reading $y_k = \log z_k$ | `MeasurementModel<usize>`, `type Z = f64` | |
+| $\log p(y_k \mid m_k)$ | `Likelihood<usize>`, `log_likelihood(mode, reading)` | `HistogramFilter::update`, once for every cell |
+
+Both densities are returned as logarithms, because a product of many small probabilities
+underflows. An impossible transition is $\log 0 = -\infty$.
+
+#### The process model
+
+The input is whether the machine is repaired this hour. An input can be any type; here it is an
+enum:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:maintenance"
+```
+
+The struct holds the three degradation probabilities of
+[the process model above](#process-model):
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:degradation"
+```
+
+The transition matrix $\Pi(u)$ is written one row per current mode, as a `match` on the input and
+the mode:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:row"
+```
+
+The trait impls are short. `ProcessModel<usize>` says the state is a cell index and names the
+input type. `TransitionDensity<usize>` has one method, `log_transition`, which returns
+$\log \Pi_{ij}(u)$ from that matrix. `Neighbourhood` belongs to the histogram filter: it tells
+`predict` which cells to sum over for each destination. The empty impl keeps the default, every
+cell, since three cells need no stencil:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:transition"
+```
+
+There is no `sample` method among the traits. The histogram filter never draws a random number,
+so the model does not need `SampleProcess`. `Degradation` does have an inherent `sample` function,
+which the example's simulator uses to draw the true mode.
+
+#### The measurement model
+
+The sensor holds a mean and a standard deviation of the log reading for each mode.
+`MeasurementModel<usize>` names the measurement type, a plain `f64`: without the Gaussian
+capability the measurement need not be a manifold either. `Likelihood<usize>` has one method,
+`log_likelihood`, which returns $\log \mathcal{N}(y; \mu_m, s_m^2)$ for the given mode:
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:likelihood"
+```
+
+The reading's noise is Gaussian, but that does not make this a `GaussianMeasurement`. That
+capability is for filters that keep a mean state and a covariance, and it requires the state to be
+a manifold so that both exist. A mode index is not one. `Likelihood` asks for less: one number
+for each mode, which is what the histogram filter multiplies its cells by.
+
+#### Building the models
+
+The example builds the two models from the [scenario](#scenario)'s values:
+
+```rust
+--8<-- "estimate-examples/examples/machine_health.rs:models"
+```
+
+#### The filter
+
+The filter is `HistogramFilter<f64, HistogramArray<f64, 3>>`: three cells of $\log \alpha_k(j)$ in
+a fixed-size array, so it runs without an allocator. It is the same type as
+[grid localization](navigation.md#variant-grid-localization-histogram-filter) uses, with a
+different `TransitionDensity` and `Likelihood` and, there, a `Vec` of grid cells. Its two steps
+are the two halves of the recursion in [Filter](#filter):
+
+$$
+\begin{aligned}
+\text{predict:}\quad & \alpha_k^-(j) = \sum_i \Pi_{ij}(u_k)\, \alpha_{k-1}(i) \\
+\text{update:}\quad & \alpha_k(j) \propto p(y_k \mid m_k = j)\, \alpha_k^-(j)
+\end{aligned}
+$$
+
+`predict` takes the process model and the maintenance input, and calls `log_transition` for each
+pair $(i, j)$. `update` takes the measurement model and the reading, calls `log_likelihood` for
+each $j$, and normalizes. Each hour the example makes the two calls and reads the three
+probabilities and the most probable mode back out:
+
+```rust
+--8<-- "estimate-examples/examples/machine_health.rs:filter"
+```
+
 ### Hybrid state (RBPF)
 
-Given the new mode, the trend's step is linear and Gaussian, and a repair resets it to a new
-machine's prior:
+The example is `estimate-examples/examples/machine_health_rbpf.rs`.
+
+```sh
+cargo run --release -p estimate-examples --example machine_health_rbpf -- --figure
+```
+
+The hybrid state has two parts, and neither the Gaussian nor the density capabilities describe
+the pair. The mode still has no mean or covariance. The trend has both, but only once the mode
+is known. The RBPF's own capability traits, `ConditionallyLinearProcess` and
+`ConditionallyLinearMeasurement`, say exactly that: how to draw the sampled part, and what the
+linear-Gaussian model of the other part is given that draw. The base traits are the same two as
+always, now on the pair `(usize, Vector2<f64>)`.
+
+| Math | In the code | Called by |
+|---|---|---|
+| The state $(m_k, \xi_k)$ | `(usize, Vector2<f64>)`: the sampled part $x^n$ and the linear part $x^l$ | |
+| $m_{k+1} \sim \Pi_{m_k \cdot}(u)$ | `ConditionallyLinearProcess`, `nonlinear_step(mode, input, rng)` | `RaoBlackwellizedParticleFilter::predict`, once per particle |
+| $A$, $b(m_{k+1})$, $Q(m_{k+1})$ | `ConditionallyLinearProcess`, `linear_step(previous, next, input)`, returning a `LinearStep` | `predict`, for each particle's Kalman filter |
+| $C$, $r$ | `ConditionallyLinearMeasurement`, `linear_observation(mode)`, returning a `LinearObservation` | `RaoBlackwellizedParticleFilter::update`, for each particle's Kalman filter |
+
+#### The process model
+
+The struct holds the mode dynamics, which is the `Degradation` above, and the trend's parameters
+from [the hybrid process model](#process-model_1):
+
+```rust
+--8<-- "estimate-examples/src/machine_health.rs:switching_trend"
+```
+
+Given the new mode, the trend's step is linear and Gaussian. `LinearStep` holds its three parts:
+`transition` is $A$, `offset` is $b(m)$ and `noise` is $Q(m)$. A repair resets the trend to a new
+machine's prior, which is the same form with $A = 0$:
 
 ```rust
 --8<-- "estimate-examples/src/machine_health.rs:dynamics"
 ```
 
-The model implements `ConditionallyLinearProcess` with a mode index for $x^n$ and a coupling of
-dimension zero (`U0`), since the mode does not depend on the trend. `nonlinear_step` draws the
-next mode from $\Pi$, the prior proposal; `linear_step` hands the RBPF the trend's dynamics into
-that mode:
+`ProcessModel` names the pair as the state. `ConditionallyLinearProcess<usize, f64, U2>` names
+the sampled part, the scalar and the dimension of the linear part, and has three methods.
+`nonlinear_step` draws the next mode from $\Pi$, the prior proposal, with the random number
+generator the filter hands it. `linear_step` returns the trend's dynamics into that mode. `couple`
+and the `Coupling` dimension are for models whose sampled part is driven by the linear part; the
+mode is not, so the coupling has dimension zero (`U0`) and `couple` returns the mode unchanged:
 
 ```rust
 --8<-- "estimate-examples/src/machine_health.rs:trend"
 ```
 
-The sensor is the same for every mode, $y_k = C \xi_k + v_k$:
+#### The measurement model
+
+The sensor is the same for every mode, $y_k = C \xi_k + v_k$. `LinearObservation` holds `offset`,
+the reading when $\xi = 0$, `matrix`, which is $C$, and `noise`, which is $r$:
 
 ```rust
 --8<-- "estimate-examples/src/machine_health.rs:sensor"
 ```
+
+#### Building the models
 
 The example builds both filters' models; the histogram's are the discrete example's, unchanged:
 
 ```rust
 --8<-- "estimate-examples/examples/machine_health_rbpf.rs:models"
 ```
+
+#### The filters
 
 Each particle carries a mode and a `Kf<Vector2<f64>>` over the trend, 200 of them in a fixed-size
 array. A new machine is healthy with the reset prior on its trend:
@@ -256,17 +412,18 @@ array. A new machine is healthy with the reset prior on its trend:
 --8<-- "estimate-examples/examples/machine_health_rbpf.rs:filter"
 ```
 
-Both filters see the same readings and the same maintenance inputs:
+Both filters see the same readings and the same maintenance inputs. The calls are the same
+`predict` and `update` as for every other filter; only the models handed to them differ:
 
 ```rust
 --8<-- "estimate-examples/examples/machine_health_rbpf.rs:step"
 ```
 
 `hybrid_estimate` reads $p(m_k = j)$ as `probability(|mode| *mode == j)`, the summed weight of
-the particles in mode $j$, and the trend's mean and covariance from `linear_mixture`.
+the particles in mode $j$, and the trend's mean and covariance from `linear_mixture`:
 
-```sh
-cargo run --release -p estimate-examples --example machine_health_rbpf -- --figure
+```rust
+--8<-- "estimate-examples/examples/machine_health_rbpf.rs:estimate"
 ```
 
 ## Results

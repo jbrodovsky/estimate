@@ -6,6 +6,33 @@
 //! posterior over the three modes, in a fixed-size array with no allocation, and an alarm goes up
 //! when $p(m_k = \mathrm{F}) > \tau$. See `docs/examples/machine-health.md` for the model.
 //!
+//! # The models
+//!
+//! The state is one of three modes, stored as a cell index. Such a state has no mean, no
+//! covariance and no Jacobian, so neither model has a Gaussian description. Each implements its
+//! base trait and one density capability, and that is all the histogram filter asks for. The
+//! models are defined in `estimate-examples/src/machine_health.rs`, where each `impl` block is
+//! the code you would write for a model of your own:
+//!
+//! | Model | What it is | Traits it implements |
+//! |---|---|---|
+//! | `Degradation` | the mode's transition matrix $\Pi(u)$ | `ProcessModel<usize>` (the input type, `Maintenance`), `TransitionDensity<usize>` (`log_transition`), `Neighbourhood` (the default: every cell) |
+//! | `VibrationLevels` | the reading's density given the mode, $\mathcal{N}(\mu_m, s_m^2)$ | `MeasurementModel<usize>` (the measurement type, `f64`), `Likelihood<usize>` (`log_likelihood`) |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | builds the two models from the constants below |
+//! | `new_filter`, `inspect` | the filter at its prior, and one predict/update step with the belief read out |
+//! | `Scores` | runtime, calibration and the alarm sweep over the runs |
+//! | `simulate` | draws one machine history: modes, repairs and readings |
+//! | `monitor_machine` | one Monte Carlo run: simulate, filter, score, write the CSV |
+//! | `main` | runs every machine, then reports, draws the figures and checks the results |
+//! | `report`, `print_timeline`, `figures`, `check` | the printed tables, run 0's belief around its first fault, the charts, and the pass or fail test |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example machine_health`. It prints the harness
 //! summary (only the runtime applies to a discrete state), the classification accuracy and the
 //! calibration of the mode probabilities, the detection delay against false alarms per 1000 hours
@@ -17,6 +44,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
+use estimate::FilterError;
 use estimate::discrete::{HistogramArray, HistogramFilter};
 use estimate::filter::{Predict, Update};
 use estimate_examples::figure::{Color, Figure};
@@ -55,9 +83,6 @@ const MINIMUM_ACCURACY: f64 = 0.9;
 const WINDOW_HOURS: (f64, f64) = (250.0, 60.0);
 /// Offset between the seeds of the measurement noise and the mode jumps, so they differ.
 const MODE_SEED_OFFSET: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// The filter: three cells of $\log p(m_k = j)$ in a fixed-size array, so no allocator.
-type HealthFilter = HistogramFilter<f64, HistogramArray<f64, MODE_COUNT>>;
 
 /// One hourly inspection of the simulated machine.
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +137,160 @@ impl Step {
     }
 }
 
+/// The models of the scenario: how the mode moves, and what a reading says about it.
+struct Models {
+    /// The mode's transition probabilities $\Pi(u)$: the process model.
+    degradation: Degradation,
+    /// The reading's density given the mode: the measurement model.
+    levels: VibrationLevels,
+}
+
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// Both are defined in `estimate_examples::machine_health`. `Degradation::new` checks that the
+/// probabilities are valid; `VibrationLevels` is a plain struct of means and deviations.
+fn models() -> Result<Models, FilterError> {
+    Ok(Models {
+        degradation: Degradation::new(HEALTHY_TO_WORN, WORN_TO_FAULTY, HEALTHY_TO_FAULTY)?,
+        levels: VibrationLevels {
+            means: LEVEL_MEANS,
+            deviations: [LEVEL_DEVIATION; MODE_COUNT],
+        },
+    })
+}
+// --8<-- [end:models]
+
+/// The filter: three cells of $\log p(m_k = j)$ in a fixed-size array, so no allocator.
+type HealthFilter = HistogramFilter<f64, HistogramArray<f64, MODE_COUNT>>;
+
+/// The filter's posterior after one inspection.
+#[derive(Clone, Copy, Debug)]
+struct Belief {
+    /// $p(m_k = j \mid y_{1:k})$ for each mode.
+    probabilities: [f64; MODE_COUNT],
+    /// The most probable mode.
+    map: usize,
+}
+
+// --8<-- [start:filter]
+/// The filter for a new machine: certainly healthy.
+///
+/// The belief is stored as log-probabilities, one per mode, so certainty is $\log 1 = 0$ for
+/// healthy and $\log 0 = -\infty$ for the other two.
+fn new_filter() -> Result<HealthFilter, FilterError> {
+    HistogramFilter::new([0.0, f64::NEG_INFINITY, f64::NEG_INFINITY])
+}
+
+/// One inspection: predict through the hour, update on the reading, and read out the belief.
+///
+/// `predict` sums over the previous modes, $\sum_i \Pi_{ij}(u)\, p(m_{k-1} = i)$, calling
+/// `Degradation::log_transition` for each pair. `update` multiplies each mode's probability by
+/// the reading's likelihood, calling `VibrationLevels::log_likelihood` for each mode, and
+/// normalizes. The harness times the two calls together.
+fn inspect(
+    filter: &mut HealthFilter,
+    models: &Models,
+    inspection: &Inspection,
+    metrics: &mut MonteCarlo,
+) -> Result<Belief, FilterError> {
+    metrics.time(|| {
+        filter.predict(&models.degradation, &inspection.maintenance)?;
+        filter.update(&models.levels, &inspection.log_rms)
+    })?;
+    Ok(Belief {
+        probabilities: [
+            filter.probability(HEALTHY)?,
+            filter.probability(WORN)?,
+            filter.probability(FAULTY)?,
+        ],
+        map: filter.most_probable_cell(),
+    })
+}
+// --8<-- [end:filter]
+
+/// Everything accumulated over the Monte Carlo runs.
+struct Scores {
+    /// The filter's runtime. RMSE, NEES and NIS do not apply to a discrete mode.
+    metrics: MonteCarlo,
+    /// How often the MAP mode is right, and whether the probabilities mean what they say.
+    calibration: Calibration,
+    /// Detection delay against false alarms, for each alarm threshold.
+    sweep: AlarmSweep,
+}
+
+impl Scores {
+    /// Empty scores for `runs` runs of `steps` steps.
+    fn new(runs: u32, steps: u32) -> Self {
+        Self {
+            metrics: MonteCarlo::new(runs, steps),
+            calibration: Calibration::default(),
+            sweep: AlarmSweep::new(&THRESHOLDS),
+        }
+    }
+}
+
+/// The two random streams of the simulation, seeded apart so that the noise on the readings and
+/// the mode jumps are independent.
+struct Randomness {
+    /// The noise on the readings.
+    noise: Simulator,
+    /// The uniform draws that decide the mode jumps.
+    modes: StdRng,
+}
+
+impl Randomness {
+    /// Both streams, from the example's seed.
+    fn new(seed: u64) -> Self {
+        Self {
+            noise: Simulator::new(seed),
+            modes: StdRng::seed_from_u64(seed ^ MODE_SEED_OFFSET),
+        }
+    }
+}
+
+/// One Monte Carlo run: simulates a machine's history, filters it, scores every inspection and
+/// writes the run's CSV.
+///
+/// Returns the run's steps, for the timeline and the figures.
+fn monitor_machine(
+    run: u32,
+    models: &Models,
+    steps: u32,
+    randomness: &mut Randomness,
+    scores: &mut Scores,
+) -> Result<Vec<Step>, Box<dyn Error>> {
+    // The truth comes from the same two models the filter is given, so the filter is exact.
+    let history = simulate(models, steps, randomness)?;
+    let mut csv = Csv::create("machine_health", &format!("run-{run}.csv"), &Step::COLUMNS)?;
+    let mut filter = new_filter()?;
+    let mut recorded = Vec::with_capacity(history.len());
+    // The true mode and the filter's p(F) at every step, for the alarm sweep.
+    let mut truth = Vec::with_capacity(history.len());
+    let mut fault_probability = Vec::with_capacity(history.len());
+    for (index, inspection) in history.iter().enumerate() {
+        let belief = inspect(&mut filter, models, inspection, &mut scores.metrics)?;
+        // Score the probabilities against the true mode.
+        scores.calibration.record(&belief.probabilities, inspection.mode)?;
+        truth.push(inspection.mode);
+        let [_, _, faulty] = belief.probabilities;
+        fault_probability.push(faulty);
+        let step = Step {
+            time: hours(index)?,
+            inspection: *inspection,
+            probabilities: belief.probabilities,
+            map: belief.map,
+        };
+        csv.row(&step.row())?;
+        recorded.push(step);
+    }
+    // The alarm at every threshold is a function of p(F), so one pass of the filter serves all
+    // of them.
+    scores.sweep.record_run(&truth, &fault_probability, TIME_STEP)?;
+    csv.finish()?;
+    Ok(recorded)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 36,
@@ -119,79 +298,45 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 5000,
         figure: false,
     })?;
-    // --8<-- [start:models]
-    let degradation = Degradation::new(HEALTHY_TO_WORN, WORN_TO_FAULTY, HEALTHY_TO_FAULTY)?;
-    let levels = VibrationLevels {
-        means: LEVEL_MEANS,
-        deviations: [LEVEL_DEVIATION; MODE_COUNT],
-    };
-    // --8<-- [end:models]
+    let models = models()?;
 
-    let mut simulator = Simulator::new(options.seed);
-    let mut mode_generator = StdRng::seed_from_u64(options.seed ^ MODE_SEED_OFFSET);
-    let mut metrics = MonteCarlo::new(options.runs, options.steps);
-    let mut calibration = Calibration::default();
-    let mut sweep = AlarmSweep::new(&THRESHOLDS);
+    let mut randomness = Randomness::new(options.seed);
+    let mut scores = Scores::new(options.runs, options.steps);
     let mut run_zero = Vec::new();
     for run in 0..options.runs {
-        let history = simulate(
-            &degradation,
-            &levels,
-            options.steps,
-            &mut simulator,
-            &mut mode_generator,
-        )?;
-        let mut csv = Csv::create("machine_health", &format!("run-{run}.csv"), &Step::COLUMNS)?;
-        let mut truth = Vec::with_capacity(history.len());
-        let mut fault_probability = Vec::with_capacity(history.len());
-        // --8<-- [start:filter]
-        // A new machine: certainly healthy.
-        let mut filter: HealthFilter = HistogramFilter::new([0.0, f64::NEG_INFINITY, f64::NEG_INFINITY])?;
-        for (index, inspection) in history.iter().enumerate() {
-            metrics.time(|| {
-                filter.predict(&degradation, &inspection.maintenance)?;
-                filter.update(&levels, &inspection.log_rms)
-            })?;
-            let probabilities = [
-                filter.probability(HEALTHY)?,
-                filter.probability(WORN)?,
-                filter.probability(FAULTY)?,
-            ];
-            let map = filter.most_probable_cell();
-            // --8<-- [end:filter]
-            calibration.record(&probabilities, inspection.mode)?;
-            truth.push(inspection.mode);
-            let [_, _, faulty] = probabilities;
-            fault_probability.push(faulty);
-            let step = Step {
-                time: hours(index)?,
-                inspection: *inspection,
-                probabilities,
-                map,
-            };
-            csv.row(&step.row())?;
-            if run == 0 {
-                run_zero.push(step);
-            }
+        let steps = monitor_machine(run, &models, options.steps, &mut randomness, &mut scores)?;
+        if run == 0 {
+            run_zero = steps;
         }
-        sweep.record_run(&truth, &fault_probability, TIME_STEP)?;
-        csv.finish()?;
     }
 
-    let summary = metrics.summary("histogram");
+    report(&scores, options);
+    print_timeline(&run_zero);
+    if options.figure {
+        for path in figures(&run_zero, &scores.sweep, &scores.calibration)? {
+            println!("figure: {}", path.display());
+        }
+    }
+    check(&scores.calibration)
+}
+
+/// Prints the harness summary, the calibration of the mode probabilities and the detection
+/// trade-off, with the fastest detection inside the false-alarm budget.
+fn report(scores: &Scores, options: Options) {
+    let summary = scores.metrics.summary("histogram");
     println!("{}\n{summary}", Summary::HEADER);
     println!("(RMSE, NEES and NIS do not apply to a discrete mode; calibration and detection below)");
     println!(
         "\nmode probabilities over {} runs of {} hours:",
         options.runs, options.steps
     );
-    print!("{calibration}");
+    print!("{}", scores.calibration);
     println!(
         "\ndetection of F: {} fault episodes, alarm when p(F) > threshold",
-        sweep.episodes()
+        scores.sweep.episodes()
     );
-    print!("{sweep}");
-    match sweep.at_false_alarm_rate(FALSE_ALARM_BUDGET) {
+    print!("{}", scores.sweep);
+    match scores.sweep.at_false_alarm_rate(FALSE_ALARM_BUDGET) {
         Some(best) => println!(
             "fastest detection at <= {FALSE_ALARM_BUDGET} false alarm per 1000 h: threshold {}, mean delay {:.1} h, \
              {:.2} false alarms per 1000 h",
@@ -201,46 +346,38 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("no threshold stays within {FALSE_ALARM_BUDGET} false alarm per 1000 h with a fault to detect");
         }
     }
-    print_timeline(&run_zero);
-    if options.figure {
-        for path in figures(&run_zero, &sweep, &calibration)? {
-            println!("figure: {}", path.display());
-        }
-    }
-    check(&calibration)
 }
 
 /// Simulates one machine history: the mode jumps by $\Pi$, and a faulty machine breaks down after
 /// `BREAKDOWN_HOURS` and is repaired, a known input. The alarm never triggers the repair, so one
 /// history serves every threshold.
-fn simulate(
-    degradation: &Degradation,
-    levels: &VibrationLevels,
-    steps: u32,
-    simulator: &mut Simulator,
-    mode_generator: &mut StdRng,
-) -> Result<Vec<Inspection>, Box<dyn Error>> {
+fn simulate(models: &Models, steps: u32, randomness: &mut Randomness) -> Result<Vec<Inspection>, Box<dyn Error>> {
     let mut history = Vec::with_capacity(usize::try_from(steps)?);
     let mut mode = HEALTHY;
     let mut faulty_hours = 0_u32;
     for _ in 0..steps {
+        // The input: a machine that has been faulty for `BREAKDOWN_HOURS` is repaired.
         let maintenance = if faulty_hours >= BREAKDOWN_HOURS {
             Maintenance::Repair
         } else {
             Maintenance::Run
         };
-        mode = degradation.sample(mode, maintenance, mode_generator.random::<f64>())?;
+        // The process: the next mode is a draw from the current mode's row of Π(u).
+        mode = models
+            .degradation
+            .sample(mode, maintenance, randomness.modes.random::<f64>())?;
         faulty_hours = if mode == FAULTY {
             faulty_hours.saturating_add(1)
         } else {
             0
         };
+        // The measurement: the log RMS is Gaussian about the new mode's level.
         let level = LEVEL_MEANS.get(mode).ok_or("mode out of range")?;
-        let deviation = levels.deviations.get(mode).ok_or("mode out of range")?;
+        let deviation = models.levels.deviations.get(mode).ok_or("mode out of range")?;
         history.push(Inspection {
             maintenance,
             mode,
-            log_rms: level + deviation * simulator.standard_normal(),
+            log_rms: level + deviation * randomness.noise.standard_normal(),
         });
     }
     Ok(history)
