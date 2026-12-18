@@ -1,12 +1,43 @@
 //! Epidemic forecasting with ensembles: the stochastic EnKF and the EAKF on the SEIR model of the
 //! `epidemic` example, against a particle filter with as many particles as they have members.
 //!
-//! The outbreak, the models and the data are those of `epidemic` (#32), unchanged: the ensemble
-//! filters run on its positive-reals [`SeirFlow`] (sampled through the `SampleProcess` blanket
-//! impl) and [`ExpectedCases`], and the particle filter on its chain binomial. Each filter
+//! The outbreak, the models and the data are those of `epidemic` (#32), unchanged. Each filter
 //! assimilates the daily reported cases up to day 100, a month after the intervention, then
 //! propagates its ensemble with no further updates to forecast incidence and the peak. See
 //! `docs/examples/epidemic.md`.
+//!
+//! # The models
+//!
+//! No model is written for this example. The ensemble filters take the Gaussian models the UKF
+//! used in `epidemic`, and the particle filter takes the count models. All are defined in
+//! `estimate-examples/src/epidemic.rs`:
+//!
+//! | Model | What it is | Traits it implements | Used by |
+//! |---|---|---|---|
+//! | [`SeirFlow`] | the chain binomial's mean and variance, on positive reals | `ProcessModel`, `GaussianProcess`; `SampleProcess` comes from the library's blanket impl | EnKF, EAKF: `predict` |
+//! | [`ExpectedCases`] | the count's mean and variance | `MeasurementModel`, `GaussianMeasurement` | EnKF, EAKF: `update` |
+//! | [`SeirChain`] | the chain binomial on counts | `ProcessModel`, `SampleProcess` | particle filter: `predict` |
+//! | [`CaseCounts`] | the negative-binomial probability of a count | `MeasurementModel`, `Likelihood` | particle filter: `update`; the forecast's noise |
+//! | [`Positive`] | the ensemble's state space, $\mathbb{R}_{>0}^5$ | `Manifold` | the members, and their mean and anomalies |
+//!
+//! An ensemble filter needs a draw of the next state for each member and a Gaussian measurement
+//! model. Every `GaussianProcess` can be sampled, $x' = f(x) \boxplus L \xi$ with $L L^\top = Q$, so
+//! a model written for the UKF runs in the EnKF as it is.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | builds the four models from the shared disease parameters |
+//! | `Filters` | the three filters; `Filters::new` draws them from one prior sample |
+//! | `Filters::assimilate` | one day with data: update, score, predict |
+//! | `Filters::forecast` | the days with no data: predict only, recording each member's expected cases |
+//! | `summarize_forecast` | turns member trajectories into predictive intervals and a peak |
+//! | `Score`, `Experiment` | the assimilation and forecast scores over the runs |
+//! | `run_filters` | one Monte Carlo run: assimilate to the origin, then forecast |
+//! | `main` | runs every outbreak, prints the tables, draws the figure and checks the results |
+//!
+//! # Running it
 //!
 //! Run it with `cargo run -p estimate-examples --example epidemic_enkf`. It prints the harness
 //! summary over the assimilation window, $\mathcal{R}_t$ coverage and error, and the forecast's
@@ -24,7 +55,7 @@ use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use estimate::model::GaussianMeasurement;
 use estimate::particle::{Particle, ParticleFilter, ParticleVec};
 use estimate_examples::epidemic::{
-    CaseCounts, ExpectedCases, Outbreak, Parameters, Positive, Scenario, SeirChain, SeirFlow, log_space_belief,
+    CaseCounts, Day, ExpectedCases, Outbreak, Parameters, Positive, Scenario, SeirChain, SeirFlow, log_space_belief,
     positive_compartments, reproduction_interval, weighted_quantiles,
 };
 use estimate_examples::figure::{Color, Figure};
@@ -188,6 +219,36 @@ struct Experiment {
     run_zero: Option<RunZero>,
 }
 
+impl Experiment {
+    /// Empty scores for `runs` runs that each assimilate `assimilated` days.
+    fn new(runs: u32, assimilated: u32) -> Self {
+        Self {
+            filters: [
+                Score::new(runs, assimilated),
+                Score::new(runs, assimilated),
+                Score::new(runs, assimilated),
+            ],
+            run_zero: None,
+        }
+    }
+
+    /// Scores one run's forecasts against what happened after the forecast origin.
+    fn score_forecasts(&mut self, forecasts: &[Forecast; 3], outbreak: &Outbreak, reporting_fraction: f64) {
+        let origin = forecast_origin(outbreak.days.len());
+        let window = outbreak.days.get(origin..).unwrap_or_default();
+        let cases: Vec<f64> = window.iter().map(|day| day.cases).collect();
+        let onsets: Vec<f64> = window.iter().map(|day| day.state.b).collect();
+        let truth = Window {
+            origin,
+            cases: &cases,
+            onsets: &onsets,
+        };
+        for (score, forecast) in self.filters.iter_mut().zip(forecasts) {
+            score.add_forecast(forecast, &truth, reporting_fraction);
+        }
+    }
+}
+
 /// Run 0, for the figure.
 #[derive(Clone, Debug)]
 struct RunZero {
@@ -307,6 +368,218 @@ impl Row {
     }
 }
 
+/// An ensemble Kalman filter on the positive reals: its members in a `Vec`, and a seeded generator.
+type Ensemble = EnsembleKalmanFilter<Positive<5>, EnsembleVec<Positive<5>>, StdRng>;
+/// The particle filter of `epidemic`, on the chain-binomial state $(S, E, I, R, \beta, C)$.
+type Particles = ParticleFilter<Vector6<f64>, ParticleVec<Vector6<f64>>, StdRng>;
+/// Per member or particle, its expected reported cases on each forecast day, and its weight.
+type Trajectories = Vec<(Vec<f64>, f64)>;
+
+/// The models of `epidemic`, unchanged: the Gaussian pair for the ensembles and the count pair
+/// for the particle filter.
+struct Models {
+    /// The SEIR mean flow and its noise, a `GaussianProcess`: the ensembles' process.
+    flow: SeirFlow,
+    /// The count's mean and variance, a `GaussianMeasurement`: the ensembles' measurement.
+    expected: ExpectedCases,
+    /// The chain binomial, a `SampleProcess`: the particle filter's process.
+    chain: SeirChain,
+    /// The exact count probability, a `Likelihood`: the particle filter's measurement.
+    counts: CaseCounts,
+}
+
+// --8<-- [start:models]
+/// Builds the models from the shared disease parameters.
+const fn models(parameters: &Parameters) -> Models {
+    let parameters = *parameters;
+    Models {
+        flow: SeirFlow { parameters },
+        expected: ExpectedCases { parameters },
+        chain: SeirChain { parameters },
+        counts: CaseCounts { parameters },
+    }
+}
+// --8<-- [end:models]
+
+/// The filters of one run.
+struct Filters {
+    /// The stochastic EnKF: each member is updated on its own perturbed copy of the count.
+    enkf: Ensemble,
+    /// The ensemble adjustment Kalman filter: a deterministic update, one observation at a time.
+    eakf: Ensemble,
+    /// A particle filter with as many particles as the ensembles have members.
+    particle: Particles,
+}
+
+impl Filters {
+    /// Builds the three filters from one sample of the prior.
+    fn new(scenario: &Scenario, parameters: &Parameters, rng: &mut StdRng) -> Result<Self, Box<dyn Error>> {
+        // --8<-- [start:ensembles]
+        // Every filter starts from the same 50 draws of the prior. An ensemble member is a point
+        // of the positive reals; a particle is the full count state.
+        let draws = (0..MEMBERS)
+            .map(|_| scenario.draw_initial(parameters, rng))
+            .collect::<Result<Vec<_>, _>>()?;
+        let members: EnsembleVec<Positive<5>> = draws.iter().map(positive_compartments).collect::<Result<_, _>>()?;
+        // The two ensemble filters differ only in the analysis, the way `update` moves the members.
+        let enkf = EnsembleKalmanFilter::new(members.clone(), StdRng::from_rng(rng))?
+            .with_analysis(Analysis::PerturbedObservations)
+            .with_inflation(INFLATION)?;
+        let eakf = EnsembleKalmanFilter::new(members, StdRng::from_rng(rng))?
+            .with_analysis(Analysis::Adjustment)
+            .with_inflation(INFLATION)?;
+        // --8<-- [end:ensembles]
+        let particles: ParticleVec<Vector6<f64>> = draws.iter().copied().map(Particle::new).collect();
+        let particle = ParticleFilter::new(particles, StdRng::from_rng(rng))?;
+        Ok(Self { enkf, eakf, particle })
+    }
+
+    /// One day with data: every filter fuses day $k$'s reported cases and is scored.
+    ///
+    /// `start` is the true state at the start of the day and `record` the day itself, with the
+    /// true state at its end.
+    fn assimilate(
+        &mut self,
+        models: &Models,
+        parameters: &Parameters,
+        index: usize,
+        (start, record): (&Vector6<f64>, &Day),
+        scores: &mut [Score; 3],
+    ) -> Result<(), Box<dyn Error>> {
+        let start_truth = positive_compartments(start)?;
+        let start_reproduction = parameters.reproduction_number(start.a, start.x);
+        let measurement = Vector1::new(record.cases);
+        let (flow, expected) = (&models.flow, &models.expected);
+        // --8<-- [start:assimilate]
+        // Day k's onsets measure the state at the start of day k: update, then predict.
+        for (filter, score) in [&mut self.enkf, &mut self.eakf].into_iter().zip(scores.iter_mut()) {
+            // `update` calls `ExpectedCases::observe` on every member and `measurement_noise`
+            // at the ensemble mean.
+            let report = score.metrics.time(|| filter.update(expected, &measurement))?;
+            // The belief is the members; its mean and covariance are computed on request.
+            let (mean, covariance) = (filter.estimate()?, filter.covariance()?);
+            score.metrics.record(index, &mean, &covariance, &start_truth, &report)?;
+            let [median, lower, upper] = reproduction_interval(parameters, &mean, &covariance, STANDARD_SCORE);
+            score.add_reproduction(&Interval { median, lower, upper }, start_reproduction);
+            // `predict` draws each member's next state, Φ(x) ⊞ Lξ, through `SeirFlow`'s
+            // `transition` and `process_noise`, then inflates the spread.
+            filter.predict(flow, &())?;
+        }
+        // --8<-- [end:assimilate]
+
+        // The particle filter, as in `epidemic`: predict through day k, then weigh by the count.
+        let [_, _, particle_score] = scores;
+        let particle_filter = &mut self.particle;
+        particle_score.metrics.time(|| {
+            particle_filter.predict(&models.chain, &())?;
+            particle_filter
+                .update(&models.counts, &record.cases)
+                .map(|report| report.log_marginal_likelihood())
+        })?;
+        let weighted = weighted_particles(particle_filter);
+        let (mean, covariance) = log_space_belief(&weighted)?;
+        particle_score
+            .metrics
+            .record_estimate(index, &mean, &covariance, &positive_compartments(&record.state)?)?;
+        let reproduction: Vec<(f64, f64)> = weighted
+            .iter()
+            .map(|(state, weight)| (parameters.reproduction_number(state.a, state.x), *weight))
+            .collect();
+        particle_score.add_reproduction(
+            &Interval::from_slice(&weighted_quantiles(&reproduction, &REPRODUCTION_INTERVAL)),
+            parameters.reproduction_number(record.state.a, record.state.x),
+        );
+        Ok(())
+    }
+
+    /// The days with no data: propagates every filter `horizon` days with no updates.
+    ///
+    /// Returns, for the EnKF, the EAKF and the particle filter, each member's expected reported
+    /// cases on each forecast day, with the member's weight.
+    fn forecast(
+        self,
+        models: &Models,
+        parameters: &Parameters,
+        horizon: usize,
+    ) -> Result<[Trajectories; 3], Box<dyn Error>> {
+        let Self {
+            enkf,
+            eakf,
+            particle: mut particle_filter,
+        } = self;
+        let expected = &models.expected;
+        // --8<-- [start:forecast]
+        // Forecast: no updates and no inflation. The random walk on log β is how a filter learns β
+        // from data; with no data there is nothing to learn, so each member keeps its own β, as in
+        // Shaman and Karspeck. Same models, with the walk switched off.
+        let held = Parameters {
+            transmission_walk: 0.0,
+            ..*parameters
+        };
+        let (flow, chain) = (SeirFlow { parameters: held }, SeirChain { parameters: held });
+        let mut enkf = enkf.with_inflation(1.0)?;
+        let mut eakf = eakf.with_inflation(1.0)?;
+        // Day k's expected cases are h(x_{k-1}): record them, then predict.
+        let mut ensemble_trajectories = [empty_trajectories(horizon), empty_trajectories(horizon)];
+        let mut particle_trajectories = empty_trajectories(horizon);
+        for _ in 0..horizon {
+            for (filter, trajectories) in [&mut enkf, &mut eakf].into_iter().zip(ensemble_trajectories.iter_mut()) {
+                for (member, trajectory) in filter.members().iter().zip(trajectories.iter_mut()) {
+                    trajectory.push(expected.observe(member).x);
+                }
+                filter.predict(&flow, &())?;
+            }
+            particle_filter.predict(&chain, &())?;
+            for (particle, trajectory) in particle_filter.belief().iter().zip(particle_trajectories.iter_mut()) {
+                trajectory.push(parameters.reporting_fraction * particle.state.b);
+            }
+        }
+        // --8<-- [end:forecast]
+        // Ensemble members are equally likely. Particles keep the weights of the last update.
+        let particle_weighted: Trajectories = particle_trajectories
+            .into_iter()
+            .zip(
+                particle_filter
+                    .belief()
+                    .iter()
+                    .map(|particle| particle.log_weight.exp()),
+            )
+            .collect();
+        let [enkf_trajectories, eakf_trajectories] = ensemble_trajectories.map(equally_weighted);
+        Ok([enkf_trajectories, eakf_trajectories, particle_weighted])
+    }
+}
+
+/// One Monte Carlo run: assimilates the outbreak's reported cases up to the forecast origin with
+/// every filter, then forecasts to its last day.
+fn run_filters(
+    models: &Models,
+    parameters: &Parameters,
+    outbreak: &Outbreak,
+    rng: &mut StdRng,
+    experiment: &mut Experiment,
+) -> Result<[Forecast; 3], Box<dyn Error>> {
+    let mut filters = Filters::new(&Scenario::NOMINAL, parameters, rng)?;
+
+    // 1. Assimilate: one update and one predict per day, up to the forecast origin.
+    let assimilated = forecast_origin(outbreak.days.len());
+    for (index, record) in outbreak.days.iter().take(assimilated).enumerate() {
+        let start = outbreak.start_of(index.saturating_add(1)).ok_or("missing day")?;
+        filters.assimilate(models, parameters, index, (start, record), &mut experiment.filters)?;
+    }
+
+    // 2. Forecast: predicts only, to the end of the run.
+    let horizon = outbreak.days.len().saturating_sub(assimilated);
+    let [enkf, eakf, particle] = filters.forecast(models, parameters, horizon)?;
+
+    // 3. Summarize: add the count noise to each member's expected cases, and find the peak.
+    Ok([
+        summarize_forecast(assimilated, &enkf, &models.counts, rng)?,
+        summarize_forecast(assimilated, &eakf, &models.counts, rng)?,
+        summarize_forecast(assimilated, &particle, &models.counts, rng)?,
+    ])
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 42,
@@ -316,34 +589,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     let parameters = Parameters::NOMINAL;
     let scenario = Scenario::NOMINAL;
+    let models = models(&parameters);
     let days = usize::try_from(options.steps)?;
     let assimilated = forecast_origin(days);
-    let assimilated_steps = u32::try_from(assimilated)?;
     // The same truth generator and seed as `epidemic`, so the outbreaks are the same.
     let mut truth_rng = StdRng::seed_from_u64(options.seed);
     let mut filter_rng = StdRng::seed_from_u64(options.seed.wrapping_add(2));
-    let mut experiment = Experiment {
-        filters: [
-            Score::new(options.runs, assimilated_steps),
-            Score::new(options.runs, assimilated_steps),
-            Score::new(options.runs, assimilated_steps),
-        ],
-        run_zero: None,
-    };
+    let mut experiment = Experiment::new(options.runs, u32::try_from(assimilated)?);
     for run in 0..options.runs {
         let outbreak = scenario.simulate(&parameters, days, &mut truth_rng)?;
-        let forecasts = run_filters(&parameters, &scenario, &outbreak, &mut filter_rng, &mut experiment)?;
-        let window = outbreak.days.get(assimilated..).unwrap_or_default();
-        let cases: Vec<f64> = window.iter().map(|day| day.cases).collect();
-        let onsets: Vec<f64> = window.iter().map(|day| day.state.b).collect();
-        let truth = Window {
-            origin: assimilated,
-            cases: &cases,
-            onsets: &onsets,
-        };
-        for (score, forecast) in experiment.filters.iter_mut().zip(&forecasts) {
-            score.add_forecast(forecast, &truth, parameters.reporting_fraction);
-        }
+        let forecasts = run_filters(&models, &parameters, &outbreak, &mut filter_rng, &mut experiment)?;
+        experiment.score_forecasts(&forecasts, &outbreak, parameters.reporting_fraction);
         write_csv(run, &parameters, &outbreak, &forecasts)?;
         if run == 0 {
             experiment.run_zero = Some(RunZero { outbreak, forecasts });
@@ -364,134 +620,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     check(&experiment, options.runs)
 }
 
-/// Assimilates the outbreak's reported cases up to the forecast origin with every filter, then
-/// forecasts to its last day.
-fn run_filters(
-    parameters: &Parameters,
-    scenario: &Scenario,
-    outbreak: &Outbreak,
-    rng: &mut StdRng,
-    experiment: &mut Experiment,
-) -> Result<[Forecast; 3], Box<dyn Error>> {
-    let sensor = CaseCounts {
-        parameters: *parameters,
-    };
-    let chain = SeirChain {
-        parameters: *parameters,
-    };
-    // --8<-- [start:ensembles]
-    let flow = SeirFlow {
-        parameters: *parameters,
-    };
-    let expected = ExpectedCases {
-        parameters: *parameters,
-    };
-    // Every filter starts from the same 50 draws of the prior.
-    let draws = (0..MEMBERS)
-        .map(|_| scenario.draw_initial(parameters, rng))
-        .collect::<Result<Vec<_>, _>>()?;
-    let members: EnsembleVec<Positive<5>> = draws.iter().map(positive_compartments).collect::<Result<_, _>>()?;
-    let mut enkf = EnsembleKalmanFilter::new(members.clone(), StdRng::from_rng(rng))?
-        .with_analysis(Analysis::PerturbedObservations)
-        .with_inflation(INFLATION)?;
-    let mut eakf = EnsembleKalmanFilter::new(members, StdRng::from_rng(rng))?
-        .with_analysis(Analysis::Adjustment)
-        .with_inflation(INFLATION)?;
-    // --8<-- [end:ensembles]
-    let particles: ParticleVec<Vector6<f64>> = draws.iter().copied().map(Particle::new).collect();
-    let mut particle_filter = ParticleFilter::new(particles, StdRng::from_rng(rng))?;
-
-    let assimilated = forecast_origin(outbreak.days.len());
-    for (index, record) in outbreak.days.iter().take(assimilated).enumerate() {
-        let start = outbreak.start_of(index.saturating_add(1)).ok_or("missing day")?;
-        let start_truth = positive_compartments(start)?;
-        let start_reproduction = parameters.reproduction_number(start.a, start.x);
-        let measurement = Vector1::new(record.cases);
-        // --8<-- [start:assimilate]
-        // Day k's onsets measure the state at the start of day k: update, then predict.
-        for (filter, score) in [&mut enkf, &mut eakf].into_iter().zip(experiment.filters.iter_mut()) {
-            let report = score.metrics.time(|| filter.update(&expected, &measurement))?;
-            let (mean, covariance) = (filter.estimate()?, filter.covariance()?);
-            score.metrics.record(index, &mean, &covariance, &start_truth, &report)?;
-            let [median, lower, upper] = reproduction_interval(parameters, &mean, &covariance, STANDARD_SCORE);
-            score.add_reproduction(&Interval { median, lower, upper }, start_reproduction);
-            filter.predict(&flow, &())?;
-        }
-        // --8<-- [end:assimilate]
-        let [_, _, particle_score] = &mut experiment.filters;
-        particle_score.metrics.time(|| {
-            particle_filter.predict(&chain, &())?;
-            particle_filter
-                .update(&sensor, &record.cases)
-                .map(|report| report.log_marginal_likelihood())
-        })?;
-        let weighted = weighted_particles(&particle_filter);
-        let (mean, covariance) = log_space_belief(&weighted)?;
-        particle_score
-            .metrics
-            .record_estimate(index, &mean, &covariance, &positive_compartments(&record.state)?)?;
-        let reproduction: Vec<(f64, f64)> = weighted
-            .iter()
-            .map(|(state, weight)| (parameters.reproduction_number(state.a, state.x), *weight))
-            .collect();
-        particle_score.add_reproduction(
-            &Interval::from_slice(&weighted_quantiles(&reproduction, &REPRODUCTION_INTERVAL)),
-            parameters.reproduction_number(record.state.a, record.state.x),
-        );
-    }
-
-    // --8<-- [start:forecast]
-    // Forecast: no updates and no inflation. The random walk on log β is how a filter learns β
-    // from data; with no data there is nothing to learn, so each member keeps its own β, as in
-    // Shaman and Karspeck. Same models, with the walk switched off.
-    let held = Parameters {
-        transmission_walk: 0.0,
-        ..*parameters
-    };
-    let (flow, chain) = (SeirFlow { parameters: held }, SeirChain { parameters: held });
-    let mut enkf = enkf.with_inflation(1.0)?;
-    let mut eakf = eakf.with_inflation(1.0)?;
-    // Day k's expected cases are h(x_{k-1}): record them, then predict.
-    let horizon = outbreak.days.len().saturating_sub(assimilated);
-    let mut ensemble_trajectories = [empty_trajectories(horizon), empty_trajectories(horizon)];
-    let mut particle_trajectories = empty_trajectories(horizon);
-    for _ in 0..horizon {
-        for (filter, trajectories) in [&mut enkf, &mut eakf].into_iter().zip(ensemble_trajectories.iter_mut()) {
-            for (member, trajectory) in filter.members().iter().zip(trajectories.iter_mut()) {
-                trajectory.push(expected.observe(member).x);
-            }
-            filter.predict(&flow, &())?;
-        }
-        particle_filter.predict(&chain, &())?;
-        for (particle, trajectory) in particle_filter.belief().iter().zip(particle_trajectories.iter_mut()) {
-            trajectory.push(parameters.reporting_fraction * particle.state.b);
-        }
-    }
-    // --8<-- [end:forecast]
-    let particle_weighted: Vec<(Vec<f64>, f64)> = particle_trajectories
-        .into_iter()
-        .zip(
-            particle_filter
-                .belief()
-                .iter()
-                .map(|particle| particle.log_weight.exp()),
-        )
-        .collect();
-    let [enkf_trajectories, eakf_trajectories] = ensemble_trajectories.map(equally_weighted);
-    Ok([
-        summarize_forecast(assimilated, &enkf_trajectories, &sensor, rng)?,
-        summarize_forecast(assimilated, &eakf_trajectories, &sensor, rng)?,
-        summarize_forecast(assimilated, &particle_weighted, &sensor, rng)?,
-    ])
-}
-
 /// One empty case trajectory per member, each with room for `horizon` days.
 fn empty_trajectories(horizon: usize) -> Vec<Vec<f64>> {
     (0..MEMBERS).map(|_| Vec::with_capacity(horizon)).collect()
 }
 
 /// Pairs each ensemble member's trajectory with the equal weight $1 / N$.
-fn equally_weighted(trajectories: Vec<Vec<f64>>) -> Vec<(Vec<f64>, f64)> {
+fn equally_weighted(trajectories: Vec<Vec<f64>>) -> Trajectories {
     let member_weight = 1.0 / day_number(MEMBERS);
     trajectories
         .into_iter()

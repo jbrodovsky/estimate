@@ -7,6 +7,37 @@
 //! runs in `f64` and in `f32` on every run, which measures what the microcontroller's single
 //! precision costs. See `docs/examples/battery.md`.
 //!
+//! # The models
+//!
+//! The models are defined in `estimate-battery/src/lib.rs`, a `no_std` crate that the firmware
+//! compiles unchanged. The state is $x = (\text{SoC}, V_1)$, the state of charge and the
+//! polarization voltage.
+//!
+//! | Model | What it is | Traits it implements |
+//! |---|---|---|
+//! | `process` | the cell's dynamics, $x_{k+1} = A x_k + B \tilde I_k + w_k$, with the measured current as its input | none by hand: the library's `LinearProcess`, from $A$, $B$ and $Q$ |
+//! | `TerminalVoltage` | the voltage at the terminals, $h(x) = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I$ | `MeasurementModel` (the measurement type), `GaussianMeasurement` (`observe`, `measurement_noise`), `LinearizeMeasurement` (`observation_jacobian`) |
+//! | `Cell`, `Sensors` | the parameters both models are built from | plain structs, no traits |
+//!
+//! `SocEstimator` owns the cell, the process and a filter. Its `step` builds the
+//! `TerminalVoltage` for the sample's current, updates on the voltage, and predicts to the next
+//! sample.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `true_current` | the current profile the cell is driven with |
+//! | `models` | the cell, its sensors, and the process that advances the truth |
+//! | `measure` | the simulated sensors: one current and one voltage reading |
+//! | `Estimators` | the three estimators; `Estimators::step` gives each the same reading |
+//! | `count_coulombs` | the baseline: integrating the measured current |
+//! | `Scores`, `Results` | NEES, NIS and SoC error per estimator, and what else the runs accumulate |
+//! | `drive` | one Monte Carlo run: simulate the cell, estimate, score, write the CSV |
+//! | `main` | runs every drive, then reports, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example battery`. It prints the harness summary,
 //! then the error after settling, the convergence time, the drift of coulomb counting and the
 //! `f32`–`f64` difference. It writes one CSV per run under `target/examples/battery/`, and
@@ -21,11 +52,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use estimate::FilterError;
-use estimate::model::GaussianProcess;
+use estimate::model::{GaussianProcess, LinearProcess};
 use estimate_battery::{Cell, Estimate, Sample, Sensors, SocEstimator, process};
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
-use nalgebra::{Matrix2, Vector1, Vector2};
+use nalgebra::{Matrix2, U1, U2, Vector1, Vector2};
 
 /// The true initial state of charge.
 const TRUE_INITIAL_SOC: f64 = 0.9;
@@ -164,20 +195,158 @@ fn widen(estimate: &Estimate<f32>) -> Estimate<f64> {
     }
 }
 
+/// The models of the scenario: the simulated cell and its sensors.
+struct Models {
+    /// The cell's parameters and its OCV curve. The estimators are given the same cell, so their
+    /// model of it is exact apart from the current bias.
+    cell: Cell<f64>,
+    /// The sample period, the sensors' noise and the model error $Q_0$.
+    sensors: Sensors<f64>,
+    /// The cell's dynamics, used here to advance the truth. Each estimator builds its own.
+    process: LinearProcess<f64, U2, U1>,
+}
+
+// --8<-- [start:models]
+/// Builds the cell, its sensors and its process model.
+///
+/// All three come from `estimate_battery`: `Cell::nmc_3ah` and `Sensors::nominal` are the
+/// scenario's parameters, and `process` discretizes the cell's dynamics into a `LinearProcess`.
+fn models() -> Result<Models, Box<dyn Error>> {
+    let cell = Cell::nmc_3ah()?;
+    let sensors = Sensors::nominal();
+    let process = process(&cell, &sensors)?;
+    Ok(Models { cell, sensors, process })
+}
+// --8<-- [end:models]
+
+/// One sample from the simulated sensors.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    /// The measured current $\tilde I_k$, in amperes.
+    current: f64,
+    /// The measured terminal voltage $z_k$, in volts.
+    voltage: f64,
+}
+
+// --8<-- [start:sensors]
+/// Reads the simulated sensors: the true current and terminal voltage, each with noise.
+///
+/// The current reading also carries a constant bias, which no model here knows about. The voltage
+/// is the terminal-voltage equation at the true state and the true current.
+fn measure(models: &Models, truth: &Vector2<f64>, current: f64, simulator: &mut Simulator) -> Reading {
+    let (cell, sensors) = (&models.cell, &models.sensors);
+    let measured_current = current + CURRENT_BIAS + sensors.current_deviation * simulator.standard_normal();
+    let voltage = cell.ocv.voltage(truth.x) - truth.y - cell.series_resistance * current
+        + sensors.voltage_deviation * simulator.standard_normal();
+    Reading {
+        current: measured_current,
+        voltage,
+    }
+}
+// --8<-- [end:sensors]
+
+/// The three estimators that follow one drive.
+struct Estimators {
+    /// The EKF in `f64`.
+    double: SocEstimator<f64>,
+    /// The same EKF in `f32`, as the microcontroller runs it.
+    single: SocEstimator<f32>,
+    /// The `f64` EKF with $Q_0 = 0$: no allowance for the current bias.
+    unallowed: SocEstimator<f64>,
+}
+
+/// The three estimates of one sample, all in `f64` for scoring.
+struct Estimates {
+    /// The `f64` EKF's.
+    double: Estimate<f64>,
+    /// The `f32` EKF's, widened.
+    single: Estimate<f64>,
+    /// The EKF with $Q_0 = 0$'s.
+    unallowed: Estimate<f64>,
+}
+
+impl Estimators {
+    // --8<-- [start:estimators]
+    /// Starts all three from the same wrong guess of the state of charge.
+    ///
+    /// `SocEstimator` is generic over its scalar. The `f32` one builds its own cell and sensors
+    /// in `f32`, from the same constants. `SocEstimator<T>` with no second parameter is the EKF.
+    fn new(models: &Models) -> Result<Self, Box<dyn Error>> {
+        let (cell, sensors) = (&models.cell, &models.sensors);
+        let double = SocEstimator::<f64>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
+        let single = SocEstimator::<f32>::new(
+            Cell::nmc_3ah()?,
+            &Sensors::nominal(),
+            nalgebra::convert(GUESS.0),
+            nalgebra::convert(GUESS.1),
+        )?;
+        // The same sensors with no model error in Q: the filter then trusts its model fully.
+        let unallowed_sensors = Sensors {
+            model_error: Matrix2::zeros(),
+            ..*sensors
+        };
+        let unallowed = SocEstimator::<f64>::new(cell.clone(), &unallowed_sensors, GUESS.0, GUESS.1)?;
+        Ok(Self {
+            double,
+            single,
+            unallowed,
+        })
+    }
+    // --8<-- [end:estimators]
+
+    // --8<-- [start:step]
+    /// Gives one reading to each estimator.
+    ///
+    /// `SocEstimator::step` is the whole filter step: an update on the voltage, then a prediction
+    /// to the next sample with the current held. The harness times the first two; the third is
+    /// there for its NEES only.
+    fn step(&mut self, reading: Reading, scores: &mut ScoreSet) -> Result<Estimates, FilterError> {
+        let (double, single) = (&mut self.double, &mut self.single);
+        let double_estimate = scores
+            .double
+            .metrics
+            .time(|| double.step(reading.current, reading.voltage))?;
+        let single_estimate = scores
+            .single
+            .metrics
+            .time(|| single.step(nalgebra::convert(reading.current), nalgebra::convert(reading.voltage)))?;
+        let unallowed_estimate = self.unallowed.step(reading.current, reading.voltage)?;
+        Ok(Estimates {
+            double: double_estimate,
+            single: widen(&single_estimate),
+            unallowed: unallowed_estimate,
+        })
+    }
+    // --8<-- [end:step]
+}
+
+// --8<-- [start:counting]
+/// One step of coulomb counting, the baseline: integrate the measured current, bias and all.
+///
+/// `counted` is the SoC counted from the filter's guess and from the true initial SoC. This is
+/// the first row of the process model on its own, with no voltage to correct it.
+fn count_coulombs(counted: (f64, f64), measured_current: f64, models: &Models) -> (f64, f64) {
+    let drain = models.sensors.time_step * measured_current / models.cell.capacity;
+    (counted.0 - drain, counted.1 - drain)
+}
+// --8<-- [end:counting]
+
+/// The three estimators' scores.
+#[derive(Debug)]
+struct ScoreSet {
+    /// The `f64` EKF's.
+    double: Scores,
+    /// The `f32` EKF's.
+    single: Scores,
+    /// The EKF with $Q_0 = 0$'s.
+    unallowed: Scores,
+}
+
 /// Everything accumulated over the runs.
 #[derive(Debug)]
-struct Experiment {
-    /// The cell.
-    cell: Cell<f64>,
-    /// The sensors.
-    sensors: Sensors<f64>,
-    /// Samples per run.
-    steps: u32,
-    /// The noise.
-    simulator: Simulator,
-    /// The `f64` estimator, its `f32` twin, and the `f64` estimator with no allowance for the
-    /// bias in $Q_0$.
-    scores: (Scores, Scores, Scores),
+struct Results {
+    /// NEES, NIS, runtime and settled SoC error, per estimator.
+    scores: ScoreSet,
     /// Each run's convergence time, in seconds.
     convergence: Vec<f64>,
     /// The largest $\lvert \text{SoC}_{32} - \text{SoC}_{64} \rvert$, over all steps and after settling.
@@ -188,108 +357,101 @@ struct Experiment {
     run_zero: Vec<Row>,
 }
 
-impl Experiment {
-    /// Simulates one run and runs every estimator on it.
-    fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let (cell, sensors) = (&self.cell, &self.sensors);
-        let truth_process = process(cell, sensors)?;
-        // --8<-- [start:estimators]
-        let mut estimator = SocEstimator::<f64>::new(cell.clone(), sensors, GUESS.0, GUESS.1)?;
-        let mut single = SocEstimator::<f32>::new(
-            Cell::nmc_3ah()?,
-            &Sensors::nominal(),
-            nalgebra::convert(GUESS.0),
-            nalgebra::convert(GUESS.1),
-        )?;
-        let unallowed_sensors = Sensors {
-            model_error: Matrix2::zeros(),
-            ..*sensors
-        };
-        let mut unallowed = SocEstimator::<f64>::new(cell.clone(), &unallowed_sensors, GUESS.0, GUESS.1)?;
-        // --8<-- [end:estimators]
-        let mut truth = Vector2::new(TRUE_INITIAL_SOC, 0.0);
-        let mut counted = (GUESS.0, TRUE_INITIAL_SOC);
-        let mut last_unconverged = None;
-        let mut csv = Csv::create("battery", &format!("run_{run:03}.csv"), &CSV_COLUMNS)?;
-        for step in 0..self.steps {
-            let index = usize::try_from(step)?;
-            let time = f64::from(step) * sensors.time_step;
-            let current = true_current(time);
-            // --8<-- [start:sensors]
-            let measured_current =
-                current + CURRENT_BIAS + sensors.current_deviation * self.simulator.standard_normal();
-            let voltage = cell.ocv.voltage(truth.x) - truth.y - cell.series_resistance * current
-                + sensors.voltage_deviation * self.simulator.standard_normal();
-            // --8<-- [end:sensors]
-            // --8<-- [start:step]
-            let estimate = self
-                .scores
-                .0
-                .metrics
-                .time(|| estimator.step(measured_current, voltage))?;
-            let single_estimate = self
-                .scores
-                .1
-                .metrics
-                .time(|| single.step(nalgebra::convert(measured_current), nalgebra::convert(voltage)))?;
-            let single_estimate = widen(&single_estimate);
-            // --8<-- [end:step]
-            let unallowed_estimate = unallowed.step(measured_current, voltage)?;
-            self.scores.0.record(index, time, &estimate, &truth)?;
-            self.scores.1.record(index, time, &single_estimate, &truth)?;
-            self.scores.2.record(index, time, &unallowed_estimate, &truth)?;
-
-            if (estimate.soc - truth.x).abs() > CONVERGED_WITHIN {
-                last_unconverged = Some(time);
-            }
-            let difference = (single_estimate.soc - estimate.soc).abs();
-            self.precision.0 = self.precision.0.max(difference);
-            if time >= SETTLED_AFTER {
-                self.precision.1 = self.precision.1.max(difference);
-            }
-            csv.row(&[
-                time,
-                current,
-                measured_current,
-                voltage,
-                truth.x,
-                truth.y,
-                estimate.soc,
-                estimate.polarization,
-                estimate.soc_deviation(),
-                estimate.covariance.m22.sqrt(),
-                estimate.nis,
-                single_estimate.soc,
-                unallowed_estimate.soc,
-                counted.0,
-                counted.1,
-            ])?;
-            if run == 0 {
-                self.run_zero.push(Row {
-                    time,
-                    truth,
-                    measured: (measured_current, voltage),
-                    estimate,
-                    counted,
-                });
-            }
-
-            // --8<-- [start:counting]
-            // Coulomb counting integrates the measured current, bias and all.
-            let drain = sensors.time_step * measured_current / cell.capacity;
-            counted = (counted.0 - drain, counted.1 - drain);
-            // --8<-- [end:counting]
-            truth = truth_process.transition(&truth, &Vector1::new(current));
+impl Results {
+    /// No runs yet.
+    fn new(options: &Options) -> Self {
+        Self {
+            scores: ScoreSet {
+                double: Scores::new(options),
+                single: Scores::new(options),
+                unallowed: Scores::new(options),
+            },
+            convergence: Vec::new(),
+            precision: (0.0, 0.0),
+            counting_drift: 0.0,
+            run_zero: Vec::new(),
         }
-        csv.finish()?;
-        self.convergence
-            .push(last_unconverged.map_or(0.0, |time| time + sensors.time_step));
-        self.counting_drift = self.counting_drift.max((counted.1 - truth.x).abs());
-        Ok(())
     }
 }
 
-// --8<-- [start:main]
+/// One Monte Carlo run: drives the simulated cell through the profile, runs every estimator on
+/// its readings, scores them and writes the run's CSV.
+fn drive(
+    run: u32,
+    models: &Models,
+    steps: u32,
+    simulator: &mut Simulator,
+    results: &mut Results,
+) -> Result<(), Box<dyn Error>> {
+    let sensors = &models.sensors;
+    let mut estimators = Estimators::new(models)?;
+    // The truth starts rested at the true SoC, which the estimators are not told.
+    let mut truth = Vector2::new(TRUE_INITIAL_SOC, 0.0);
+    let mut counted = (GUESS.0, TRUE_INITIAL_SOC);
+    let mut last_unconverged = None;
+    let mut csv = Csv::create("battery", &format!("run_{run:03}.csv"), &CSV_COLUMNS)?;
+    for step in 0..steps {
+        let index = usize::try_from(step)?;
+        let time = f64::from(step) * sensors.time_step;
+        // Simulate: the current the cell carries now, and what the sensors read.
+        let current = true_current(time);
+        let reading = measure(models, &truth, current, simulator);
+        // Estimate: each estimator updates on the voltage and predicts to the next sample.
+        let estimates = estimators.step(reading, &mut results.scores)?;
+        // Score: each estimate against the truth at this sample.
+        results.scores.double.record(index, time, &estimates.double, &truth)?;
+        results.scores.single.record(index, time, &estimates.single, &truth)?;
+        results
+            .scores
+            .unallowed
+            .record(index, time, &estimates.unallowed, &truth)?;
+        if (estimates.double.soc - truth.x).abs() > CONVERGED_WITHIN {
+            last_unconverged = Some(time);
+        }
+        let difference = (estimates.single.soc - estimates.double.soc).abs();
+        results.precision.0 = results.precision.0.max(difference);
+        if time >= SETTLED_AFTER {
+            results.precision.1 = results.precision.1.max(difference);
+        }
+        csv.row(&[
+            time,
+            current,
+            reading.current,
+            reading.voltage,
+            truth.x,
+            truth.y,
+            estimates.double.soc,
+            estimates.double.polarization,
+            estimates.double.soc_deviation(),
+            estimates.double.covariance.m22.sqrt(),
+            estimates.double.nis,
+            estimates.single.soc,
+            estimates.unallowed.soc,
+            counted.0,
+            counted.1,
+        ])?;
+        if run == 0 {
+            results.run_zero.push(Row {
+                time,
+                truth,
+                measured: (reading.current, reading.voltage),
+                estimate: estimates.double,
+                counted,
+            });
+        }
+        // Advance: the baseline integrates the measured current, and the true cell moves on with
+        // the true current. The truth has no process noise: its only error source is the bias.
+        counted = count_coulombs(counted, reading.current, models);
+        truth = models.process.transition(&truth, &Vector1::new(current));
+    }
+    csv.finish()?;
+    results
+        .convergence
+        .push(last_unconverged.map_or(0.0, |time| time + sensors.time_step));
+    results.counting_drift = results.counting_drift.max((counted.1 - truth.x).abs());
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::from_env(Options {
         seed: 26,
@@ -297,35 +459,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 7200,
         figure: false,
     })?;
-    let mut experiment = Experiment {
-        cell: Cell::nmc_3ah()?,
-        sensors: Sensors::nominal(),
-        steps: options.steps,
-        simulator: Simulator::new(options.seed),
-        scores: (Scores::new(&options), Scores::new(&options), Scores::new(&options)),
-        convergence: Vec::new(),
-        precision: (0.0, 0.0),
-        counting_drift: 0.0,
-        run_zero: Vec::new(),
-    };
+    let models = models()?;
+    // One seeded simulator serves every run, so the same seed reproduces the same table.
+    let mut simulator = Simulator::new(options.seed);
+    let mut results = Results::new(&options);
     for run in 0..options.runs {
-        experiment.drive(run)?;
+        drive(run, &models, options.steps, &mut simulator, &mut results)?;
     }
-    // --8<-- [end:main]
-    report(&experiment, options.runs);
+    report(&results, options.runs);
     if options.figure {
-        for path in figures(&experiment, options.runs)? {
+        for path in figures(&results, options.runs)? {
             println!("figure: {}", path.display());
         }
-        println!("recording: {}", record(&experiment.run_zero)?.display());
+        println!("recording: {}", record(&results.run_zero)?.display());
     }
-    check(&experiment, options.runs)
+    check(&results, options.runs)
 }
 
 /// Prints the harness summary, then the settled statistics.
-fn report(experiment: &Experiment, runs: u32) {
+fn report(results: &Results, runs: u32) {
     println!("{}", Summary::HEADER);
-    let (double, single, unallowed) = &experiment.scores;
+    let ScoreSet {
+        double,
+        single,
+        unallowed,
+    } = &results.scores;
     let estimators = [("EKF f64", double), ("EKF f32", single), ("  no bias in Q0", unallowed)];
     for (name, scores) in estimators {
         println!("{}", scores.metrics.summary(name));
@@ -342,7 +500,7 @@ fn report(experiment: &Experiment, runs: u32) {
             100.0 * scores.settled.2,
         );
     }
-    let mut convergence = experiment.convergence.clone();
+    let mut convergence = results.convergence.clone();
     convergence.sort_by(f64::total_cmp);
     let median = convergence.get(convergence.len() / 2).copied().unwrap_or(f64::NAN);
     let slowest = convergence.last().copied().unwrap_or(f64::NAN);
@@ -350,11 +508,11 @@ fn report(experiment: &Experiment, runs: u32) {
         "within {:.0}% of the true SoC for good after {median:.0} s (median over runs), {slowest:.0} s at worst; \
          coulomb counting from the true SoC drifts {:.3}% at most",
         100.0 * CONVERGED_WITHIN,
-        100.0 * experiment.counting_drift,
+        100.0 * results.counting_drift,
     );
     println!(
         "f32 and f64 SoC estimates differ by at most {:.2e} ({:.2e} after {SETTLED_AFTER} s)",
-        experiment.precision.0, experiment.precision.1,
+        results.precision.0, results.precision.1,
     );
 }
 
@@ -379,8 +537,8 @@ fn settled(per_step: &[f64], runs: u32, dof: u32) -> (f64, f64) {
 
 /// The figures: run 0's SoC against the truth and coulomb counting, its SoC error with the
 /// $\pm 3\sigma$ envelope, and the run-averaged NEES against its 95% bounds.
-fn figures(experiment: &Experiment, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let run_zero = &experiment.run_zero;
+fn figures(results: &Results, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let run_zero = &results.run_zero;
     let minutes = |row: &Row| row.time / 60.0;
     let soc = Figure::new("time (min)", "state of charge (%)")
         .line(
@@ -421,8 +579,8 @@ fn figures(experiment: &Experiment, runs: u32) -> Result<Vec<PathBuf>, Box<dyn E
         )
         .save("battery_error")?;
     let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
-    let nees = experiment.scores.0.metrics.nees_per_step();
-    let unallowed_nees = experiment.scores.2.metrics.nees_per_step();
+    let nees = results.scores.double.metrics.nees_per_step();
+    let unallowed_nees = results.scores.unallowed.metrics.nees_per_step();
     let nees = Figure::new("time (min)", "log₁₀ NEES, averaged over runs")
         .band(
             "95% bounds",
@@ -466,11 +624,11 @@ fn record(run_zero: &[Row]) -> Result<PathBuf, Box<dyn Error>> {
 
 /// Fails if the filter is inconsistent after settling, a run never converges, or single precision
 /// costs more than `PRECISION_TOLERANCE`.
-fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
+fn check(results: &Results, runs: u32) -> Result<(), Box<dyn Error>> {
     let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
     for (name, metrics) in [
-        ("f64", &experiment.scores.0.metrics),
-        ("f32", &experiment.scores.1.metrics),
+        ("f64", &results.scores.double.metrics),
+        ("f32", &results.scores.single.metrics),
     ] {
         let (nees, _) = settled(&metrics.nees_per_step(), runs, STATE_DIMENSION);
         if !(lower..=upper).contains(&nees) {
@@ -489,16 +647,16 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
             .into());
         }
     }
-    let duration = experiment.run_zero.last().map_or(0.0, |row| row.time);
-    if let Some(slowest) = experiment.convergence.iter().copied().reduce(f64::max)
+    let duration = results.run_zero.last().map_or(0.0, |row| row.time);
+    if let Some(slowest) = results.convergence.iter().copied().reduce(f64::max)
         && slowest > duration.min(SETTLED_AFTER)
     {
         return Err(format!("a run took {slowest:.0} s to converge, longer than {SETTLED_AFTER} s").into());
     }
-    if experiment.precision.0 > PRECISION_TOLERANCE {
+    if results.precision.0 > PRECISION_TOLERANCE {
         return Err(format!(
             "f32 and f64 SoC estimates differ by {:.2e}, more than {PRECISION_TOLERANCE:.0e}",
-            experiment.precision.0
+            results.precision.0
         )
         .into());
     }

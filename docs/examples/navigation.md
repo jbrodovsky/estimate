@@ -5,6 +5,16 @@ whatever is available: GNSS, a compass, known landmarks, or a range finder in a 
 system demonstrates more filters than any other example. It is also the walkthrough for
 **implementing `Manifold` yourself** for a product state, until `#[derive(Manifold)]` exists.
 
+The page assumes you have met Bayes' rule and the Kalman filter. Every filter here runs the same
+two steps: predict the state forward with a process model, then update it with a measurement.
+They differ in how they hold the belief. The EKF and the UKF keep a mean and a covariance. The
+particle filter keeps a set of weighted samples. The histogram filter keeps one probability per
+cell of a grid. Each filter gets a short recap where it first appears. The models are given as
+equations first, and each code section then shows how every equation is written as a model:
+the struct, its base trait and its capability traits. [Models](../concepts/models.md) explains
+those two layers. The base trait says what a model is, and each capability trait says one thing
+it can compute for a filter.
+
 Issues: [#24](https://github.com/jbrodovsky/estimate/issues/24) (EKF),
 [#28](https://github.com/jbrodovsky/estimate/issues/28) (UKF, particle filter),
 [#29](https://github.com/jbrodovsky/estimate/issues/29) (histogram),
@@ -16,6 +26,14 @@ Issues: [#24](https://github.com/jbrodovsky/estimate/issues/24) (EKF),
 $$
 x = (p, \theta) \in \mathcal{M} = \mathbb{R}^2 \times SO(2), \qquad \text{tangent space } \mathbb{R}^3.
 $$
+
+A heading is an angle, not a number on a line: $179°$ and $-179°$ are $2°$ apart. So the state
+is not a vector, and a filter cannot add a correction to it or subtract two of them directly. It
+uses two operations in their place. $x \boxplus \delta$ moves a state by a small vector $\delta$,
+and $x_1 \boxminus x_2$ is the small vector that takes $x_2$ to $x_1$. The vectors live in the
+tangent space, here an ordinary $\mathbb{R}^3$, and so do the covariance, the Jacobians and the
+Kalman gain. A state type supplies the two operations and the filters do the rest; see
+[Manifolds](../concepts/manifolds.md).
 
 $\boxplus$ and $\boxminus$ act componentwise:
 
@@ -263,6 +281,16 @@ How the model above maps onto the crate.
 
 ## Code
 
+!!! note "Fixed size only"
+    The pose is a product manifold with a three-dimensional tangent space, so every state and
+    covariance here is fixed-size and stack-allocated. Sensors that report at different times or
+    rates (GNSS, compass, landmarks) are fused by calling `update` once per reading, each with
+    its own fixed-size measurement model; a mixed measurement stream does not need dynamically
+    sized vectors. Particle and grid storage is a separate choice from the state dimension: an
+    array works without an allocator, a `Vec` needs `alloc`. See [Fixed and dynamic
+    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
+    the right choice.
+
 The example is `estimate-examples/examples/navigation.rs`; the state and the models are in the
 `estimate_examples::navigation` module, so the later navigation examples
 ([#28](https://github.com/jbrodovsky/estimate/issues/28),
@@ -274,13 +302,28 @@ The example is `estimate-examples/examples/navigation.rs`; the state and the mod
 cargo run --release -p estimate-examples --example navigation -- --figure
 ```
 
+Each model is a struct holding its parameters, a base trait that names its types, and one
+capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
+they are layered that way; this section is the code for each. The EKF asks a model for the six
+quantities in its equations:
+
+| Math | Trait | Method | Called from |
+|---|---|---|---|
+| $f(x, \tilde u)$ | `GaussianProcess` | `transition` | `predict` |
+| $Q$ | `GaussianProcess` | `process_noise` | `predict` |
+| $F$ | `LinearizeProcess` | `transition_jacobian` | `predict` |
+| $h(x)$ | `GaussianMeasurement` | `observe` | `update` |
+| $R$ | `GaussianMeasurement` | `measurement_noise` | `update` |
+| $H$ | `LinearizeMeasurement` | `observation_jacobian` | `update` |
+
 ### Your own state
 
 A state that is not a vector needs a `Manifold` impl: its tangent dimension, $\boxplus$ and
-$\boxminus$. For a product of manifolds, each operation splits the tangent vector into its parts
-and hands each part to that component's own impl. `Vector2` and `So2` already implement
-`Manifold`, so `Pose` only delegates; the wrap-around lives in `So2`'s $\boxminus$ and is not
-written again here:
+$\boxminus$. `Manifold` is not a model trait. It describes the state, and every model and filter
+is then written for that state type. For a product of manifolds, each operation splits the
+tangent vector into its parts and hands each part to that component's own impl. `Vector2` and
+`So2` already implement `Manifold`, so `Pose` only delegates; the wrap-around lives in `So2`'s
+$\boxminus$ and is not written again here:
 
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:pose"
@@ -298,16 +341,61 @@ $10^{-3}$ rad of $\pm\pi$, where a hand-written $\boxminus$ is most likely to be
 --8<-- "estimate-examples/src/navigation.rs:axioms"
 ```
 
-### The models
+### The process model
 
-The unicycle implements the three process traits. The analytic $F$ is checked against the
-central-difference default to $10^{-7}$ in the module's tests:
+A process model's input is whatever it is handed at each step. Here that is one odometry reading,
+a plain struct:
 
 ```rust
+--8<-- "estimate-examples/src/navigation.rs:odometry"
+```
+
+The model itself is a struct of its parameters and three trait impls. `ProcessModel<Pose>` is the
+base trait: it has no methods, and names the state (`Pose`) and the input (`Odometry`).
+`GaussianProcess` is the model proper. `transition` is $f(x, \tilde u)$ and `process_noise` is
+$Q = G \Sigma_u G^\top + Q_0$, both from [the process model above](#process-model).
+`LinearizeProcess` gives the EKF its Jacobian: `transition_jacobian` is the analytic $F$. It is
+checked against the central-difference default to $10^{-7}$ in the module's tests:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:unicycle_struct"
+
 --8<-- "estimate-examples/src/navigation.rs:unicycle"
 ```
 
-The example builds the models once:
+`transition` returns the noise-free prediction. The model never adds the noise; it describes it
+with $Q$, and the filter adds $Q$ to its covariance in `predict`. $Q$ and $F$ are matrices in the
+tangent space, ordered $(\delta_p, \delta_\theta)$ as `Pose`'s `boxplus` takes them, which is why
+`transition_jacobian` returns a plain `Matrix3` although the state is not a vector. The step
+$\Delta t$ is a field of the struct because the odometry rate is fixed; a model with a varying
+step would take it in its input, as the [tracking example](tracking.md#the-process-model) does.
+
+### The sensors
+
+A measurement model has the same shape. `MeasurementModel<Pose>` is the base trait and names the
+measurement type `Z`. `GaussianMeasurement` is the model: `observe` is $h(x)$ and
+`measurement_noise` is $R$. `LinearizeMeasurement` gives the EKF `observation_jacobian`, $H$.
+
+GNSS is [$z = p + v$](#gnss-position). Its measurement is a point in the plane, a `Vector2`, and
+its $H$ picks the position out of the tangent vector:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:gnss"
+```
+
+The compass is [$z = \theta \boxplus v$](#compass-heading). The model is three one-line methods.
+What makes it right is the base trait: `type Z = So2<f64>` declares the reading to be an angle.
+The filter computes every innovation as $z \boxminus h(x)$ with the measurement type's own
+$\boxminus$, so an `So2` reading wraps and nothing in the model or the filter mentions $\pi$:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:compass"
+```
+
+### Building the models
+
+A model is only its parameters. The example builds the three once, from the
+[scenario](#scenario)'s constants, with a second copy of the unicycle for the simulated truth:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation.rs:models"
@@ -315,10 +403,12 @@ The example builds the models once:
 
 ### The naive baseline
 
-The baseline is the same filter type on $\mathbb{R}^3$. It reuses the models by converting the
-state, and wraps the heading after each prediction, as a navigation engineer would. The one thing
-it does differently is the compass: its measurement is a plain number, so the innovation is
-$z - \theta$:
+The baseline is the same filter type on $\mathbb{R}^3$. The model traits take the state as a type
+parameter, `ProcessModel<X>`, so the same models can be declared a second time for the state
+`Vector3<f64>`. A wrapper type does it by converting the state and forwarding, and wraps the
+heading after each prediction, as a navigation engineer would. The one thing it does differently
+is the compass: its base trait declares `type Z = Vector1<f64>`, a plain number, so the
+innovation is $z - \theta$:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation.rs:naive"
@@ -326,18 +416,33 @@ $z - \theta$:
 
 ### The filters
 
-Both filters start from the same prior. They differ only in their state type:
+Recall the extended Kalman filter's two steps, written for a state on a manifold:
+
+$$
+\begin{aligned}
+\text{predict:}\quad & x^- = f(x, \tilde u), \qquad P^- = F P F^\top + Q \\
+\text{update:}\quad & y = z \boxminus h(x^-), \qquad S = H P^- H^\top + R, \qquad K = P^- H^\top S^{-1} \\
+& x = x^- \boxplus K y, \qquad P = (I - K H) P^- (I - K H)^\top + K R K^\top
+\end{aligned}
+$$
+
+They are the Kalman filter's equations with $\boxminus$ where the innovation is taken and
+$\boxplus$ where the correction is applied. `predict` takes a process model and its input and
+calls `transition`, `process_noise` and `transition_jacobian`. `update` takes a measurement model
+and a reading and calls `observe`, `measurement_noise` and `observation_jacobian`. Nothing in the
+filter is specific to navigation.
+
+Both filters start from the same prior and differ only in their state type. Each 10 Hz epoch runs
+ten odometry predictions, a GNSS update and a compass update, timed for the runtime column. Two
+sensors read at the same instant are two updates, one after the other:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation.rs:filters"
 ```
 
-Each 10 Hz epoch runs ten odometry predictions, a GNSS update and a compass update, timed for the
-runtime column:
-
-```rust
---8<-- "estimate-examples/examples/navigation.rs:updates"
-```
+Each `update` returns a report with the innovation $y$, the NIS $y^\top S^{-1} y$ and the
+log-likelihood of the reading, which the example passes to the [harness](harness.md) for the
+consistency checks.
 
 ## Results
 
@@ -409,30 +514,68 @@ prior are as in the v0.1 scenario. Range noise is 0.3 m and bearing noise is 2°
 cargo run --release -p estimate-examples --example navigation_ukf -- --figure
 ```
 
+### The unscented Kalman filter
+
+The UKF holds the same belief as the EKF, a mean and a covariance, and does without the
+Jacobians. For a tangent space of dimension $n$ it places $2n + 1$ sigma points: the mean, and
+the mean moved both ways along each column $L_i$ of a square root of the covariance,
+$P = L L^\top$:
+
+$$
+\mathcal{X}_0 = \hat x, \qquad
+\mathcal{X}_{\pm i} = \hat x \boxplus \left( \pm \sqrt{n + \lambda}\, L_i \right), \quad i = 1, \dots, n.
+$$
+
+It passes every point through the function itself, $f$ in `predict` and $h$ in `update`, and
+takes the weighted mean and covariance of the results, adding $Q$ or $R$. Where the EKF follows
+the tangent line at one point, the UKF samples the function across the belief's spread, so it
+sees curvature the EKF misses. Here $n = 3$, so there are seven sigma points.
+
+For a model that means the UKF calls `transition`, `process_noise`, `observe` and
+`measurement_noise`, the two `Gaussian` capabilities, and never a Jacobian.
+
+### The landmark model
+
 The landmark model lives in the shared module, beside the pose. Its measurement is a range and a
-bearing, $\mathbb{R} \times SO(2)$, so `RangeBearing` gets its own small `Manifold` impl, and the
-bearing innovation wraps for the same reason the compass's does:
+bearing, $\mathbb{R} \times SO(2)$. A measurement type needs $\boxplus$ and $\boxminus$ as a state
+does: the innovation is $z \boxminus h(x)$, and the UKF averages the sigma points' predicted
+measurements with them. So `RangeBearing` gets its own small `Manifold` impl, and the bearing
+innovation wraps for the same reason the compass's does:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:range_bearing"
+```
+
+The model is [the landmark equations above](#landmark-range-and-bearing). `MeasurementModel`
+names `RangeBearing` as the measurement. `GaussianMeasurement` is `observe`, $h_j(x)$, and
+`measurement_noise`, $R = \operatorname{diag}(\sigma_r^2, \sigma_b^2)$. One `Landmark` value is
+one landmark: it holds that landmark's position $m_j$:
 
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:landmark"
 ```
 
 The empty `LinearizeMeasurement` impl gives the EKF its central-difference Jacobian; the UKF
-needs none. The example builds the odometry model and the landmark field once:
+needs none. The process model is the v0.1 [`Unicycle`](#the-process-model), unchanged. The
+example builds it and the landmark field, a list of `Landmark` models, once:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_ukf.rs:models"
 ```
 
-The UKF and the EKF start from the same prior and differ only in type:
+### The filters
+
+The UKF and the EKF start from the same prior and differ only in type. One function runs an epoch
+for either: ten odometry predictions, then one update per visible landmark, each update handed
+the model of the landmark it saw. Its `where` clause is the whole of what it asks of a filter.
+The UKF moves its sigma points with $\boxplus$ and averages them with $\boxminus$ on `Pose`, so
+nothing in the loop knows that the heading wraps:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_ukf.rs:filters"
 ```
 
-Each epoch runs ten odometry predictions, then one update per visible landmark. The UKF moves its
-sigma points with $\boxplus$ and averages them with $\boxminus$ on `Pose`, so nothing in the loop
-knows that the heading wraps:
+Each epoch calls it once per filter, timed for the runtime column:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_ukf.rs:updates"
@@ -504,19 +647,54 @@ cargo run --release -p estimate-examples --example navigation_pf -- --figure
 | Averaging rates | $\alpha_{\mathrm{slow}}, \alpha_{\mathrm{fast}}$ | 0.02, 0.5 |
 | Monte Carlo | $M$ | 50 runs of 120 s (300 epochs) |
 
+### The particle filter
+
+A particle filter holds the belief as $N$ samples of the state, the particles $x^i$, each with a
+weight $w^i$. It can therefore hold a belief that no mean and covariance describes, such as two
+separate places the robot might be. Its two steps are
+
+$$
+\text{predict:}\quad x^i_k \sim p(x_k \mid x^i_{k-1}, \tilde u_k), \qquad
+\text{update:}\quad w^i_k \propto w^i_{k-1}\; p(z_k \mid x^i_k).
+$$
+
+Predict draws each particle's next state from the process model, noise included. Update multiplies
+each weight by the likelihood of the reading at that particle. Over time most of the weight
+collects on a few particles. When the effective sample size
+$N_{\text{eff}} = 1 / \sum_i (w^i)^2$ falls below $N/2$, the filter resamples: it draws $N$ new
+particles from the old ones in proportion to their weights and makes the weights equal again.
+
+So the particle filter asks a process model for one random draw, `SampleProcess::sample`, and a
+measurement model for one number, `Likelihood::log_likelihood`. It needs no Jacobian, no $Q$ and
+no $R$, and the measurement noise need not be Gaussian.
+
 ### The map and the range finder
 
-The map, the ray caster and the beam model are in the shared module. `RangeFinder` implements
-`Likelihood` and nothing else: the clutter term has no Gaussian form. Its `scan` draws a reading
-from the same mixture, so the simulated sensor and the filter's model agree:
+The map, the ray caster and the beam model are in the shared module. The model's struct holds the
+map and the [beam model](#range-finder-in-a-known-map)'s parameters:
 
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:range_finder"
 ```
 
-The filter reuses the v0.1 `Unicycle` unchanged. The particle filter needs `SampleProcess`, which
-every `GaussianProcess` gets from a blanket impl: it draws tangent noise from $Q$ and moves each
-particle with $\boxplus$.
+`RangeFinder` implements the base trait and `Likelihood`, and nothing else. `log_likelihood` is
+$\log p(z \mid x)$, the sum over the beams of the log of each beam's mixture. The clutter term
+leaves no covariance $R$ that would describe the reading, so there is no `GaussianMeasurement`
+impl, and handing this model to an EKF or a UKF is a compile error:
+
+```rust
+--8<-- "estimate-examples/src/navigation.rs:range_finder_likelihood"
+```
+
+Two inherent methods sit beside the impls. `expected_ranges` casts the beams, $\hat r(x)$, and
+`scan` draws a reading from the same mixture, so the simulated sensor and the filter's model
+agree.
+
+The filter reuses the v0.1 [`Unicycle`](#the-process-model) unchanged. The particle filter needs
+`SampleProcess`, which every `GaussianProcess` gets from a blanket impl in the library: it draws
+tangent noise from $Q$ and moves each particle with $\boxplus$,
+$x' = f(x, \tilde u) \boxplus L \xi$ with $L L^\top = Q$ and $\xi \sim \mathcal{N}(0, I)$. No
+sampling code is written for the unicycle.
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_pf.rs:models"
@@ -625,6 +803,23 @@ grid of poses, on the same drives and scans as a particle filter beside it.
 cargo run --release -p estimate-examples --example navigation_grid -- --figure
 ```
 
+### The histogram filter
+
+The histogram filter is Bayes' rule on a finite set of cells, with sums where the general
+recursion has integrals; the two equations are in
+[the variant above](#variant-grid-localization-histogram-filter). It approximates nothing but the
+discretization, and it holds any belief the cells can show. Its state is a cell index, a `usize`,
+so its models are written for `ProcessModel<usize>` and `MeasurementModel<usize>`. It asks each
+for one number:
+
+| Math | Trait | Method | Called from |
+|---|---|---|---|
+| $\log T(j \mid i, u)$ | `TransitionDensity` | `log_transition(next, cell, input)` | `predict`, for each pair of cells |
+| $\log p(z \mid j)$ | `Likelihood` | `log_likelihood(cell, measurement)` | `update`, for each cell |
+
+Both are logarithms, because a product of many small probabilities underflows. A `usize` is not a
+manifold and has no $\boxplus$; neither trait needs one.
+
 ### The corridor
 
 The corridor is a ring of 20 cells: driving off the end leads back to the start. Ten cells have a
@@ -640,9 +835,13 @@ or a wall at every step:
 | Drive | | 20 moves, once around the ring |
 | Monte Carlo | $M$ | 1000 runs, each starting at a cell drawn from the filter's uniform prior |
 
-The motion is a `TransitionDensity` with a `Neighbourhood`. A move lands on one of three cells, so
-each target cell has three sources, and the prediction costs $3N$ terms instead of $N^2$. The door
-detector is a `Likelihood`:
+Both models are written in the example file, in full. The motion's base trait names the input,
+the commanded move in cells, and its `TransitionDensity` impl returns $\log T(j \mid i, u)$. It
+also implements `Neighbourhood`, which is not a model capability but a hint to the filter:
+`sources` lists the cells a move can have come from. A move lands on one of three cells, so each
+target cell has three sources, and the prediction costs $3N$ terms instead of $N^2$. The door
+detector's base trait names its reading, a `bool`, and its `Likelihood` impl returns
+$\log p(z \mid j)$:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_grid.rs:corridor_models"
@@ -736,7 +935,10 @@ A cell stands for the pose at its centre. The heading bins form a ring, as the c
 --8<-- "estimate-examples/src/navigation.rs:grid"
 ```
 
-The motion is the `Unicycle` of the EKF example, carried onto the grid:
+The motion is the `Unicycle` of the EKF example, carried onto the grid. The histogram filter
+cannot use the unicycle's `GaussianProcess` impl directly, because it needs the probability of a
+move between two given cells, not a mean and a covariance. `GridMotion` is a second model, for
+the state `usize`, built from the first:
 
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:grid_motion"
@@ -753,6 +955,11 @@ bin 35.
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:grid_motion_kernels"
 ```
+
+The trait impls then only look values up. The base trait's input is `()`: the odometry reading
+went into building the model, so `predict` has nothing left to pass. `log_transition` finds the
+offset between the two cells and reads $\log T$ from the source bin's table, and `sources` reads
+the target bin's list:
 
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:grid_motion_density"
@@ -774,19 +981,27 @@ and evaluates only the beam model in the update:
 --8<-- "estimate-examples/src/navigation.rs:grid_range_finder"
 ```
 
+It is the particle filter's [`RangeFinder`](#the-map-and-the-range-finder) declared for the other
+state type. The base trait names the same reading, one range per beam, and `log_likelihood` takes
+a cell where `RangeFinder`'s takes a pose:
+
 ```rust
 --8<-- "estimate-examples/src/navigation.rs:grid_range_finder_likelihood"
 ```
 
-Building the models, the filter, and one epoch:
+The example builds the grid and the range table once:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_grid.rs:grid_models"
 ```
 
+The filter starts from the uniform prior over the free cells:
+
 ```rust
 --8<-- "estimate-examples/examples/navigation_grid.rs:grid_filter"
 ```
+
+One epoch builds the motion model from the odometry reading, predicts, and updates with the scan:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_grid.rs:grid_update"
@@ -925,13 +1140,42 @@ cargo run --release -p estimate-examples --example navigation_rbpf -- --figure
 | Particles | $N$ | 120 for each filter |
 | Monte Carlo | $M$ | 50 runs of 120 s (300 epochs) |
 
+### The Rao-Blackwellized particle filter
+
+A particle filter needs more particles for every dimension it samples. Rao-Blackwellization
+samples only the part of the state that needs it. Here, once the pose $x^n$ is fixed, the biases
+$x^l$ enter the [model above](#variant-map-matching-with-odometry-biases-rbpf) linearly with
+Gaussian noise, which is the Kalman filter's case. So each particle is a sampled pose together
+with its own Kalman filter over the biases: three dimensions are sampled and two are filtered
+exactly.
+
+The RBPF asks its models for the pieces of that conditionally linear form, through two capability
+traits of its own:
+
+| Math | Trait | Method | Returns |
+|---|---|---|---|
+| $f^n$, $A^n$, $Q^n$ | `ConditionallyLinearProcess` | `nonlinear_step` | `base`, `coupling`, `noise` |
+| $f^n \boxplus \delta$ | `ConditionallyLinearProcess` | `couple` | the next $x^n$ |
+| $x^l_{k+1} = A^l x^l_k + f^l + w^l_k$, $w^l_k \sim \mathcal{N}(0, Q^l)$ | `ConditionallyLinearProcess` | `linear_step` | `transition`, `offset`, `noise` |
+| $z = h(x^n) \boxplus (C x^l + e)$, $e \sim \mathcal{N}(0, R)$ | `ConditionallyLinearMeasurement` | `linear_observation` | `offset`, `matrix`, `noise` |
+
+In `predict`, for each particle, the filter calls `nonlinear_step`, draws the increment
+$\delta = A^n x^l + w^n$ from what that particle's Kalman filter believes about $x^l$, applies it
+with `couple`, updates the Kalman filter with $\delta$ as a linear measurement of $x^l$, and
+predicts it with `linear_step`. In `update` it calls `linear_observation`, runs the Kalman update
+in each particle, and adds that update's log-likelihood to the particle's weight.
+
 ### The models
 
 The process model implements `ConditionallyLinearProcess`. Given the pose, the step is
 $f^n \boxplus (A^n x^l + w^n)$ with $f^n$ the turn by the raw gyro reading and
 $A^n = G \operatorname{diag}(\tilde v, -1)$, where $G$ is the unicycle's input Jacobian from the
-shared module. The same type implements `GaussianProcess` on the full state for the bootstrap
-filter, so both filters move their particles with the same distribution:
+shared module. The biases only drift, so `linear_step` returns $A^l = I$, $f^l = 0$ and $Q^l$.
+The same type implements `GaussianProcess` on the full state for the bootstrap
+filter, so both filters move their particles with the same distribution. It therefore has two
+base-trait impls, one per state type: `ProcessModel<(Pose, Vector2<f64>)>` for the RBPF, whose
+state is the pair of the sampled part and the filtered part, and `ProcessModel<BiasedPose>` for
+the bootstrap filter:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_rbpf.rs:odometry"
@@ -945,11 +1189,15 @@ The bootstrap filter's state is a hand-written product manifold, `Pose` and $\ma
 
 The scan depends on the pose only, so for the RBPF it is a `ConditionallyLinearMeasurement` with
 $C = 0$: the update reweights the particles and leaves their bias filters as they are. For the
-bootstrap filter it is the same Gaussian, as a `GaussianMeasurement`:
+bootstrap filter it is the same Gaussian, as a `GaussianMeasurement`, whose density the library
+turns into the `Likelihood` a particle filter calls:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_rbpf.rs:map_matching"
 ```
+
+Both models wrap a shared one and call its methods, so the unicycle and the ray caster are not
+written again:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_rbpf.rs:models"
@@ -1079,9 +1327,14 @@ Four strategies see identical data. Each one is the `Ekf<Pose>` from v0.1 with t
 
 ### The models
 
-A wrapper stores the readings and replays them later, so it holds one `fusion::Models` value that
-knows how to predict and update the EKF, with the sensors in an enum. The delayed horizon also
-needs `PropagateEstimate`, the mean of the process model, to drive its output predictor. Both
+The process and measurement models are the v0.1 [`Unicycle`](#the-process-model),
+[`Gnss` and `Compass`](#the-sensors), with no new model trait. What the wrappers add is one more
+piece of glue. A plain filter is handed a model with every `predict` and `update` call. A wrapper
+stores the readings and replays them later, so it holds one `fusion::Models` value that
+knows how to predict and update the EKF, with the sensors in an enum. `fusion::Models` is not a
+model capability: its `predict` and `update` say which model each stored input and reading goes
+to. The delayed horizon also needs `PropagateEstimate`, the mean of the process model
+$f(\hat x, \tilde u)$, to drive its output predictor. Both
 impls only forward to the v0.1 models:
 
 ```rust
@@ -1095,6 +1348,9 @@ stamp is exactly the time of a stored step:
 --8<-- "estimate-examples/examples/navigation_delayed.rs:strategies"
 ```
 
+The example drives all four through one small trait of its own, `Strategy`, so one loop serves
+them all. Its impls show how each wrapper is called. Both own the EKF and the models, so their
+calls take an input or a reading and a time stamp, and no model.
 A compass reading is on time for rollback and an ordinary update. A late fix makes it restore,
 update and replay. The delayed horizon buffers both until its EKF reaches their stamp:
 

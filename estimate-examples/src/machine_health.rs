@@ -76,6 +76,7 @@ const TWO_TO_THE_32: f64 = 4_294_967_296.0;
 ///
 /// assert_ne!(Maintenance::Run, Maintenance::Repair);
 /// ```
+// --8<-- [start:maintenance]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Maintenance {
     /// Keep running: the machine may degrade.
@@ -83,6 +84,7 @@ pub enum Maintenance {
     /// Repair: the machine is healthy at the next step.
     Repair,
 }
+// --8<-- [end:maintenance]
 
 /// The mode dynamics: degradation while running, and a reset to healthy on repair.
 ///
@@ -112,6 +114,7 @@ pub enum Maintenance {
 /// assert_eq!(degradation.log_transition(&HEALTHY, &WORN, &Maintenance::Run)?, f64::NEG_INFINITY);
 /// # Ok::<(), estimate::FilterError>(())
 /// ```
+// --8<-- [start:degradation]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Degradation {
     /// $p_{\mathrm{HW}}$.
@@ -121,6 +124,7 @@ pub struct Degradation {
     /// $p_{\mathrm{HF}}$.
     healthy_to_faulty: f64,
 }
+// --8<-- [end:degradation]
 
 impl Degradation {
     /// The degradation model from its per-step probabilities.
@@ -295,19 +299,27 @@ impl Degradation {
 }
 
 // --8<-- [start:transition]
+// Layer 1, what the model is: a process on a mode index (0, 1 or 2), driven by the maintenance
+// input. A `usize` is not a manifold, and the base trait does not ask it to be.
 impl ProcessModel<usize> for Degradation {
     type Input = Maintenance;
 }
 
+// Layer 2, what it can compute: the log-probability of one transition. This is the only process
+// capability the model has. There is no `GaussianProcess` impl, because a jump between three
+// modes has no mean f(x) or covariance Q. The histogram filter's `predict` calls this once for
+// every pair of cells.
 impl TransitionDensity<usize> for Degradation {
     type Scalar = f64;
 
-    /// log Π_ij(u), with i = mode and j = next.
+    /// log Π_ij(u), with i = mode and j = next. An impossible jump is log 0 = -∞.
     fn log_transition(&self, next: &usize, mode: &usize, maintenance: &Maintenance) -> Result<f64, FilterError> {
         Ok(self.probability(*next, *mode, *maintenance)?.ln())
     }
 }
 
+// Which cells `predict` sums over for each destination. The default is every cell, which is right
+// for three modes; a large grid would list only the cells a step can reach.
 impl Neighbourhood for Degradation {}
 // --8<-- [end:transition]
 
@@ -331,6 +343,7 @@ impl Neighbourhood for Degradation {}
 /// assert!(levels.log_likelihood(&FAULTY, &1.0)? > levels.log_likelihood(&HEALTHY, &1.0)?);
 /// # Ok::<(), estimate::FilterError>(())
 /// ```
+// --8<-- [start:likelihood]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VibrationLevels {
     /// The mean log levels $\mu_m$, by mode.
@@ -339,11 +352,15 @@ pub struct VibrationLevels {
     pub deviations: [f64; MODE_COUNT],
 }
 
-// --8<-- [start:likelihood]
+// Layer 1, what the model is: a sensor on the mode index whose reading is one number, the log
+// RMS vibration.
 impl MeasurementModel<usize> for VibrationLevels {
     type Z = f64;
 }
 
+// Layer 2, what it can compute: the log-density of a reading given the mode. The noise happens
+// to be Gaussian, but the state is a mode index, so there is no h(x) to differentiate and no
+// `GaussianMeasurement` impl. The histogram filter's `update` calls this once per cell.
 impl Likelihood<usize> for VibrationLevels {
     type Scalar = f64;
 
@@ -399,6 +416,7 @@ impl Likelihood<usize> for VibrationLevels {
 /// assert!((step.offset.y - 0.0025).abs() < 1e-12);
 /// # Ok::<(), estimate::FilterError>(())
 /// ```
+// --8<-- [start:switching_trend]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwitchingTrend {
     /// The mode dynamics $\Pi(u)$.
@@ -418,6 +436,7 @@ pub struct SwitchingTrend {
     /// The trend's covariance $P_0$ for a new or repaired machine.
     pub reset_covariance: Matrix2<f64>,
 }
+// --8<-- [end:switching_trend]
 
 impl SwitchingTrend {
     /// The trend's dynamics into a mode: $(A, b(m), Q(m))$, or the reset after a repair.
@@ -481,11 +500,19 @@ impl SwitchingTrend {
 }
 
 // --8<-- [start:trend]
+// Layer 1, what the model is: a process on the pair (mode, trend), driven by the maintenance
+// input.
 impl ProcessModel<(usize, Vector2<f64>)> for SwitchingTrend {
     type Input = Maintenance;
 }
 
+// Layer 2, what it can compute for the RBPF: a draw of the sampled part (the mode), and the
+// linear-Gaussian step of the other part (the trend) given that draw. The type parameters are the
+// sampled part `usize`, the scalar, and the linear part's dimension. The RBPF's `predict` calls
+// `nonlinear_step` and then `linear_step` once per particle.
 impl ConditionallyLinearProcess<usize, f64, U2> for SwitchingTrend {
+    // The dimension of the part of the mode's step that depends on the trend: zero, since the
+    // mode jumps by Π whatever the trend is.
     type Coupling = U0;
 
     /// m_{k+1} ~ Π_{m_k ·}(u): the prior proposal.
@@ -503,10 +530,12 @@ impl ConditionallyLinearProcess<usize, f64, U2> for SwitchingTrend {
         )?))
     }
 
+    /// With no coupling, the mode is what `nonlinear_step` drew.
     fn couple(&self, base: &usize, _increment: &OVector<f64, U0>) -> usize {
         *base
     }
 
+    /// (A, b(m_{k+1}), Q(m_{k+1})): each particle's Kalman filter predicts with these.
     fn linear_step(
         &self,
         _previous: &usize,
@@ -538,19 +567,23 @@ impl ConditionallyLinearProcess<usize, f64, U2> for SwitchingTrend {
 /// assert_eq!(observation.matrix, Matrix1x2::new(1.0, 0.0));
 /// # Ok::<(), estimate::FilterError>(())
 /// ```
+// --8<-- [start:sensor]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrendSensor {
     /// The measurement noise variance $r$.
     pub noise: f64,
 }
 
-// --8<-- [start:sensor]
+// Layer 1, what the model is: a sensor on the pair (mode, trend) that reads one number.
 impl MeasurementModel<(usize, Vector2<f64>)> for TrendSensor {
     type Z = Vector1<f64>;
 }
 
+// Layer 2, what it can compute for the RBPF: the reading as a linear function of the trend, given
+// the mode. The RBPF's `update` calls this once per particle, runs that particle's Kalman update
+// with it, and weights the particle by the innovation's likelihood.
 impl ConditionallyLinearMeasurement<usize, f64, U2> for TrendSensor {
-    /// y = 0 ⊞ (C ξ + v).
+    /// y = 0 ⊞ (C ξ + v): an offset, the matrix C and the noise r. None depends on the mode here.
     fn linear_observation(&self, _mode: &usize) -> Result<LinearObservation<Vector1<f64>, f64, U2>, FilterError> {
         Ok(LinearObservation {
             offset: Vector1::zeros(),

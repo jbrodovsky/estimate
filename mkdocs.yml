@@ -25,6 +25,8 @@ theme:
     - navigation.indexes
     - navigation.footer
     - content.code.copy
+    # Choosing "Fixed size" or "Dynamic" in one tab group switches every group on the site.
+    - content.tabs.link
     - search.highlight
   palette:
     - media: "(prefers-color-scheme: light)"

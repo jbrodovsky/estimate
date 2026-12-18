@@ -333,6 +333,7 @@ pub const NMC_POINTS: usize = 11;
 /// assert!((cell.polarization_resistance * cell.polarization_capacitance - 30.0).abs() < 1e-9);
 /// # Ok::<(), estimate_battery::OcvError>(())
 /// ```
+// --8<-- [start:cell]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell<T> {
     /// Capacity $C_{\mathrm{cap}}$, in ampere-seconds.
@@ -348,6 +349,7 @@ pub struct Cell<T> {
     /// The open-circuit voltage curve.
     pub ocv: Ocv<T, NMC_POINTS>,
 }
+// --8<-- [end:cell]
 
 impl<T: RealField + Copy> Cell<T> {
     /// A representative 3 Ah cylindrical NMC cell.
@@ -450,7 +452,6 @@ impl<T: RealField + Copy> Sensors<T> {
     }
 }
 
-// --8<-- [start:process]
 /// The cell's dynamics, discretized exactly under a zero-order hold on the current.
 ///
 /// ```math
@@ -493,6 +494,11 @@ impl<T: RealField + Copy> Sensors<T> {
 /// assert!(state.x.abs() < 1e-9);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
+// --8<-- [start:process]
+// The process model. The dynamics are linear with fixed matrices, so no trait is implemented by
+// hand: `LinearProcess` implements `ProcessModel` (its input is the measured current, as a
+// 1-vector), `GaussianProcess` (f = A x + B u, and Q) and `LinearizeProcess` (F = A) from the
+// three matrices built here. The filter's `predict` calls them.
 pub fn process<T: RealField + Copy>(
     cell: &Cell<T>,
     sensors: &Sensors<T>,
@@ -509,7 +515,6 @@ pub fn process<T: RealField + Copy>(
 }
 // --8<-- [end:process]
 
-// --8<-- [start:terminal_voltage]
 /// The terminal voltage at the measured current $\tilde I$.
 ///
 /// ```math
@@ -536,6 +541,7 @@ pub fn process<T: RealField + Copy>(
 /// assert!((voltage.x - 4.11).abs() < 1e-9);
 /// # Ok::<(), estimate_battery::OcvError>(())
 /// ```
+// --8<-- [start:terminal_voltage]
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalVoltage<'a, T: RealField> {
     /// The cell.
@@ -546,10 +552,14 @@ pub struct TerminalVoltage<'a, T: RealField> {
     pub current: T,
 }
 
+// Layer 1, what the model is: a sensor on the state (SoC, V1) whose reading is one voltage, held
+// in a 1-vector.
 impl<T: RealField + Copy> MeasurementModel<Vector2<T>> for TerminalVoltage<'_, T> {
     type Z = Vector1<T>;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: the expected reading h(x) and its variance
+// R. The EKF's and the UKF's `update` both call these.
 impl<T: RealField + Copy> GaussianMeasurement<Vector2<T>> for TerminalVoltage<'_, T> {
     /// $h(x) = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I$.
     fn observe(&self, state: &Vector2<T>) -> Vector1<T> {
@@ -563,6 +573,8 @@ impl<T: RealField + Copy> GaussianMeasurement<Vector2<T>> for TerminalVoltage<'_
     }
 }
 
+// What the EKF also needs: the Jacobian H, exact from the OCV curve's slope. The UKF never calls
+// this.
 impl<T: RealField + Copy> LinearizeMeasurement<Vector2<T>> for TerminalVoltage<'_, T> {
     /// $H = [\operatorname{OCV}'(\text{SoC}) \quad -1]$.
     fn observation_jacobian(&self, state: &Vector2<T>) -> Result<Matrix1x2<T>, FilterError> {
@@ -692,7 +704,6 @@ where
     }
 }
 
-// --8<-- [start:estimator]
 /// The SoC estimator: the cell, its process, and a Gaussian filter, stepped once per sample.
 ///
 /// Each step updates on the voltage $z_k$ at the current $\tilde I_k$, then predicts to the next
@@ -721,6 +732,7 @@ where
 /// assert!((unscented_soc - 0.9).abs() < 0.01);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
+// --8<-- [start:estimator]
 #[derive(Clone, Debug)]
 pub struct SocEstimator<T: RealField, F = Ekf<Vector2<T>>> {
     /// The cell.
@@ -732,7 +744,11 @@ pub struct SocEstimator<T: RealField, F = Ekf<Vector2<T>>> {
     /// The filter on $(\text{SoC}, V_1)$.
     filter: F,
 }
+// --8<-- [end:estimator]
 
+// The bounds on `F` are the whole contract between the estimator and its filter: it starts from a
+// prior, predicts through the cell's `LinearProcess`, and updates on a `TerminalVoltage`. The EKF
+// and the UKF both satisfy them, because the two models implement what each filter asks for.
 impl<T, F> SocEstimator<T, F>
 where
     T: RealField + Copy,
@@ -810,13 +826,18 @@ where
     /// assert_eq!(estimator.step(1.0, f64::NAN).err(), Some(FilterError::NonFinite));
     /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
+    // --8<-- [start:estimator_step]
     pub fn step(&mut self, current: T, voltage: T) -> Result<Estimate<T>, FilterError> {
+        // The measurement model for this sample. It holds the current measured at the same
+        // instant, so a new one is built every step.
         let sensor = TerminalVoltage {
             cell: &self.cell,
             sensors: &self.sensors,
             current,
         };
+        // Work on a copy, so that an error from either call leaves `self.filter` as it was.
         let mut filter = self.filter.clone();
+        // Update: correct the belief with the voltage read at this sample.
         let report = filter.update(&sensor, &Vector1::new(voltage))?;
         let estimate = Estimate {
             soc: filter.belief().mean().x,
@@ -824,12 +845,13 @@ where
             covariance: filter.belief().covariance().dense(),
             nis: report.nis(),
         };
+        // Predict: move the belief to the next sample, with this sample's current held.
         filter.predict(&self.process, &Vector1::new(current))?;
         self.filter = filter;
         Ok(estimate)
     }
+    // --8<-- [end:estimator_step]
 }
-// --8<-- [end:estimator]
 
 /// The prior standard deviation of $V_1$ for a rested cell, in volts.
 const RESTED_POLARIZATION_DEVIATION: f64 = 0.002;
@@ -893,7 +915,6 @@ impl<T: RealField + Copy> Aging<T> {
     }
 }
 
-// --8<-- [start:aging_process]
 /// The augmented cell's dynamics, with $R_0$ and $c = 1/C_{\mathrm{cap}}$ as slow random walks.
 ///
 /// The cell's dynamics, with the two parameters moved into the state:
@@ -941,6 +962,7 @@ impl<T: RealField + Copy> Aging<T> {
 /// assert!(state.x.abs() < 1e-9);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
+// --8<-- [start:aging_process_struct]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgingProcess<T: RealField> {
     /// $\eta \Delta t$, in seconds.
@@ -954,6 +976,7 @@ pub struct AgingProcess<T: RealField> {
     /// $\operatorname{diag}(Q_0, \sigma_R^2, \sigma_c^2)$.
     model_error: Matrix4<T>,
 }
+// --8<-- [end:aging_process_struct]
 
 impl<T: RealField + Copy> AgingProcess<T> {
     /// The augmented process for a cell, its sensors and the aging assumptions.
@@ -1012,10 +1035,15 @@ impl<T: RealField + Copy> AgingProcess<T> {
     }
 }
 
+// --8<-- [start:aging_process]
+// Layer 1, what the model is: a process on the state (SoC, V1, R0, c), driven by the measured
+// current, held in a 1-vector.
 impl<T: RealField + Copy> ProcessModel<Vector4<T>> for AgingProcess<T> {
     type Input = Vector1<T>;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: the mean f(x, I) and the covariance Q(x).
+// The EKF's and the UKF's `predict` both call these. Q depends on the state, through c.
 impl<T: RealField + Copy> GaussianProcess<Vector4<T>> for AgingProcess<T> {
     /// $f(x, \tilde I) = (\text{SoC} - \eta \Delta t c \tilde I,\ a V_1 + R_1 (1 - a) \tilde I,\ R_0,\ c)$.
     fn transition(&self, state: &Vector4<T>, current: &Vector1<T>) -> Vector4<T> {
@@ -1041,6 +1069,7 @@ impl<T: RealField + Copy> GaussianProcess<Vector4<T>> for AgingProcess<T> {
     }
 }
 
+// What the EKF also needs: the Jacobian F, written out. The UKF never calls this.
 impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
     /// $F$: the identity, with $a$ for $V_1$ and $-\eta \Delta t \tilde I$ coupling $c$ into
     /// the SoC.
@@ -1053,7 +1082,6 @@ impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
 }
 // --8<-- [end:aging_process]
 
-// --8<-- [start:aging_voltage]
 /// The terminal voltage of the augmented cell, with $R_0$ taken from the state.
 ///
 /// ```math
@@ -1081,6 +1109,7 @@ impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
 /// assert!((voltage.x - 4.08).abs() < 1e-9);
 /// # Ok::<(), estimate_battery::OcvError>(())
 /// ```
+// --8<-- [start:aging_voltage]
 #[derive(Clone, Copy, Debug)]
 pub struct AgingVoltage<'a, T: RealField> {
     /// The cell, for its OCV curve. Its $R_0$ is not used, since it is in the state.
@@ -1091,10 +1120,13 @@ pub struct AgingVoltage<'a, T: RealField> {
     pub current: T,
 }
 
+// Layer 1, what the model is: the same one-voltage reading, now on the four-element state.
 impl<T: RealField + Copy> MeasurementModel<Vector4<T>> for AgingVoltage<'_, T> {
     type Z = Vector1<T>;
 }
 
+// Layer 2, what it can compute for a Gaussian filter: h(x) and R(x), both reading R0 from the
+// state.
 impl<T: RealField + Copy> GaussianMeasurement<Vector4<T>> for AgingVoltage<'_, T> {
     /// $h(x) = \operatorname{OCV}(\text{SoC}) - V_1 - R_0 \tilde I$.
     fn observe(&self, state: &Vector4<T>) -> Vector1<T> {
@@ -1109,6 +1141,7 @@ impl<T: RealField + Copy> GaussianMeasurement<Vector4<T>> for AgingVoltage<'_, T
     }
 }
 
+// What the EKF also needs: the Jacobian H, with a column for R0. The UKF never calls this.
 impl<T: RealField + Copy> LinearizeMeasurement<Vector4<T>> for AgingVoltage<'_, T> {
     /// $H = [\operatorname{OCV}'(\text{SoC}) \quad -1 \quad -\tilde I \quad 0]$.
     fn observation_jacobian(&self, state: &Vector4<T>) -> Result<Matrix1x4<T>, FilterError> {
@@ -1240,7 +1273,6 @@ impl<T: RealField + Copy> AgingEstimate<T> {
     }
 }
 
-// --8<-- [start:aging_estimator]
 /// The augmented estimator of SoC, $V_1$, $R_0$ and $c = 1/C_{\mathrm{cap}}$, stepped per sample.
 ///
 /// The same loop as [`SocEstimator`] on $x = (\text{SoC}, V_1, R_0, c)$, with [`AgingProcess`]
@@ -1319,6 +1351,7 @@ where
     /// assert_eq!(unknown.err(), Some(estimate::FilterError::NonFinite));
     /// # Ok::<(), estimate_battery::OcvError>(())
     /// ```
+    // --8<-- [start:aging_estimator_new]
     pub fn new(
         cell: Cell<T>,
         sensors: &Sensors<T>,
@@ -1333,6 +1366,7 @@ where
             aging.series_resistance_deviation,
             aging.inverse_capacity_deviation,
         );
+        // The prior mean of the two parameters is the datasheet's R0 and 1 / capacity.
         let mean = Vector4::new(soc, T::zero(), cell.series_resistance, T::one() / cell.capacity);
         let covariance = Matrix4::from_diagonal(&deviations.component_mul(&deviations));
         Ok(Self {
@@ -1342,6 +1376,7 @@ where
             sensors: *sensors,
         })
     }
+    // --8<-- [end:aging_estimator_new]
 
     /// Takes one sample: updates on the voltage, then predicts to the next sample.
     ///
@@ -1392,7 +1427,6 @@ where
         Ok(estimate)
     }
 }
-// --8<-- [end:aging_estimator]
 
 /// The bytes of one [`Sample`] in a recording: three little-endian `f32`.
 pub const SAMPLE_BYTES: usize = 12;

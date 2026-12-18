@@ -4,6 +4,17 @@ Estimate the 3-D orientation of a rigid body from a gyroscope, corrected by an a
 (which way is down) and a magnetometer (which way is north). The example covers both perturbation
 conventions on SO(3), and how the choice changes the Jacobians.
 
+The page assumes you have met the extended Kalman filter (EKF). One idea is added to it. A
+rotation is not a vector: it has three degrees of freedom, it is stored as a unit quaternion of
+four numbers, and two rotations cannot be added or subtracted. So the filter keeps its estimate as
+a rotation and its *error* as an ordinary 3-vector $\delta$, a small rotation about the estimate.
+Two operations connect them. $R \boxplus \delta$ applies the small rotation $\delta$ to $R$, and
+$R_1 \boxminus R_2$ is the small rotation that separates two rotations. The covariance $P$ is a
+$3 \times 3$ matrix over $\delta$. With those, the EKF's equations stand as they are, with
+$\boxplus$ where the vector form adds and $\boxminus$ where it subtracts.
+[Manifolds](../concepts/manifolds.md) covers the idea in general. Each section below gives the
+model as equations first, and [Code](#code) then shows how each equation is written as a model.
+
 Issues: [#25](https://github.com/jbrodovsky/estimate/issues/25) (EKF),
 [#31](https://github.com/jbrodovsky/estimate/issues/31) (UKF)
 
@@ -143,6 +154,14 @@ How the model above maps onto the crate.
 
 ## Code
 
+!!! note "Fixed size only"
+    The state is a rotation, an `So3`, whose tangent space always has three dimensions, so every
+    type here is fixed-size and stack-allocated and the code works under `no_std`. The two
+    sensors are fused by calling `update` once for each, with its own fixed-size model. There is
+    nothing for a dynamically sized state to add. See [Fixed and dynamic
+    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
+    the right choice.
+
 The example is `estimate-examples/examples/attitude.rs`; the models are in the
 `estimate_examples::attitude` module, so the [UKF comparison](#ukf-comparison),
 `estimate-examples/examples/attitude_ukf.rs`, imports them unchanged.
@@ -151,25 +170,64 @@ The example is `estimate-examples/examples/attitude.rs`; the models are in the
 cargo run --release -p estimate-examples --example attitude -- --figure
 ```
 
-### The models
+Each model is a struct holding its parameters, a base trait that names its types, and one
+capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
+they are layered that way; this section is the code for each.
 
-$f$, $h$, $Q$ and $R$ do not depend on the perturbation side, so each is implemented once, for any
-`P: Perturbation`. The Jacobians do, so `LinearizeProcess` and `LinearizeMeasurement` are
-implemented once per side. Gyro integration turns the body, $R \operatorname{Exp}(\tilde\omega
-\Delta t)$, whichever side the filter perturbs:
+### The state
+
+The state type is the library's `So3<f64, P>`. It already implements `Manifold`, so $\boxplus$,
+$\boxminus$ and the choice between $q$ and $-q$ described in [State](#state) come with it, and the
+example writes no manifold of its own. The [tracking example](tracking.md#the-radar) writes a
+small one by hand, for a range and bearing. `P` is the perturbation side, `Right` or `Left`: a
+marker type with no data. It selects which of the two definitions of $\boxplus$ applies, and so
+which frame the error $\delta$ and its covariance are expressed in.
+
+### The gyroscope
+
+The gyroscope is the process model. This is the usual arrangement in an attitude filter. The
+gyro's reading is not a measurement to update on. It is the input $u$ that drives each
+prediction, and the gyro's noise becomes the process noise $Q$. So `ProcessModel` names the
+reading, a `Vector3<f64>` of body rates, as its `Input`.
+
+`GaussianProcess` is the model itself: `transition` is
+$f(R, \tilde\omega) = R \operatorname{Exp}(\tilde\omega \Delta t)$ and `process_noise` is
+$Q = \sigma_g^2 \Delta t\, I_3$, both from [the process model above](#process-model). Neither
+depends on the perturbation side, so these impls are written once, for any `P: Perturbation`.
+`LinearizeProcess` gives the EKF its Jacobian $F$. That is a derivative with respect to $\delta$,
+so it does depend on the side, and it is written once per side:
 
 ```rust
 --8<-- "estimate-examples/src/attitude.rs:gyroscope"
 ```
 
-The accelerometer and the magnetometer are one type, a known world vector seen in the body frame:
+The state is the trait's type parameter, `ProcessModel<So3<f64, P>>`, and that is what lets one
+struct be a model of two state types. The EKF's `predict` calls `transition`, `process_noise`
+and `transition_jacobian`; the compiler picks the Jacobian impl from the filter's side.
+`transition` returns the noise-free rotation. The model never adds noise; it describes it by $Q$,
+and the filter adds $Q$ to its covariance.
+
+### The vector sensors
+
+The accelerometer and the magnetometer are one type, a known world vector seen in the body frame,
+with the vector as a field. `MeasurementModel` names the measurement type, a plain `Vector3<f64>`,
+so the innovation $z \boxminus h(R)$ is an ordinary subtraction. `GaussianMeasurement` is the
+model: `observe` is $h(R) = R^\top \mathbf{v}$ and `measurement_noise` is $\sigma^2 I_3$, from
+[What is observed](#what-is-observed). They are written once for either side.
+`LinearizeMeasurement` is $H$, again once per side:
 
 ```rust
 --8<-- "estimate-examples/src/attitude.rs:vector_sensor"
 ```
 
-The module's tests check each analytic $F$ and $H$ against the central-difference defaults, on
-both sides, to $10^{-6}$. The example builds the models once:
+The EKF's `update` calls `observe`, `measurement_noise` and `observation_jacobian`. The module's
+tests check each analytic $F$ and $H$ against the central-difference defaults, on both sides, to
+$10^{-6}$. Leaving a `Linearize` impl empty would use those defaults instead.
+
+### Building the models
+
+The example builds one gyroscope and two vector sensors, from the [scenario](#scenario)'s
+constants:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude.rs:models"
@@ -177,22 +235,40 @@ both sides, to $10^{-6}$. The example builds the models once:
 
 ### The filters
 
-Each filter is the same call with a different side, and with the covariance reset on, since the
-first corrections are large:
+Recall the EKF's two steps, here in their manifold form:
+
+$$
+\begin{aligned}
+\text{predict:}\quad & x^- = f(x, u), \qquad P^- = F P F^\top + Q \\
+\text{update:}\quad & y = z \boxminus h(x^-), \qquad S = H P^- H^\top + R, \qquad K = P^- H^\top S^{-1} \\
+& x = x^- \boxplus K y, \qquad P = (I - K H) P^- (I - K H)^\top + K R K^\top
+\end{aligned}
+$$
+
+`predict` takes the gyroscope and one gyro reading. `update` takes a vector sensor and its
+reading. After an update, $P$ is still expressed about $x^-$, and the mean has moved to $x$. The
+covariance reset, $P \leftarrow G P G^\top$, re-expresses it about $x$. It matters when the
+correction $K y$ is large, as the first ones here are, so it is on. Each filter is the same call
+with a different side:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude.rs:filter"
 ```
 
-The accelerometer update is gated on its NIS. `update` commits the posterior before it returns,
-so the gate runs the update on a clone and keeps it only if it passes:
+The accelerometer update is gated. The normalized innovation squared (NIS), $y^\top S^{-1} y$,
+says how surprising a reading is given what the filter expected. For a consistent filter and a
+3-vector reading it follows $\chi^2_3$, so a NIS above the 99.9% quantile marks a reading the
+model does not explain, here a burst of linear acceleration. `update` commits the posterior
+before it returns its report, so the gate runs the update on a clone and keeps it only if it
+passes:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude.rs:gate"
 ```
 
 Each 10 Hz epoch runs ten gyro predictions, the gated accelerometer update and the magnetometer
-update:
+update. Nothing requires one `predict` per `update`: the filter is predicted whenever an input
+arrives and updated whenever a measurement does.
 
 ```rust
 --8<-- "estimate-examples/examples/attitude.rs:epoch"
@@ -350,16 +426,46 @@ A run has **converged** once its attitude error stays under 5° to the end of th
 
 ### The code
 
+**The UKF on a manifold.** The unscented Kalman filter does not linearize. It represents the
+belief by $2n + 1$ sigma points, sends each through $f$ or $h$ as written, and takes the weighted
+mean and covariance of the results; the [tracking example](tracking.md#the-unscented-kalman-filter)
+gives the equations. Here $n = 3$, so there are seven points: the mean rotation, and the mean
+turned a little either way about three axes,
+
+$$
+\mathcal{X}_0 = R, \qquad
+\mathcal{X}_{\pm i} = R \boxplus \left(\pm\sqrt{(n + \lambda) P}\right)_i, \quad i = 1, 2, 3 .
+$$
+
+The predicted measurements are 3-vectors and are averaged as usual. The predicted states are
+rotations, which cannot be averaged by adding them up. Their mean is the rotation $\bar R$ about
+which the weighted deviations cancel, $\sum_i w_i\, (\mathcal{Y}_i \boxminus \bar R) = 0$, and the
+library finds it by iteration.
+
+**The models** are not touched. The UKF's `predict` calls `GaussianProcess::transition` on each
+sigma point and `process_noise` once. Its `update` calls `GaussianMeasurement::observe` on each
+sigma point and `measurement_noise` once. It never calls `transition_jacobian` or
+`observation_jacobian`. Those impls stay on the models for the EKF, and a model without them
+would still run here. Sigma points are placed with $\boxplus$ and compared with $\boxminus$, both
+from the state's `Manifold` impl, so the UKF runs on either perturbation side.
+
 Each filter is one line, from the same prior:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude_ukf.rs:filters"
 ```
 
-Everything else is written once, against a private trait that names what the example needs:
-`Filter` with a Gaussian belief on $SO(3)$, `Predict<Gyroscope>`,
-`Update<VectorSensor, Report = GaussianReport<f64, U3>>` and `Clone`. The EKF and the UKF both
-implement it. The epoch is the one above, with the filter type generic:
+**One loop for two filter types.** Everything else is written once, against a private trait that
+names what the example needs of a filter. Its supertraits are the library's filter traits with
+this example's models filled in: `Filter` with a Gaussian belief on $SO(3)$, `Predict<Gyroscope>`,
+`Update<VectorSensor>` with a Gaussian report, and `Clone` for the gate. The blanket impl gives
+the trait to every type that meets them, so the EKF and the UKF both have it:
+
+```rust
+--8<-- "estimate-examples/examples/attitude_ukf.rs:attitude_filter"
+```
+
+The epoch is the one above, with the filter type generic:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude_ukf.rs:epoch"

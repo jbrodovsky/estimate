@@ -16,6 +16,15 @@
 //! | [`TransitionDensity`]    | $\log p(x' \mid x, u)$                     | Histogram           | v0.2      |
 //! | [`Likelihood`]           | $\log p(z \mid x)$                         | PF, Histogram, RBPF | v0.2      |
 //!
+//! The two layers do different jobs. A base trait says what the model is: which state it is
+//! about, and what its input or measurement type is. A capability says what the model can
+//! compute: a mean and covariance, a random draw, or a log-density. They are separate traits
+//! because not every problem has every capability (a count has no $R$, a discrete mode has no
+//! Jacobian), so a model implements only the ones that are true of it, and handing it to a
+//! filter that needs another is a compile error. Every [`GaussianProcess`] is also a
+//! [`SampleProcess`], and every [`GaussianMeasurement`] a [`Likelihood`], through blanket impls,
+//! so a model written for the EKF runs unchanged in a particle filter.
+//!
 //! Time enters through `Input`: a model that needs $\Delta t$ takes it there, so the filter
 //! never knows about time.
 //!

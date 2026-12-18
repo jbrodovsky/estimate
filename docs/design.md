@@ -110,7 +110,8 @@ decisions that shape the code.
     domain without changing the workflow. Chosen by James, 2026-12-08.
 18. **User-guide code is compiled:** pages include code from tested sources with
     `pymdownx.snippets` (`--8<-- "path:section"`), so it cannot go stale. Getting started pulls
-    from `estimate/tests/getting_started.rs`.
+    from `estimate/tests/getting_started.rs`, and the Models page from
+    `estimate/tests/models_guide.rs`.
 19. **The embedded demonstration (#26):** the battery example's model and filter live in
     `estimate-battery`, a `no_std` crate generic over the scalar, compiled unchanged into the
     desktop example and into `estimate-battery/firmware`, a cortex-m-rt binary for

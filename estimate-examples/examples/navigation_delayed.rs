@@ -20,6 +20,36 @@
 //! A sweep then raises the longest delay to 1 s and 3 s, where the output predictor bridges
 //! longer gaps and the rollback history grows. See `docs/examples/navigation.md`.
 //!
+//! # The models
+//!
+//! The three models are the v0.1 ones, from `estimate-examples/src/navigation.rs`, and this file
+//! adds no model traits to them. What it adds is the glue the fusion wrappers need. A wrapper
+//! stores inputs and readings and applies them later, so it cannot be handed a model with each
+//! call. It holds one value that knows how to predict and update the filter.
+//!
+//! | Item | What it is | Traits it implements | Who calls it |
+//! |---|---|---|---|
+//! | `Unicycle`, `Gnss`, `Compass` | the motion and the two sensors, on `Pose` | as in `navigation`: `GaussianProcess`, `GaussianMeasurement` and the linearization traits | the EKF, in every strategy |
+//! | `Reading` | a stored measurement: a fix or a heading | none; an enum, so one buffer holds both sensors | the wrappers store it |
+//! | `Navigation` | the three models together | `fusion::Models<Ekf<Pose>>` (`predict`, `update`) | `Rollback` and `DelayedHorizon`, whenever they apply or replay a step |
+//! | `Navigation` | | `fusion::PropagateEstimate` (`propagate`), the mean $f(\hat x, \tilde u)$ | `DelayedHorizon`'s output predictor |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `rollback_capacity`, `measurement_slots` | size the wrappers' buffers from the longest delay |
+//! | `Reading`, `Navigation` | what the wrappers store, and how they drive the EKF |
+//! | `Strategy` | one interface over the plain EKF and the two wrappers, so one loop drives all four |
+//! | `Scenario` | the models and the prior; `Scenario::drive` simulates a drive and its delayed fixes |
+//! | `advance` | one epoch of one strategy: predict each tick, take the compass, take the fixes due |
+//! | `Strategies` | the four filters of one run: `new` builds them, `step` advances each, `presents` reads them |
+//! | `run_drive`, `experiment` | one Monte Carlo run, and all runs at one delay setting |
+//! | `Metrics`, `Outcome` | the record of one strategy, and of one delay setting |
+//! | `main` | runs the three delay settings, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example navigation_delayed`. It prints the
 //! harness summary for each strategy, the errors and along-track bias, the memory of each wrapper
 //! and the sweep. It writes one CSV per run under `target/examples/navigation_delayed/`, and
@@ -140,6 +170,9 @@ struct Navigation {
     compass: Compass,
 }
 
+// `fusion::Models` is not a model trait. It is the recipe a wrapper replays: which process model
+// predicts the filter, and which measurement model each stored reading goes to. Both methods
+// forward to the EKF's own `predict` and `update` with the v0.1 models.
 impl Models<Ekf<Pose>> for Navigation {
     type Input = Odometry;
     type Measurement = Reading;
@@ -156,6 +189,8 @@ impl Models<Ekf<Pose>> for Navigation {
     }
 }
 
+// The delayed horizon's output predictor carries a point estimate, with no covariance, from the
+// delayed filter's time to the present. It needs only the process model's mean.
 impl PropagateEstimate<Ekf<Pose>> for Navigation {
     /// The output predictor's step, the unicycle's mean: $\hat x \leftarrow f(\hat x, \tilde u)$.
     fn propagate(&self, state: &Pose, odometry: &Odometry) -> Result<Pose, FilterError> {
@@ -201,6 +236,8 @@ impl Strategy for Ekf<Pose> {
 }
 
 // --8<-- [start:rollback]
+// Rollback owns the EKF and the models, so its calls take the input or the reading and a time
+// stamp, and no model.
 impl<const N: usize> Strategy for Rollback<Ekf<Pose>, Navigation, usize, N> {
     fn odometry(&mut self, _navigation: &Navigation, odometry: &Odometry, tick: usize) -> Result<usize, FilterError> {
         self.predict(*odometry, tick).map(|()| 0)
@@ -222,6 +259,8 @@ impl<const N: usize> Strategy for Rollback<Ekf<Pose>, Navigation, usize, N> {
 // --8<-- [end:rollback]
 
 // --8<-- [start:horizon]
+// The delayed horizon is stepped once per tick with that tick's odometry. Readings are handed
+// over as they arrive and wait in its buffer.
 impl<const D: usize, const K: usize> Strategy for DelayedHorizon<Ekf<Pose>, Navigation, usize, D, K> {
     fn odometry(&mut self, _navigation: &Navigation, odometry: &Odometry, tick: usize) -> Result<usize, FilterError> {
         self.step(*odometry, tick).map(|report| report.rejected)
@@ -350,6 +389,8 @@ impl Scenario {
         let mut arrival_ticks = Vec::with_capacity(scored);
         let mut time = 0.0;
         for tick in 1..=ticks {
+            // The truth follows the command and picks up slip; the reading is the command plus
+            // the noise the unicycle's Q describes.
             let commanded = WEAVE.command(time + 0.5 * ODOMETRY_STEP);
             truth = simulator.advance(&self.truth_motion, &truth, &commanded)?;
             odometry.push(Odometry {
@@ -358,6 +399,8 @@ impl Scenario {
             });
             time += ODOMETRY_STEP;
             if tick.is_multiple_of(TICKS_PER_EPOCH) && epochs.len() < scored {
+                // Both sensors read the truth now. The compass reading is delivered now; the fix
+                // is stamped now and delivered `arrival - tick` ticks later.
                 let fix = simulator.measure(&self.navigation.gnss, &truth)?;
                 let heading = simulator.measure(&self.navigation.compass, &truth)?;
                 let arrival = tick.saturating_add(delays.random_range(shortest..=delay_ticks));
@@ -404,6 +447,7 @@ fn advance<S: Strategy>(
     let first = last.saturating_sub(TICKS_PER_EPOCH).saturating_add(1);
     let mut rejected = 0_usize;
     for tick in first..=last {
+        // Predict to this tick with the odometry reading that ends there.
         let odometry = tick
             .checked_sub(1)
             .and_then(|index| drive.odometry.get(index))
@@ -416,6 +460,8 @@ fn advance<S: Strategy>(
                 innovations.push((epoch, nis));
             }
         }
+        // The late fixes that reach the filter at this tick, each with the stamp of when it was
+        // taken. What a strategy does with that stamp is the whole difference between them.
         if !on_time {
             for &index in drive.arrivals.get(tick).into_iter().flatten() {
                 let fix = drive.epochs.get(index).ok_or("an arrival with no fix")?;
@@ -596,6 +642,7 @@ fn experiment<const D: usize, const N: usize, const K: usize>(
         epoch_times: Vec::new(),
     };
     for run in 0..options.runs {
+        // Each run has its own streams, so the three delay settings see the same truths.
         let mut simulator = Simulator::new(options.seed.wrapping_add(u64::from(run)));
         let mut delays = StdRng::seed_from_u64((options.seed ^ DELAY_SEED_OFFSET).wrapping_add(u64::from(run)));
         let drive = scenario.drive(&mut simulator, &mut delays, scored, D)?;
@@ -610,6 +657,90 @@ fn experiment<const D: usize, const N: usize, const K: usize>(
     Ok(outcome)
 }
 
+/// The four filters that follow one drive.
+struct Strategies<const D: usize, const N: usize, const K: usize> {
+    /// The plain EKF, handed each fix when it arrives.
+    on_arrival: Ekf<Pose>,
+    /// The EKF inside the rollback wrapper, with a history of `N` steps.
+    rollback: Rollback<Ekf<Pose>, Navigation, usize, N>,
+    /// The EKF inside the delayed-horizon estimator, `D` ticks behind, with `K` measurement slots.
+    horizon: DelayedHorizon<Ekf<Pose>, Navigation, usize, D, K>,
+    /// The plain EKF, handed each fix at its stamp.
+    reference: Ekf<Pose>,
+}
+
+impl<const D: usize, const N: usize, const K: usize> Strategies<D, N, K> {
+    /// Starts the four strategies from the same prior, at tick 0.
+    fn new(scenario: &Scenario) -> Result<Self, FilterError> {
+        let navigation = scenario.navigation;
+        let (prior_mean, prior_covariance) = scenario.prior;
+        // --8<-- [start:strategies]
+        let start = Ekf::new(prior_mean, Dense::new(prior_covariance)?)?;
+        let on_arrival = start.clone();
+        // Each wrapper takes the filter, the models and the time the filter is at.
+        let rollback = Rollback::<_, _, usize, N>::new(start.clone(), navigation, 0);
+        let horizon = DelayedHorizon::<_, _, usize, D, K>::new(start.clone(), navigation, 0)?;
+        let reference = start;
+        // --8<-- [end:strategies]
+        Ok(Self {
+            on_arrival,
+            rollback,
+            horizon,
+            reference,
+        })
+    }
+
+    /// Advances every strategy through one epoch of the drive, each timed for the runtime column,
+    /// and records the GNSS NIS of the two plain EKFs.
+    fn step(
+        &mut self,
+        navigation: &Navigation,
+        drive: &Drive,
+        epoch: usize,
+        outcome: &mut Outcome,
+    ) -> Result<(), Box<dyn Error>> {
+        // The fixes each strategy took this epoch, as (epoch of the fix, NIS). Only the plain EKF
+        // reports a NIS; the wrappers apply their fixes later or more than once.
+        let mut innovations = Vec::new();
+        outcome
+            .on_arrival
+            .estimate
+            .time(|| advance(&mut self.on_arrival, navigation, drive, epoch, false, &mut innovations))?;
+        for &(index, nis) in &innovations {
+            outcome.on_arrival.gnss.record_nis(index, nis, 2);
+        }
+        innovations.clear();
+        // The reference is the only strategy handed its fixes on time.
+        outcome
+            .reference
+            .estimate
+            .time(|| advance(&mut self.reference, navigation, drive, epoch, true, &mut innovations))?;
+        for &(index, nis) in &innovations {
+            outcome.reference.gnss.record_nis(index, nis, 2);
+        }
+        outcome
+            .rollback
+            .estimate
+            .time(|| advance(&mut self.rollback, navigation, drive, epoch, false, &mut innovations))?;
+        let rejected = outcome
+            .horizon
+            .estimate
+            .time(|| advance(&mut self.horizon, navigation, drive, epoch, false, &mut innovations))?;
+        outcome.rejected = outcome.rejected.saturating_add(rejected);
+        Ok(())
+    }
+
+    /// Each strategy's estimate at the present, in printing order.
+    fn presents(&self) -> [(Pose, Option<Matrix3<f64>>); 4] {
+        [
+            Strategy::present(&self.on_arrival),
+            Strategy::present(&self.rollback),
+            Strategy::present(&self.horizon),
+            Strategy::present(&self.reference),
+        ]
+    }
+}
+
 /// Runs the four strategies through one drive, recording into `outcome`.
 fn run_drive<const D: usize, const N: usize, const K: usize>(
     scenario: &Scenario,
@@ -619,64 +750,32 @@ fn run_drive<const D: usize, const N: usize, const K: usize>(
     outcome: &mut Outcome,
 ) -> Result<(), Box<dyn Error>> {
     let navigation = scenario.navigation;
-    let (prior_mean, prior_covariance) = scenario.prior;
-    // --8<-- [start:strategies]
-    let start = Ekf::new(prior_mean, Dense::new(prior_covariance)?)?;
-    let mut on_arrival = start.clone();
-    let mut rollback = Rollback::<_, _, usize, N>::new(start.clone(), navigation, 0);
-    let mut horizon = DelayedHorizon::<_, _, usize, D, K>::new(start.clone(), navigation, 0)?;
-    let mut reference = start;
-    // --8<-- [end:strategies]
+    let mut strategies = Strategies::<D, N, K>::new(scenario)?;
     let lag = D.saturating_div(TICKS_PER_EPOCH);
     let mut reference_history: Vec<Ekf<Pose>> = Vec::with_capacity(drive.epochs.len());
-    let mut innovations = Vec::new();
+    // Odometry runs on past the last scored epoch, until the last fix has arrived.
     let epochs = drive.odometry.len().saturating_div(TICKS_PER_EPOCH);
     for epoch in 0..epochs {
-        innovations.clear();
-        outcome
-            .on_arrival
-            .estimate
-            .time(|| advance(&mut on_arrival, &navigation, drive, epoch, false, &mut innovations))?;
-        for &(index, nis) in &innovations {
-            outcome.on_arrival.gnss.record_nis(index, nis, 2);
-        }
-        innovations.clear();
-        outcome
-            .reference
-            .estimate
-            .time(|| advance(&mut reference, &navigation, drive, epoch, true, &mut innovations))?;
-        for &(index, nis) in &innovations {
-            outcome.reference.gnss.record_nis(index, nis, 2);
-        }
-        outcome
-            .rollback
-            .estimate
-            .time(|| advance(&mut rollback, &navigation, drive, epoch, false, &mut innovations))?;
-        let rejected = outcome
-            .horizon
-            .estimate
-            .time(|| advance(&mut horizon, &navigation, drive, epoch, false, &mut innovations))?;
-        outcome.rejected = outcome.rejected.saturating_add(rejected);
+        // Filter: every strategy takes this epoch's ticks and the readings due in them.
+        strategies.step(&navigation, drive, epoch, outcome)?;
 
         // The delayed EKF has every fix stamped up to its time, in the reference's order, so it is
         // the reference `lag` epochs ago.
         if let Some(past) = epoch.checked_sub(lag).and_then(|past| reference_history.get(past)) {
-            if horizon.delayed_time() != stamp(epoch.saturating_sub(lag)) {
+            if strategies.horizon.delayed_time() != stamp(epoch.saturating_sub(lag)) {
                 return Err("the delayed EKF is not at the expected time".into());
             }
-            outcome.horizon_difference = outcome.horizon_difference.max(difference(horizon.filter(), past));
+            outcome.horizon_difference = outcome
+                .horizon_difference
+                .max(difference(strategies.horizon.filter(), past));
         }
-        reference_history.push(reference.clone());
+        reference_history.push(strategies.reference.clone());
 
+        // Score: each strategy's estimate at the present against the truth, while there is one.
         let Some(reading) = drive.epochs.get(epoch) else {
             continue;
         };
-        let presents = [
-            Strategy::present(&on_arrival),
-            Strategy::present(&rollback),
-            Strategy::present(&horizon),
-            Strategy::present(&reference),
-        ];
+        let presents = strategies.presents();
         let metrics = [
             &mut outcome.on_arrival,
             &mut outcome.rollback,
@@ -686,20 +785,8 @@ fn run_drive<const D: usize, const N: usize, const K: usize>(
         for (metrics, present) in metrics.into_iter().zip(&presents) {
             metrics.record(epoch, reading.time, present, &reading.truth)?;
         }
-        let poses = presents.map(|(pose, _)| pose);
         if let Some(csv) = csv.as_mut() {
-            let mut row = vec![
-                reading.time,
-                reading.truth.position.x,
-                reading.truth.position.y,
-                reading.truth.heading.radians(),
-            ];
-            row.extend(
-                poses
-                    .iter()
-                    .flat_map(|pose| [pose.position.x, pose.position.y, pose.heading.radians()]),
-            );
-            csv.row(&row)?;
+            csv.row(&csv_row(reading, &presents))?;
         }
         if run == 0 {
             outcome.epoch_times.push(reading.time);
@@ -708,11 +795,27 @@ fn run_drive<const D: usize, const N: usize, const K: usize>(
     // Every fix is in: rollback has applied each at its stamp, as the reference did.
     outcome.rollback_difference = outcome
         .rollback_difference
-        .max(difference(rollback.filter(), &reference));
+        .max(difference(strategies.rollback.filter(), &strategies.reference));
     if let Some(csv) = csv {
         csv.finish()?;
     }
     Ok(())
+}
+
+/// One CSV row: the time and the truth, then each strategy's pose.
+fn csv_row(reading: &Epoch, presents: &[(Pose, Option<Matrix3<f64>>); 4]) -> Vec<f64> {
+    let mut row = vec![
+        reading.time,
+        reading.truth.position.x,
+        reading.truth.position.y,
+        reading.truth.heading.radians(),
+    ];
+    row.extend(
+        presents
+            .iter()
+            .flat_map(|(pose, _)| [pose.position.x, pose.position.y, pose.heading.radians()]),
+    );
+    row
 }
 
 /// The CSV columns, one row per epoch.

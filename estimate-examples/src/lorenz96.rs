@@ -47,7 +47,7 @@ use estimate::model::{
     GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
     SampleProcess,
 };
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, SMatrix, SVector};
 use rand::Rng;
 
 use crate::Simulator;
@@ -129,6 +129,7 @@ fn stencils(values: &[f64]) -> Vec<Stencil> {
 /// let still = DVector::from_element(40, 8.0);
 /// assert!((model.transition(&still, &()) - &still).amax() < 1e-12);
 /// ```
+// --8<-- [start:model]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lorenz96 {
     /// The forcing $F$; the system is chaotic for $F = 8$.
@@ -140,6 +141,7 @@ pub struct Lorenz96 {
     /// The model error variance $q$ added to every variable once per observation interval.
     pub model_error: f64,
 }
+// --8<-- [end:model]
 
 impl Lorenz96 {
     /// The standard benchmark: $F = 8$, $\Delta t = 0.05$ in five RK4 substeps of $h = 0.01$.
@@ -404,10 +406,14 @@ fn apply_tangent_linear(coefficients: &[(f64, f64)], perturbation: &[f64], produ
 }
 
 // --8<-- [start:process]
+// Layer 1, what the model is: a process on a state whose length is set at run time. The
+// observation interval is fixed and nothing drives the system, so there is no input.
 impl ProcessModel<DVector<f64>> for Lorenz96 {
     type Input = ();
 }
 
+// Layer 2, what it can compute: the mean f(x) and the covariance Q. The EKF and the UKF call
+// both in `predict`; the UKF calls `transition` once per sigma point.
 impl GaussianProcess<DVector<f64>> for Lorenz96 {
     /// $f(x) = \Phi_{\Delta t}(x)$.
     fn transition(&self, state: &DVector<f64>, _input: &()) -> DVector<f64> {
@@ -420,11 +426,60 @@ impl GaussianProcess<DVector<f64>> for Lorenz96 {
     }
 }
 
-/// $F$ by central differences: $2n$ extra flow evaluations per predict.
+// What the EKF also needs: the Jacobian F. The impl is empty, so `transition_jacobian` keeps
+// its default: central differences of `transition`, 2n extra flow evaluations per predict.
 impl LinearizeProcess<DVector<f64>> for Lorenz96 {}
 // --8<-- [end:process]
 
-// --8<-- [start:tangent_linear]
+// The same model on a fixed-size state, for any dimension N known at compile time. The state is
+// a stack-allocated `SVector<f64, N>`, nothing is allocated, and a state of the wrong length
+// does not compile. This is the "Fixed size" tab on the Lorenz-96 page; the examples run the
+// dynamic impls above, because their dimension is a command-line option.
+// --8<-- [start:process_fixed]
+impl<const N: usize> ProcessModel<SVector<f64, N>> for Lorenz96 {
+    type Input = ();
+}
+
+impl<const N: usize> GaussianProcess<SVector<f64, N>> for Lorenz96 {
+    /// $f(x) = \Phi_{\Delta t}(x)$: the same RK4 substeps, on stack vectors.
+    fn transition(&self, state: &SVector<f64, N>, _input: &()) -> SVector<f64, N> {
+        let step = self.time_step;
+        let mut state = *state;
+        for _ in 0..self.substeps {
+            let first = self.fixed_derivative(&state);
+            let second = self.fixed_derivative(&(state + first * (step / 2.0)));
+            let third = self.fixed_derivative(&(state + second * (step / 2.0)));
+            let fourth = self.fixed_derivative(&(state + third * step));
+            state += (first + second * 2.0 + third * 2.0 + fourth) * (step / 6.0);
+        }
+        state
+    }
+
+    /// $Q = q I_n$. The size comes from the type, not from the state.
+    fn process_noise(&self, _state: &SVector<f64, N>, _input: &()) -> SMatrix<f64, N, N> {
+        SMatrix::identity() * self.model_error
+    }
+}
+
+impl<const N: usize> LinearizeProcess<SVector<f64, N>> for Lorenz96 {}
+
+impl Lorenz96 {
+    /// $\dot x_i = (x_{i+1} - x_{i-2})\, x_{i-1} - x_i + F$ on a fixed-size state.
+    fn fixed_derivative<const N: usize>(&self, state: &SVector<f64, N>) -> SVector<f64, N> {
+        // The ring, started `shift` places on: `ring(1)` yields x_{i+1} where `ring(0)` yields x_i.
+        let ring = |shift: usize| state.iter().copied().cycle().skip(shift);
+        let rates = ring(N.saturating_sub(2))
+            .zip(ring(N.saturating_sub(1)))
+            .zip(ring(0))
+            .zip(ring(1))
+            .map(|(((second_previous, previous), current), next)| {
+                (next - second_previous) * previous - current + self.forcing
+            });
+        SVector::from_iterator(rates)
+    }
+}
+// --8<-- [end:process_fixed]
+
 /// The Lorenz-96 process with the analytic Jacobian.
 ///
 /// The tangent-linear model replaces finite differences. The same $f$ and $Q$ as the
@@ -446,23 +501,30 @@ impl LinearizeProcess<DVector<f64>> for Lorenz96 {}
 /// assert!((analytic - finite_differences).amax() < 1e-6);
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:tangent_linear]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TangentLinear(pub Lorenz96);
 
+// Layer 1: the same state and input as the model it wraps.
 impl ProcessModel<DVector<f64>> for TangentLinear {
     type Input = ();
 }
 
+// Layer 2: the same f and Q, passed straight through.
 impl GaussianProcess<DVector<f64>> for TangentLinear {
+    /// $f(x) = \Phi_{\Delta t}(x)$, from the wrapped model.
     fn transition(&self, state: &DVector<f64>, input: &()) -> DVector<f64> {
         self.0.transition(state, input)
     }
 
+    /// $Q = q I_n$, from the wrapped model.
     fn process_noise(&self, state: &DVector<f64>, input: &()) -> DMatrix<f64> {
         self.0.process_noise(state, input)
     }
 }
 
+// The one capability that differs: the EKF's `predict` gets the analytic Jacobian. A model
+// may return an error here, and the filter passes it on.
 impl LinearizeProcess<DVector<f64>> for TangentLinear {
     /// $F = M = \partial \Phi_{\Delta t} / \partial x$, integrated alongside the state.
     fn transition_jacobian(&self, state: &DVector<f64>, _input: &()) -> Result<DMatrix<f64>, FilterError> {
@@ -476,7 +538,6 @@ impl LinearizeProcess<DVector<f64>> for TangentLinear {
 }
 // --8<-- [end:tangent_linear]
 
-// --8<-- [start:sampled]
 /// The Lorenz-96 process for sampling filters, drawing its model error one variable at a time.
 ///
 /// Every [`GaussianProcess`] is already a [`SampleProcess`], but that blanket impl factors $Q$
@@ -505,14 +566,20 @@ impl LinearizeProcess<DVector<f64>> for TangentLinear {
 /// assert_eq!(perfect, Lorenz96::standard(0.0).flow(&state));
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:sampled]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampled(pub Lorenz96);
 
+// Layer 1: the same state and input as the model it wraps.
 impl ProcessModel<DVector<f64>> for Sampled {
     type Input = ();
 }
 
+// Layer 2: one random draw of the next state, written directly. The EnKF calls `sample` once
+// per member in `predict`, with its own generator. `Sampled` has no `GaussianProcess` impl; if
+// it had one, the library's blanket `SampleProcess` would conflict with this one.
 impl SampleProcess<DVector<f64>> for Sampled {
+    /// A draw $x' = \Phi_{\Delta t}(x) + \sqrt{q}\, \xi$.
     fn sample<R: rand::Rng + ?Sized>(
         &self,
         state: &DVector<f64>,
@@ -542,7 +609,6 @@ fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
     radius * (std::f64::consts::TAU * uniform(rng)).cos()
 }
 
-// --8<-- [start:every_other]
 /// The measurement of every other variable, $x_1, x_3, \dots, x_{n-1}$, with independent noise.
 ///
 /// In 0-based indices the observed variables are $0, 2, 4, \dots$; the odd ones are recovered
@@ -573,16 +639,21 @@ fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
 /// assert_eq!(sensor.observation_jacobian(&state)? * &state, sensor.observe(&state));
 /// # Ok::<(), FilterError>(())
 /// ```
+// --8<-- [start:every_other]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EveryOther {
     /// The observation noise $\sigma_o$.
     pub deviation: f64,
 }
 
+// Layer 1, what the model is: a measurement of a run-time-sized state, itself a vector whose
+// length (half the state's) is set at run time.
 impl MeasurementModel<DVector<f64>> for EveryOther {
     type Z = DVector<f64>;
 }
 
+// Layer 2, what it can compute: the mean h(x) and the covariance R. Every filter here calls
+// both in `update`: the EKF, the UKF and the EnKF.
 impl GaussianMeasurement<DVector<f64>> for EveryOther {
     /// $h(x) = (x_0, x_2, x_4, \dots)$.
     fn observe(&self, state: &DVector<f64>) -> DVector<f64> {
@@ -596,6 +667,7 @@ impl GaussianMeasurement<DVector<f64>> for EveryOther {
     }
 }
 
+// What the EKF also needs: the Jacobian H, here exact and constant.
 impl LinearizeMeasurement<DVector<f64>> for EveryOther {
     /// $H$: row $j$ is $e_{2j}^\top$ (0-based).
     fn observation_jacobian(&self, state: &DVector<f64>) -> Result<DMatrix<f64>, FilterError> {
@@ -891,6 +963,23 @@ mod tests {
         let model = Lorenz96::standard(0.0);
         let climatology = Climatology::new(&model, dimension, 1, &mut Simulator::new(seed)).unwrap();
         climatology.starts.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn the_fixed_size_model_matches_the_dynamic_one() {
+        let model = Lorenz96::standard(0.1);
+        let dynamic = DVector::from_iterator(40, (0..40_u32).map(|index| 8.0 + f64::from(index).sin()));
+        let fixed = SVector::<f64, 40>::from_column_slice(dynamic.as_slice());
+        let (next_dynamic, next_fixed) = (model.transition(&dynamic, &()), model.transition(&fixed, &()));
+        assert_eq!(next_dynamic.as_slice(), next_fixed.as_slice());
+        assert_eq!(
+            model.process_noise(&dynamic, &()).as_slice(),
+            model.process_noise(&fixed, &()).as_slice()
+        );
+        // Both linearize by the same central differences.
+        let jacobian_dynamic = model.transition_jacobian(&dynamic, &()).unwrap();
+        let jacobian_fixed = model.transition_jacobian(&fixed, &()).unwrap();
+        assert_eq!(jacobian_dynamic.as_slice(), jacobian_fixed.as_slice());
     }
 
     // --8<-- [start:jacobian_test]

@@ -6,6 +6,17 @@ no `dyn Filter`):
 - `Predict<P>`: push the belief through a process model
 - `Update<H>`: condition the belief on a measurement
 
+These are the two steps of the [Bayes recursion](bayesian-estimation.md). A program calls them in
+a loop, once per time step or once per reading: `filter.predict(&motion, &input)?` takes the
+belief at step $k-1$ to the prior at step $k$, and `filter.update(&sensor, &reading)?` takes that
+prior to the posterior. [Getting started](../getting-started.md) has a complete loop.
+
+`P` and `H` are your model types. Each filter implements `Predict<P>` only for process models
+with the capabilities it needs (`GaussianProcess` for a Kalman filter, `SampleProcess` for a
+particle filter), and likewise `Update<H>`. So the loop above is the same for every filter, and
+passing a model a filter cannot use is a compile error. [Models](models.md) lists which
+capability each filter asks for.
+
 ## Errors
 
 The core never panics. Every failure (an innovation covariance that is not positive definite,

@@ -7,17 +7,49 @@
 //! rejects. The truth is integrated at 2 kHz, and the gyro reports the mean body rate over each of
 //! its samples. Each flight is simulated once, and every filter runs on it: the EKF of the
 //! `attitude` example, the UKF, and the UKF with its covariance reset on, the same reset the EKF
-//! applies after each update. The UKF needs no Jacobian: it uses only the `GaussianProcess` and
-//! `GaussianMeasurement` impls of the same `Gyroscope` and `VectorSensor`. See
-//! `docs/examples/attitude.md`.
+//! applies after each update. See `docs/examples/attitude.md`.
 //!
-//! There are three experiments, each on its own flights:
+//! # The models
+//!
+//! No model is written for this example. They are the ones `attitude` uses, defined in
+//! `estimate-examples/src/attitude.rs`:
+//!
+//! | Model | What it is | Traits it implements | Which of them the UKF calls |
+//! |---|---|---|---|
+//! | `Gyroscope` | the process, $f(R, \tilde\omega) = R \operatorname{Exp}(\tilde\omega \Delta t)$ and $Q$ | `ProcessModel`, `GaussianProcess`, `LinearizeProcess` per side | `GaussianProcess`: `transition` at each of the 7 sigma points, `process_noise` once |
+//! | `VectorSensor` | the accelerometer and the magnetometer, $h(R) = R^\top \mathbf{v}$ and $R$ | `MeasurementModel`, `GaussianMeasurement`, `LinearizeMeasurement` per side | `GaussianMeasurement`: `observe` at each sigma point, `measurement_noise` once |
+//!
+//! The UKF needs no Jacobian, so the `Linearize*` impls go unused by it. It does lean on the
+//! state's `Manifold` impl more than the EKF does: sigma points are placed with $\boxplus$ and
+//! averaged with an iterated $\boxminus$.
+//!
+//! # The experiments
+//!
+//! There are three, each on its own flights:
 //!
 //! - a stress test from a 150° initial attitude error, with both perturbation sides and the harness
 //!   summary for each filter;
 //! - a sweep of the initial error from 10° to 170°, counting the runs that converge;
 //! - a sweep of the tumble rate from one to 64 turns in 4 s, about a fixed axis and with the rate
 //!   vector coning about it, judged by the NEES during the tumble.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `AttitudeFilter` | a private trait naming what the example asks of a filter, so the rest is written once for the EKF and the UKF |
+//! | `Scenario`, `body_rate` | what makes one experiment's flights differ, and the true motion |
+//! | `Models` | the gyroscope, the two vector sensors and the gate, built as in `attitude` |
+//! | `simulate` | one flight: the truth and every sensor reading |
+//! | `surfaced`, `gated_update`, `epoch` | the predict/update recursion for one epoch of any filter |
+//! | `Metrics`, `RunLog` | one filter's scores over the runs, and over one run |
+//! | `track` | one filter through one flight: filter, score, log |
+//! | `Side::fly` | builds the three filters on one perturbation side and tracks each |
+//! | `run` | the Monte Carlo loop of one scenario |
+//! | `sweep`, `rate_sweep` | the two sweeps, each a loop of `run` over scenarios |
+//! | `main` | the three experiments, their tables, the figures and the checks |
+//!
+//! # Running it
 //!
 //! Run it with `cargo run -p estimate-examples --example attitude_ukf`. It prints the harness
 //! summary for the stress test, then a table for each sweep and the runtime per step. It writes
@@ -111,9 +143,14 @@ const PROPAGATIONS_AGREE: f64 = 1e-9;
 /// State dimension $n$, the NEES degrees of freedom.
 const STATE_DIMENSION: u32 = 3;
 
+// --8<-- [start:attitude_filter]
 /// A Gaussian filter on $SO(3)$ that runs the `attitude` models: the EKF or a UKF.
 ///
 /// The example's code is written once against this, so the filter type is the only difference.
+/// The supertraits are the library's filter traits with this example's models filled in:
+/// `Predict<Gyroscope>` is "can predict with the gyroscope model", and each filter implements it
+/// for whatever capabilities it needs of that model (the EKF asks for `LinearizeProcess`, the UKF
+/// does not).
 trait AttitudeFilter<P: Perturbation>:
     Filter<State = So3<f64, P>, Belief = Gaussian<So3<f64, P>, Dense<f64, U3>>>
     + Predict<Gyroscope>
@@ -129,6 +166,7 @@ impl<P: Perturbation, F> AttitudeFilter<P> for F where
         + Clone
 {
 }
+// --8<-- [end:attitude_filter]
 
 /// What makes one experiment's flights differ.
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +296,10 @@ struct Models {
 }
 
 impl Models {
-    /// The scenario's models.
+    /// The scenario's models: the same three values the `attitude` example builds.
+    ///
+    /// Nothing here says which filter will use them. The EKF and the UKF are handed these same
+    /// models, and each calls the capabilities it needs.
     fn new() -> Self {
         let dip = DIP_DEGREES.to_radians();
         Self {
@@ -299,10 +340,12 @@ fn simulate(
     models: &Models,
     simulator: &mut Simulator,
 ) -> Result<Vec<Readings>, FilterError> {
+    // The truth starts exactly the initial error from the identity, about a uniformly random axis.
     let axis = standard_normal_vector(simulator)
         .try_normalize(f64::EPSILON)
         .unwrap_or_else(Vector3::x);
     let mut truth: So3<f64, Right> = So3::from_rotation_vector(&(axis * scenario.initial_error.to_radians()));
+    // The truth is stepped with the filters' process model, at a finer step and without noise.
     let truth_motion = Gyroscope {
         time_step: GYRO_STEP / f64::from(TRUTH_STEPS_PER_SAMPLE),
         noise_density: 0.0,
@@ -321,10 +364,13 @@ fn simulate(
                 truth = truth_motion.transition(&truth, &rate);
                 integrated += rate;
             }
+            // The gyro reading: the mean rate over the sample, plus white noise.
             let noise = standard_normal_vector(simulator);
             rates.push(integrated / f64::from(TRUTH_STEPS_PER_SAMPLE) + noise * gyro_noise);
         }
         truth = canonical(&truth);
+        // In a burst the accelerometer senses gravity plus a linear acceleration. That sensor is
+        // the simulator's alone; the filters keep the model without the burst.
         let burst = in_burst(epoch);
         let specific_force = VectorSensor {
             reference: models.accelerometer.reference
@@ -401,10 +447,15 @@ fn epoch<P: Perturbation, F: AttitudeFilter<P>>(
     gate: f64,
     failures: &mut u32,
 ) -> Result<Reports, FilterError> {
+    // Predict: once per gyro sample, with the reading as the process model's input. The EKF
+    // calls `transition` and `transition_jacobian` at its mean; the UKF calls `transition` at
+    // each sigma point.
     for rate in &readings.rates {
         surfaced(filter.predict(&models.gyroscope, rate), failures)?;
     }
+    // Update on gravity, unless the NIS says the reading is not gravity alone.
     let accelerometer = gated_update(filter, &models.accelerometer, &readings.acceleration, gate, failures)?;
+    // Update on the field direction.
     let magnetometer = surfaced(filter.update(&models.magnetometer, &readings.field), failures)?;
     Ok((accelerometer, magnetometer))
 }
@@ -545,7 +596,67 @@ impl Metrics {
     }
 }
 
+/// One filter's run, epoch by epoch, before it is added to its [`Metrics`].
+#[derive(Debug, Default)]
+struct RunLog {
+    /// The estimate, as a body-to-world rotation with the right perturbation.
+    estimates: Vec<So3<f64, Right>>,
+    /// The attitude error $\lVert \hat R \boxminus R \rVert$, in degrees.
+    errors: Vec<f64>,
+    /// The NEES.
+    nees: Vec<f64>,
+    /// Once the gate is armed and outside bursts: accelerometer updates rejected, and epochs.
+    rejections: (u32, u32),
+}
+
+impl Metrics {
+    /// Scores one epoch's posterior against the truth, into the harness metrics and the run's log.
+    ///
+    /// * `step` - The epoch's index, counted from 0.
+    /// * `readings` - The epoch's readings and truth.
+    /// * `belief` - The filter's posterior.
+    /// * `reports` - The accelerometer's and the magnetometer's update reports, if applied.
+    /// * `gate_armed` - Whether the accelerometer gate was armed this epoch.
+    /// * `log` - The run's log.
+    fn score<P: Perturbation>(
+        &mut self,
+        step: usize,
+        readings: &Readings,
+        belief: &Gaussian<So3<f64, P>, Dense<f64, U3>>,
+        reports: &Reports,
+        gate_armed: bool,
+        log: &mut RunLog,
+    ) -> Result<(), FilterError> {
+        let (accelerometer, magnetometer) = reports;
+        // NIS, per sensor.
+        if let Some(report) = accelerometer {
+            self.accelerometer.record_innovation(step, report);
+        }
+        if let Some(report) = magnetometer {
+            self.magnetometer.record_innovation(step, report);
+        }
+        // The gate's rejections, where a consistent filter would have none to speak of.
+        if gate_armed && !readings.burst {
+            log.rejections = (
+                log.rejections.0.saturating_add(u32::from(accelerometer.is_none())),
+                log.rejections.1.saturating_add(1),
+            );
+        }
+        // NEES, in the filter's own tangent space, so the truth is put on the filter's side.
+        let (estimate, covariance, truth) = (*belief.mean(), belief.covariance().dense(), on_side(&readings.truth));
+        self.estimate.record_estimate(step, &estimate, &covariance, &truth)?;
+        log.nees.push(nees(&estimate, &covariance, &truth)?);
+        // The attitude error, always in the body frame, so every filter is comparable.
+        log.errors.push(body_error(&estimate, &readings.truth).norm());
+        log.estimates.push(on_side(&estimate));
+        Ok(())
+    }
+}
+
 /// Runs `filter` through a whole flight, recording into `metrics`.
+///
+/// This is the estimation loop, written once for any [`AttitudeFilter`]: each epoch is filtered
+/// by [`epoch`] and scored by [`Metrics::score`].
 ///
 /// # Returns
 ///
@@ -556,43 +667,26 @@ fn track<P: Perturbation, F: AttitudeFilter<P>>(
     models: &Models,
     metrics: &mut Metrics,
 ) -> Result<Vec<So3<f64, Right>>, FilterError> {
-    let mut estimates = Vec::with_capacity(flight.len());
-    let mut errors = Vec::with_capacity(flight.len());
-    let mut nees_values = Vec::with_capacity(flight.len());
-    let mut rejections = (0_u32, 0_u32);
+    let mut log = RunLog::default();
     for (step, readings) in flight.iter().enumerate() {
+        // Until the gate is armed, every accelerometer update is accepted.
         let gate = if readings.time >= GATE_ARMED_AFTER {
             models.gate
         } else {
             f64::INFINITY
         };
+        // Filter: one epoch of predictions and updates, timed.
         let failures = &mut metrics.mean_failures;
-        let (accelerometer, magnetometer) = metrics
+        let reports = metrics
             .estimate
             .time(|| epoch(&mut filter, readings, models, gate, failures))?;
-        if let Some(report) = &accelerometer {
-            metrics.accelerometer.record_innovation(step, report);
-        }
-        if let Some(report) = &magnetometer {
-            metrics.magnetometer.record_innovation(step, report);
-        }
-        if gate.is_finite() && !readings.burst {
-            rejections = (
-                rejections.0.saturating_add(u32::from(accelerometer.is_none())),
-                rejections.1.saturating_add(1),
-            );
-        }
-        let belief = filter.belief();
-        let (estimate, covariance, truth) = (*belief.mean(), belief.covariance().dense(), on_side(&readings.truth));
-        metrics.estimate.record_estimate(step, &estimate, &covariance, &truth)?;
-        nees_values.push(nees(&estimate, &covariance, &truth)?);
-        errors.push(body_error(&estimate, &readings.truth).norm());
-        estimates.push(on_side(&estimate));
+        // Score: the posterior against the truth.
+        metrics.score(step, readings, filter.belief(), &reports, gate.is_finite(), &mut log)?;
     }
-    metrics.errors.push(errors);
-    metrics.nees.push(nees_values);
-    metrics.rejections.push(rejections);
-    Ok(estimates)
+    metrics.errors.push(log.errors);
+    metrics.nees.push(log.nees);
+    metrics.rejections.push(log.rejections);
+    Ok(log.estimates)
 }
 
 /// The three filters with one perturbation side, over every run of a scenario.
@@ -648,6 +742,8 @@ impl Side {
         Ekf<So3<f64, P>>: AttitudeFilter<P>,
     {
         // --8<-- [start:filters]
+        // The same prior for each. The filter type is the only difference between the first two,
+        // and the reset the only difference between the last two.
         let extended = Ekf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true);
         let unscented = Ukf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?;
         let reset = Ukf::new(So3::<f64, P>::identity(), Dense::new(*prior)?)?.with_covariance_reset(true);
@@ -706,6 +802,8 @@ fn run(
         sides_differ: [0.0; 3],
     };
     for run in 0..runs {
+        // Simulate the flight once. Every filter below runs on these same readings, so the
+        // filters do not disturb the random stream.
         let flight = simulate(scenario, steps, models, simulator)?;
         let right = bank.right.fly::<Right>(&prior, &flight, models)?;
         if let Some(left_side) = &mut bank.left {
@@ -1072,8 +1170,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         figure: false,
     })?;
     let models = Models::new();
+    // One random stream for all three experiments, drawn in this order.
     let mut simulator = Simulator::new(options.seed);
     let runs = options.runs;
+
+    // Experiment 1, the stress test: a 150° initial error, on both perturbation sides.
     let stress_scenario = Scenario::from_error(STRESS_ERROR_DEGREES);
     let stress = run(
         &stress_scenario,
@@ -1085,10 +1186,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     print_stress(&stress, runs);
     let mut mean_failures = stress.mean_failures();
     println!();
+
+    // Experiment 2: the initial error swept from 10° to 170°.
     let sweep_sizes = (runs, options.steps.min(SWEEP_STEPS));
     let rows = sweep(sweep_sizes, &models, &mut simulator, &mut mean_failures)?;
     print_sweep(&rows, sweep_sizes)?;
     println!();
+
+    // Experiment 3: the tumble rate swept, about a fixed axis and nutating.
     let rates = rate_sweep(
         (runs, options.steps.min(RATE_STEPS)),
         &models,
@@ -1097,6 +1202,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     print_rates(&rates, runs)?;
     println!();
+
+    // One gyro step through each filter from the same belief, to compare the two predictions
+    // directly, then the costs and the checks.
     let propagation = [
         propagation_difference::<Right>(&models)?,
         propagation_difference::<Left>(&models)?,

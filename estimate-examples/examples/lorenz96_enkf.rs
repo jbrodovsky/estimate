@@ -6,6 +6,45 @@
 //! data go to the EnKF without inflation, which diverges, and to the EKF and UKF baselines of the
 //! `lorenz96` example. See `docs/examples/lorenz96.md`.
 //!
+//! # The models
+//!
+//! The models are defined in `estimate-examples/src/lorenz96.rs`. An ensemble filter asks the
+//! process model for a random draw of each member's next state, not for a mean and a covariance,
+//! so the process is wrapped in a model that samples:
+//!
+//! | Model | What it is | Traits it implements | Used by |
+//! |---|---|---|---|
+//! | `Sampled` | a draw $\Phi_{\Delta t}(x) + \sqrt{q}\, \xi$ | `ProcessModel` (no input), `SampleProcess` (`sample`) | EnKF: `predict` |
+//! | `Lorenz96` | $f = \Phi_{\Delta t}$ and $Q = qI$ | `ProcessModel`, `GaussianProcess`, `LinearizeProcess` (empty) | UKF: `predict` |
+//! | `TangentLinear` | the same, with an analytic $F$ | `ProcessModel`, `GaussianProcess`, `LinearizeProcess` | EKF: `predict` |
+//! | `EveryOther` | $z = H x + v$, every other variable | `MeasurementModel`, `GaussianMeasurement`, `LinearizeMeasurement` | every filter: `update` |
+//!
+//! # Dynamic dimensions
+//!
+//! Like `lorenz96`, this example sizes its state at run time (`--dimension N`), so the state is a
+//! `DVector<f64>` and every matrix a `DMatrix<f64>`. They are heap-allocated and need the
+//! library's `alloc` feature, which the default `std` feature turns on. Every example outside the
+//! Lorenz-96 pair uses fixed dimensions (`Vector4<f64>`, `Const<N>`), which live on the stack and
+//! work without an allocator. With `Dyn` sizes a wrongly sized vector or matrix is a
+//! `FilterError::DimensionMismatch` at run time, not a compile error.
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | the process every filter assumes, in its two forms, and the sensor |
+//! | `simulate` | the truths and measurements of every run, drawn once and shared by every filter |
+//! | `draw_members`, `ensemble` | an EnKF from draws of the prior |
+//! | `Filters` | the filters of one run; `Filters::cycle` is one predict and update of each |
+//! | `assimilate_ensemble`, `assimilate_gaussian` | the predict/update pair on one filter, timed and scored |
+//! | `Metrics` | one filter's scores |
+//! | `assimilate` | every run through every filter |
+//! | `sweep`, `ensemble_rmse` | the $N \times \lambda$ grid |
+//! | `scaling`, `time_per_cycle` | the cost sweep over $n$ |
+//! | `main` | simulates, assimilates, prints the tables, draws the figures and checks the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run --release -p estimate-examples --example lorenz96_enkf`. It prints the
 //! harness summary and the skill table (RMSE over all and over the unobserved variables, spread
 //! and spread-skill ratio, time per cycle) for each filter. `--sweep` adds the time-averaged RMSE
@@ -130,6 +169,34 @@ impl Arguments {
     }
 }
 
+/// What every filter is told about the system.
+#[derive(Clone, Copy, Debug)]
+struct Models {
+    /// The process as the EnKF needs it, a `SampleProcess`: one draw of the next state.
+    ensemble_process: Sampled,
+    /// The same process as the EKF and UKF need it, a `GaussianProcess`: $f$ and $Q$.
+    baseline_process: Lorenz96,
+    /// Every other variable, with noise $\sigma_o$: a `GaussianMeasurement` for every filter.
+    sensor: Sensor,
+}
+
+/// Builds the models.
+const fn models() -> Models {
+    // --8<-- [start:models]
+    // Every filter assumes the same process: the flow map plus N(0, qI). The EnKF samples it;
+    // the EKF and UKF use Q = qI. In the perfect-model twin q is pure (additive) inflation.
+    let ensemble_process = Sampled(Lorenz96::standard(BASELINE_INFLATION));
+    let baseline_process = Lorenz96::standard(BASELINE_INFLATION);
+    // --8<-- [end:models]
+    Models {
+        ensemble_process,
+        baseline_process,
+        sensor: EveryOther {
+            deviation: OBSERVATION_DEVIATION,
+        },
+    }
+}
+
 /// One simulated run: the true states and the measurements, one per cycle.
 #[derive(Clone, Debug)]
 struct Run {
@@ -248,6 +315,9 @@ fn assimilate_ensemble(
     metrics: &mut Metrics,
 ) -> Result<(), FilterError> {
     // --8<-- [start:cycle]
+    // Forecast: `predict` calls `Sampled::sample` on every member, then inflates the spread.
+    // Analysis: `update` calls `EveryOther::observe` on every member and `measurement_noise` at
+    // the ensemble mean, and moves the members toward the measurement.
     let report = metrics.harness.time(|| {
         filter.predict(process, &())?;
         filter.update(&sensor, measurement)
@@ -300,7 +370,7 @@ fn ensemble_rmse(
     burn_in: u32,
     seed: u64,
 ) -> Result<f64, Box<dyn Error>> {
-    let process = Sampled(Lorenz96::standard(BASELINE_INFLATION));
+    let process = models().ensemble_process;
     let mut skill = Skill::default();
     let mut simulator = Simulator::new(seed);
     for (run, simulated) in (0_u64..).zip(runs) {
@@ -308,6 +378,7 @@ fn ensemble_rmse(
         let mut filter = ensemble(initial, inflation, seed.wrapping_add(run))?;
         for (step, (truth, measurement)) in (0_u32..).zip(&simulated.cycles) {
             filter.predict(&process, &())?;
+            // A collapsed or blown-up ensemble makes the update fail; the sweep reports it as "-".
             if filter.update(&sensor, measurement).is_err() {
                 return Ok(f64::NAN);
             }
@@ -320,14 +391,104 @@ fn ensemble_rmse(
     Ok(skill.rmse())
 }
 
+/// The filters of one run: the ensembles of `ENSEMBLES`, then the two Gaussian baselines.
+struct Filters {
+    /// One EnKF per entry of `ENSEMBLES`.
+    ensembles: Vec<Enkf>,
+    /// The EKF, run with the tangent-linear Jacobian.
+    ekf: Ekf<DVector<f64>>,
+    /// The UKF.
+    ukf: Ukf<DVector<f64>>,
+}
+
+impl Filters {
+    /// Starts every filter from the same prior $\mathcal{N}(\hat x_0, P_0)$.
+    fn new(
+        prior_mean: &DVector<f64>,
+        prior_covariance: &DMatrix<f64>,
+        seed: u64,
+        simulator: &mut Simulator,
+    ) -> Result<Self, FilterError> {
+        let largest_ensemble = ENSEMBLES.iter().map(|&(members, _)| members).max().unwrap_or(0);
+        // --8<-- [start:filters]
+        // The ensembles share their first members: each takes the first N of one draw.
+        let draw = draw_members(prior_mean, prior_covariance, largest_ensemble, simulator)?;
+        let ensembles = ENSEMBLES
+            .iter()
+            .map(|&(members, inflation)| ensemble(draw.iter().take(members).cloned().collect(), inflation, seed))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The Gaussian baselines hold the prior as a mean and an n × n covariance.
+        let prior = Dense::new(prior_covariance.clone())?;
+        let ekf = Ekf::new(prior_mean.clone(), prior.clone())?;
+        let ukf = Ukf::new(prior_mean.clone(), prior)?;
+        // --8<-- [end:filters]
+        Ok(Self { ensembles, ekf, ukf })
+    }
+
+    /// One assimilation cycle of every filter on the same measurement.
+    ///
+    /// `metrics` holds one set of scores per filter: the ensembles', then the EKF's and the UKF's.
+    fn cycle(
+        &mut self,
+        models: &Models,
+        cycle: &(DVector<f64>, DVector<f64>),
+        scored_step: Option<usize>,
+        metrics: &mut [Metrics],
+    ) -> Result<(), Box<dyn Error>> {
+        let (ensemble_metrics, baseline_metrics) = metrics.split_at_mut(ENSEMBLES.len());
+        let [ekf_metrics, ukf_metrics] = baseline_metrics else {
+            return Err("one set of metrics per baseline".into());
+        };
+        let Models {
+            ensemble_process,
+            baseline_process,
+            sensor,
+        } = *models;
+        for (filter, filter_metrics) in self.ensembles.iter_mut().zip(ensemble_metrics.iter_mut()) {
+            assimilate_ensemble(filter, &ensemble_process, sensor, cycle, scored_step, filter_metrics)?;
+        }
+        assimilate_gaussian(
+            &mut self.ekf,
+            &TangentLinear(baseline_process),
+            sensor,
+            cycle,
+            scored_step,
+            ekf_metrics,
+        )?;
+        assimilate_gaussian(
+            &mut self.ukf,
+            &baseline_process,
+            sensor,
+            cycle,
+            scored_step,
+            ukf_metrics,
+        )?;
+        Ok(())
+    }
+
+    /// The CSV row of one cycle: the time, then every filter's per-variable RMSE.
+    fn row(&self, time: f64, truth: &DVector<f64>) -> Result<Vec<f64>, Box<dyn Error>> {
+        let count = f64::from(u32::try_from(truth.len())?);
+        let rmse = |estimate: &DVector<f64>| ((truth - estimate).norm_squared() / count).sqrt();
+        let mut row = vec![time];
+        for filter in &self.ensembles {
+            // An ensemble's estimate is the mean of its members.
+            row.push(rmse(&filter.estimate()?));
+        }
+        row.push(rmse(self.ekf.belief().mean()));
+        row.push(rmse(self.ukf.belief().mean()));
+        Ok(row)
+    }
+}
+
 /// Assimilates every run with every filter: the ensembles of `ENSEMBLES`, then the baselines.
 ///
 /// Returns one set of metrics per filter, in `names` order.
 fn assimilate(
     runs: &[Run],
     names: &[String],
+    models: &Models,
     prior_covariance: &DMatrix<f64>,
-    sensor: Sensor,
     seed_and_burn_in: (u64, u32),
     simulator: &mut Simulator,
 ) -> Result<Vec<Metrics>, Box<dyn Error>> {
@@ -336,62 +497,42 @@ fn assimilate(
     let steps = runs.first().map_or(0, |run| run.cycles.len());
     let scored = u32::try_from(steps)?.saturating_sub(burn_in);
     let mut metrics: Vec<Metrics> = names.iter().map(|_| Metrics::new(run_count, scored)).collect();
-    let largest_ensemble = ENSEMBLES.iter().map(|&(members, _)| members).max().unwrap_or(0);
-    // --8<-- [start:models]
-    // Every filter assumes the same process: the flow map plus N(0, qI). The EnKF samples it;
-    // the EKF and UKF use Q = qI. In the perfect-model twin q is pure (additive) inflation.
-    let ensemble_process = Sampled(Lorenz96::standard(BASELINE_INFLATION));
-    let baseline_process = Lorenz96::standard(BASELINE_INFLATION);
-    // --8<-- [end:models]
     let mut header = vec!["time".to_owned()];
     header.extend(names.iter().map(|name| format!("{name} rmse")));
     let header: Vec<&str> = header.iter().map(String::as_str).collect();
+    let interval = Lorenz96::standard(0.0).observation_interval();
     for (run, simulated) in (0_u32..).zip(runs) {
+        // Each run's ensembles get their own generator seed.
         let seed = seed.wrapping_mul(1000).wrapping_add(u64::from(run));
-        // --8<-- [start:filters]
-        // The ensembles share their first members: each takes the first N of one draw.
-        let draw = draw_members(&simulated.prior_mean, prior_covariance, largest_ensemble, simulator)?;
-        let mut ensembles = ENSEMBLES
-            .iter()
-            .map(|&(members, inflation)| ensemble(draw.iter().take(members).cloned().collect(), inflation, seed))
-            .collect::<Result<Vec<_>, _>>()?;
-        let prior = Dense::new(prior_covariance.clone())?;
-        let mut ekf = Ekf::new(simulated.prior_mean.clone(), prior.clone())?;
-        let mut ukf = Ukf::new(simulated.prior_mean.clone(), prior)?;
-        // --8<-- [end:filters]
+        let mut filters = Filters::new(&simulated.prior_mean, prior_covariance, seed, simulator)?;
         let mut csv = Csv::create("lorenz96_enkf", &format!("run-{run}.csv"), &header)?;
-        let (ensemble_metrics, baseline_metrics) = metrics.split_at_mut(ENSEMBLES.len());
-        let [ekf_metrics, ukf_metrics] = baseline_metrics else {
-            return Err("one set of metrics per baseline".into());
-        };
         for (step, cycle) in (0_u32..).zip(&simulated.cycles) {
+            // The first cycles are burn-in: the filters run, but are not scored.
             let scored_step = step.checked_sub(burn_in).map(usize::try_from).transpose()?;
-            for (filter, filter_metrics) in ensembles.iter_mut().zip(ensemble_metrics.iter_mut()) {
-                assimilate_ensemble(filter, &ensemble_process, sensor, cycle, scored_step, filter_metrics)?;
-            }
-            assimilate_gaussian(
-                &mut ekf,
-                &TangentLinear(baseline_process),
-                sensor,
-                cycle,
-                scored_step,
-                ekf_metrics,
-            )?;
-            assimilate_gaussian(&mut ukf, &baseline_process, sensor, cycle, scored_step, ukf_metrics)?;
+            filters.cycle(models, cycle, scored_step, &mut metrics)?;
             let (truth, _) = cycle;
-            let count = f64::from(u32::try_from(truth.len())?);
-            let rmse = |estimate: &DVector<f64>| ((truth - estimate).norm_squared() / count).sqrt();
-            let mut row = vec![f64::from(step.saturating_add(1)) * Lorenz96::standard(0.0).observation_interval()];
-            for filter in &ensembles {
-                row.push(rmse(&filter.estimate()?));
-            }
-            row.push(rmse(ekf.belief().mean()));
-            row.push(rmse(ukf.belief().mean()));
-            csv.row(&row)?;
+            csv.row(&filters.row(f64::from(step.saturating_add(1)) * interval, truth)?)?;
         }
         csv.finish()?;
     }
     Ok(metrics)
+}
+
+/// Prints the harness table, then the Lorenz-96 skill table, one row per filter.
+fn print_tables(names: &[String], metrics: &[Metrics], dimension: usize) {
+    println!("{}", Summary::HEADER);
+    for (name, filter_metrics) in names.iter().zip(metrics) {
+        println!("{}", filter_metrics.summary(name, dimension));
+    }
+    println!("{SKILL_HEADER}");
+    for (name, filter_metrics) in names.iter().zip(metrics) {
+        print_skill(
+            name,
+            &filter_metrics.skill,
+            filter_metrics.harness.summary(name).runtime_per_step,
+        );
+    }
+    println!();
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -403,13 +544,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     let Arguments { options, dimension, .. } = arguments;
     let burn_in = options.steps / BURN_IN_DIVISOR;
-    let sensor = EveryOther {
-        deviation: OBSERVATION_DEVIATION,
-    };
+    let models = models();
+    let sensor = models.sensor;
+    // The truths and measurements are simulated once, so every filter sees the same data.
     let mut simulator = Simulator::new(options.seed);
     let climatology = Climatology::new(&Lorenz96::standard(0.0), dimension, options.runs, &mut simulator)?;
     let runs = simulate(&climatology, sensor, options.runs, options.steps, &mut simulator)?;
-    // P₀ = I: the prior mean is the truth plus N(0, I), and the filters are told so.
+    // P₀ = I: the prior mean is the truth plus N(0, I), and the filters are told so. The matrix
+    // is sized at run time, from `--dimension`.
     let prior_covariance = DMatrix::identity(dimension, dimension);
     println!(
         "Lorenz-96, perfect model, n = {dimension}, {} observed with σ_o = {OBSERVATION_DEVIATION}; {} runs of {} \
@@ -429,25 +571,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let metrics = assimilate(
         &runs,
         &names,
+        &models,
         &prior_covariance,
-        sensor,
         (options.seed, burn_in),
         &mut simulator,
     )?;
-
-    println!("{}", Summary::HEADER);
-    for (name, filter_metrics) in names.iter().zip(&metrics) {
-        println!("{}", filter_metrics.summary(name, dimension));
-    }
-    println!("{SKILL_HEADER}");
-    for (name, filter_metrics) in names.iter().zip(&metrics) {
-        print_skill(
-            name,
-            &filter_metrics.skill,
-            filter_metrics.harness.summary(name).runtime_per_step,
-        );
-    }
-    println!();
+    print_tables(&names, &metrics, dimension);
 
     let sweep = if arguments.sweep {
         Some(sweep(&runs, &prior_covariance, sensor, burn_in, options.seed)?)
@@ -551,11 +680,11 @@ fn scaling(seed: u64) -> Result<Vec<ScalingRow>, Box<dyn Error>> {
     let (members, inflation) = SCALING_ENSEMBLE;
     println!("time per cycle (µs) as n grows, perfect model, {SCALING_CYCLES} cycles each; EnKF N = {members}");
     println!("    n  EnKF (EAKF)    EnKF (PO)    EKF (FD)   EKF (TLM)         UKF");
-    let sensor = EveryOther {
-        deviation: OBSERVATION_DEVIATION,
-    };
-    let ensemble_process = Sampled(Lorenz96::standard(BASELINE_INFLATION));
-    let baseline_process = Lorenz96::standard(BASELINE_INFLATION);
+    let Models {
+        ensemble_process,
+        baseline_process,
+        sensor,
+    } = models();
     let mut rows = Vec::new();
     for dimension in SCALING_DIMENSIONS {
         let mut simulator = Simulator::new(seed);

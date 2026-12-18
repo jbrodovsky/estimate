@@ -5,6 +5,39 @@ behaves like a single latitude circle of an atmospheric quantity, half of them o
 `Dyn` dimensions, shows how each Gaussian filter's cost scales with the state dimension, and is the
 regime the EnKF was built for.
 
+The page assumes you have met the Kalman filter and its two nonlinear variants. In brief: the
+extended Kalman filter (EKF) replaces a nonlinear function by its tangent line at the current
+estimate, which needs the function's Jacobian. The unscented Kalman filter (UKF) instead pushes
+$2n + 1$ sample points, the sigma points, through the function and needs no Jacobian. Both carry
+an $n \times n$ covariance, so both cost more as the state grows. This example measures that cost,
+and then replaces the covariance by a small ensemble of sampled states.
+
+The problem comes from weather forecasting, and the page uses that field's words for familiar
+things:
+
+| Term | Meaning |
+|---|---|
+| Data assimilation | state estimation, for a large system whose model is a simulation |
+| Cycle | one predict followed by one update |
+| Forecast, analysis | the predict step, and the update step |
+| Twin experiment | a simulation study: the truth is a run of the model, and the measurements are drawn from it |
+| Perfect model | the filter's process model is exactly the one that made the truth, with no process noise |
+| Climatology | the long-run mean and spread of the state; an estimate no better than this has learned nothing |
+| Spread | the standard deviation the filter claims, $\sqrt{\operatorname{tr} P / n}$ |
+| Skill | the error it actually makes, the RMSE |
+| Inflation | deliberately enlarging the filter's covariance, to stop it becoming overconfident |
+
+This is also the suite's example of **dynamically sized states**. Every other example fixes its
+dimensions in the types (`Vector4<f64>`, `Const<N>`): the state lives on the stack and the
+library works without an allocator. Here `--dimension N` picks $n$ at run time, so the state is a
+`DVector<f64>` and the matrices are `DMatrix<f64>`. They are heap-allocated and need the
+library's `alloc` feature, which is on by default. See
+[Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions), and
+[below](#what-a-dynamic-dimension-changes) for what it changes in the code.
+
+Each section gives the model as equations first, and [Code](#code) then shows how each equation is
+written as a model.
+
 Issues: [#35](https://github.com/jbrodovsky/estimate/issues/35) (UKF, EKF, optional Lorenz-63 PF),
 [#38](https://github.com/jbrodovsky/estimate/issues/38) (EnKF)
 
@@ -72,6 +105,22 @@ half of the state, which is recovered only through the dynamics' coupling.
 | EnKF | $N = 20$ | none: $n \times N$ anomalies | $N < n$ |
 
 ## Variant: EnKF with fewer members than state dimensions (v0.3)
+
+An ensemble Kalman filter (EnKF) holds its belief as $N$ sampled states, the members
+$x^{(1)}, \dots, x^{(N)}$, in place of a mean and a covariance. The forecast runs each member
+through the model. The analysis is the Kalman update with the covariances computed from the
+members:
+
+$$
+K = P_{xz} S^{-1}, \qquad
+P_{xz} = \frac{1}{N - 1} \sum_i \left(x^{(i)} - \bar x\right) \left(h(x^{(i)}) - \bar z\right)^\top, \qquad
+S = \frac{1}{N - 1} \sum_i \left(h(x^{(i)}) - \bar z\right) \left(h(x^{(i)}) - \bar z\right)^\top + R .
+$$
+
+A member's offset from the ensemble mean, $x^{(i)} - \bar x$, is its anomaly. The filter makes
+$N$ flow evaluations per cycle whatever $n$ is, and never forms an $n \times n$ matrix. Of the
+model it asks for a random draw of each member's next state (`SampleProcess`) and for $h$ and $R$
+(`GaussianMeasurement`).
 
 With $N$ members the sample covariance has rank at most $N - 1 < n$. Two things keep the filter
 working:
@@ -152,50 +201,136 @@ cargo run --release -p estimate-examples --example lorenz96_enkf -- --figure --s
 `--dimension N` changes $n$. `--scaling` times a cycle at $n = 20, 40, 80, 160$, and `--sweep`
 runs the $N \times \lambda$ grid. The default run is fast: the CI job uses `--runs 10 --steps 100`.
 
-### The model
+Each model is a struct holding its parameters, a base trait that names its types, and one
+capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
+they are layered that way; this section is the code for each.
 
-The derivative walks the ring once. Each variable's four-wide stencil
-$(x_{i-2}, x_{i-1}, x_i, x_{i+1})$ comes from a window over a copy of the state, unrolled so that
-the indices wrap:
+| Model | Base trait (what it is) | Capabilities (what it can compute) | Filter that asks |
+|---|---|---|---|
+| `Lorenz96` | `ProcessModel<DVector<f64>>`, no input | `GaussianProcess`: $f$, $Q$; `LinearizeProcess`: $F$ by finite differences | EKF, UKF |
+| `TangentLinear` | the same | the same $f$, $Q$; `LinearizeProcess`: analytic $F$ | EKF |
+| `Sampled` | the same | `SampleProcess`: a draw of the next state | EnKF |
+| `EveryOther` | `MeasurementModel<DVector<f64>>`, `Z = DVector<f64>` | `GaussianMeasurement`: $h$, $R$; `LinearizeMeasurement`: $H$ | EKF, UKF, EnKF |
+
+### The process model
+
+The struct holds the model's parameters. It has no field for $n$: the dimension is the length of
+whatever state it is given (or, for a fixed-size state, part of the state's type).
+
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:model"
+```
+
+The mathematics is in two inherent methods, which the trait impls then call. The derivative walks
+the ring once. Each variable's four-wide stencil $(x_{i-2}, x_{i-1}, x_i, x_{i+1})$ comes from a
+window over a copy of the state, unrolled so that the indices wrap:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:derivative"
 ```
 
-The flow map is five RK4 substeps:
+The flow map $\Phi_{\Delta t}$ is five RK4 substeps:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:flow"
 ```
 
-`Lorenz96` is a `GaussianProcess` with $Q = q I$. Its `LinearizeProcess` impl is empty, so the EKF
-falls back to the library's central differences:
+The trait impls connect those to the filters. `ProcessModel` names the state type and the input;
+there is no control and the interval is fixed, so the input is `()`. `GaussianProcess` is the
+model from [the process model above](#process-model): `transition` is $f = \Phi_{\Delta t}$ and
+`process_noise` is $Q = q I$. `LinearizeProcess` gives the EKF its Jacobian $F$, and here the
+impl is empty, so the EKF falls back to the library's central differences of `transition`:
 
-```rust
---8<-- "estimate-examples/src/lorenz96.rs:process"
-```
+=== "Fixed size (embedded)"
 
-The analytic alternative is a wrapper that overrides only `transition_jacobian`.
-`flow_and_jacobian` integrates $\dot M = J(x) M$ with the same RK4 stages as the state, starting
-from $M = I$. That makes the result the exact Jacobian of the discrete RK4 map, not merely an
-approximation of the continuous flow's. $J$ is applied to each column of $M$ through the
-four-entry stencil, without forming $J$:
+    ```rust
+    --8<-- "estimate-examples/src/lorenz96.rs:process_fixed"
+    ```
+
+=== "Dynamic (OS)"
+
+    ```rust
+    --8<-- "estimate-examples/src/lorenz96.rs:process"
+    ```
+
+The examples run the **Dynamic** version, because `--dimension N` sets $n$ when the program
+starts. The **Fixed size** version is the same model for a dimension known at compile time: it is
+implemented once for every `SVector<f64, N>`, allocates nothing, and would run without an
+allocator. A test in the module checks that the two give the same transition, $Q$ and Jacobian
+at $n = 40$, bit for bit. The other snippets on this page are the dynamic ones.
+
+`transition` returns the noise-free flow. The model never adds $w_k$; the filter adds $Q$ to its
+covariance in `predict`. The EKF's `predict` calls all three methods. The UKF's calls
+`transition` at each sigma point and `process_noise` once, and never asks for $F$.
+
+### An analytic Jacobian
+
+The analytic alternative is a wrapper that passes `transition` and `process_noise` through and
+overrides only `transition_jacobian`. `flow_and_jacobian` integrates $\dot M = J(x) M$ with the
+same RK4 stages as the state, starting from $M = I$. That makes the result the exact Jacobian of
+the discrete RK4 map, not merely an approximation of the continuous flow's. $J$ is applied to
+each column of $M$ through the four-entry stencil, without forming $J$:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:tangent_linear"
 ```
 
-A property test checks it against central differences at states on the attractor:
+A wrapper is used because a type can implement `LinearizeProcess` only once, and this example
+wants both Jacobians side by side. In a model of your own you would write the override directly
+on the model. `transition_jacobian` is the one process method that returns a `Result`, so a
+Jacobian with a NaN in it is reported as an error.
+
+A property test checks it against central differences at states on the attractor. Keeping the
+default Jacobian around for such a test is a good habit for any hand-written one:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:jacobian_test"
 ```
 
-The sensor is linear. $h$ is written as the selection it is, and the EKF gets the exact $H$:
+### The sensor
+
+The sensor is linear. `MeasurementModel` names the measurement type, a vector of half the state's
+length. `GaussianMeasurement` is the model from [What is observed](#what-is-observed): `observe`
+is $h(x) = H x$, written as the selection it is, and `measurement_noise` is
+$R = \sigma_o^2 I$. `LinearizeMeasurement` gives the EKF the exact $H$:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:every_other"
 ```
+
+`model::LinearMeasurement` would supply all three impls from a `DMatrix` $H$ and $R$, and it
+accepts `Dyn` sizes. The model is written by hand here so that one sensor serves every $n$, and
+because a selection is cheaper than a product with a dense $H$.
+
+### What a dynamic dimension changes
+
+The models above are written like those of any other example. The differences from a
+fixed-size model are few:
+
+- **The trait impls name the dynamic type.** They are `ProcessModel<DVector<f64>>` and
+  `MeasurementModel<DVector<f64>>`, where the [tracking example](tracking.md) has
+  `ProcessModel<Vector4<f64>>`.
+- **A model sizes what it returns from the state it is given.** `process_noise` builds $Q$ as
+  `DMatrix::identity(state.len(), state.len())`, and `measurement_noise` builds an
+  $m \times m$ matrix with $m = \lceil n / 2 \rceil$ from `state.len()`. A fixed-size model
+  returns a `Matrix4` and the compiler knows its shape.
+- **The prior is built from run-time sizes.** The mean is a `DVector` of length $n$ and the
+  covariance `DMatrix::identity(dimension, dimension)`.
+- **The filter type names the dynamic state.** It is `Ekf<DVector<f64>>`, for which the library
+  has the alias `gaussian::EkfDyn`, and `Ukf<DVector<f64>>`. The filter code is the same generic
+  code that runs the fixed-size examples.
+- **A wrong size is a run-time error.** With fixed dimensions, a covariance that does not match
+  its mean or a measurement of the wrong length does not compile. With `Dyn` it compiles, and the
+  filter returns `FilterError::DimensionMismatch` when it is constructed or stepped. It does not
+  panic.
+- **It allocates.** `DVector` and `DMatrix` are heap-backed, so this needs the `alloc` feature
+  and cannot run on a target without an allocator.
+
+The process model [above](#the-process-model) is shown both ways, in the two tabs.
+
+Use fixed dimensions unless the size is truly not known until run time, as it is here.
+[Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) has the general
+guidance.
 
 ### The Gaussian baselines
 
@@ -206,28 +341,41 @@ spin-up:
 --8<-- "estimate-examples/examples/lorenz96.rs:setup"
 ```
 
-All three filters start from the same prior, the truth plus $\mathcal{N}(0, I)$:
+All three filters start from the same prior, the truth plus $\mathcal{N}(0, I)$. The two EKFs are
+the same type; which Jacobian a filter uses is decided by the process model it is handed each
+cycle, `Lorenz96` or `TangentLinear`:
 
 ```rust
 --8<-- "estimate-examples/examples/lorenz96.rs:filters"
 ```
 
-Each filter makes the same two calls per cycle. Only the process model's type differs between the
-two EKFs (`Lorenz96` or `TangentLinear`):
+Each filter makes the same two calls per cycle. `predict` takes a process model and its input,
+and `update` takes a measurement model and a reading:
 
 ```rust
 --8<-- "estimate-examples/examples/lorenz96.rs:cycle"
 ```
 
+`update` returns a report with the innovation, the NIS and the log-likelihood of the reading,
+which the example passes to the harness.
+
 ### The EnKF
 
-The EnKF needs a `SampleProcess`. Every `GaussianProcess` already is one, but that blanket impl
-factors $Q$ on every draw. With $Q = q I$ no factor is needed, so a small wrapper samples the
-model error one variable at a time (see [library gaps](#library-gaps)):
+The EnKF's `predict` asks for a `SampleProcess`: one method, `sample`, that returns a random draw
+of the next state using the generator the filter hands it. Every `GaussianProcess` already is
+one, through a blanket impl that draws $f(x) + L\xi$ with $L L^\top = Q$. That impl factors $Q$
+on every draw. With $Q = q I$ no factor is needed, so a small wrapper implements `SampleProcess`
+directly and samples the model error one variable at a time (see
+[library gaps](#library-gaps)):
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:sampled"
 ```
+
+`Sampled` implements the base trait and `SampleProcess`, and deliberately not `GaussianProcess`:
+a type with both would get the blanket `SampleProcess` as well, and the two impls would conflict.
+The EnKF's `update` takes the same `EveryOther` sensor as the Gaussian filters. It calls `observe`
+on every member and `measurement_noise` at the ensemble mean.
 
 Every filter in the comparison assumes the same process:
 

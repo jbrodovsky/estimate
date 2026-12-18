@@ -11,6 +11,30 @@
 //! and replaces resampled particles with uniform draws when the short-term average falls. See
 //! `docs/examples/navigation.md`.
 //!
+//! # The models
+//!
+//! Both are defined in `estimate-examples/src/navigation.rs`. This file writes no model code.
+//!
+//! | Model | What it is | Traits it implements | What the particle filter calls |
+//! |---|---|---|---|
+//! | `Pose` | the state $(p, \theta)$ | `Manifold` (`boxplus`, `boxminus`) | ⊞ to add the sampled noise to a particle, ⊟ for the weighted mean |
+//! | `Unicycle` | the motion, with an `Odometry` reading as its input | `ProcessModel`, `GaussianProcess` (`transition`, `process_noise`); `SampleProcess` comes from the library's blanket impl | `sample`, once per particle in `predict`: $x' = f(x, \tilde u) \boxplus L \xi$ with $L L^\top = Q$ |
+//! | `RangeFinder` | $B$ beams in a known `Map`, a hit-or-clutter mixture | `MeasurementModel`, `Likelihood` (`log_likelihood`) and nothing else | `log_likelihood`, once per particle in `update` |
+//!
+//! # How this file is laid out
+//!
+//! | Item | Role |
+//! |---|---|
+//! | `models` | builds the two models from the constants below |
+//! | `Drive` | the simulated robot: `Drive::epoch` moves the truth and takes a scan; `Drive::kidnap` moves it unannounced |
+//! | `Localizer` | the particle filter and its recovery state: `new` spreads the first particles, `step` is predict/update, `maintain` thins and injects |
+//! | `Recovery`, `inject`, `thin` | augmented MCL: the likelihood averages, and the two edits of the particle set |
+//! | `Epoch`, `Outcome` | what one epoch and one run are remembered by |
+//! | `Experiment` | the Monte Carlo runs: `drive` is one run, `score` grades it once it has ended |
+//! | `main`, `report` | run every drive, print the tables, draw the figures and check the results |
+//!
+//! # Running it
+//!
 //! Run it with `cargo run -p estimate-examples --example navigation_pf`. It prints the harness
 //! summary over the epochs where the filter is localized (after it settles), then the time to converge and the time
 //! to recover after the kidnapping. It writes one CSV per run under
@@ -30,7 +54,7 @@ use estimate::particle::{Particle, ParticleFilter, ParticleReport, ParticleVec, 
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Map, Odometry, Pose, RangeFinder, Unicycle, weighted_covariance};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
-use nalgebra::{Matrix3, Vector1, Vector2, Vector3};
+use nalgebra::{Matrix3, SVector, Vector1, Vector2, Vector3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::{Distribution, StandardUniform};
@@ -93,40 +117,44 @@ struct Models {
     range_finder: RangeFinder<BEAMS>,
 }
 
-impl Models {
-    /// The scenario's models.
-    fn new() -> Self {
-        // --8<-- [start:models]
-        let (slip_position, slip_heading) = SLIP_RATE;
-        let unicycle = Unicycle {
-            time_step: TIME_STEP,
-            speed_deviation: SPEED_DEVIATION,
-            turn_rate_deviation: TURN_RATE_DEVIATION,
-            slip: Matrix3::from_diagonal(&Vector3::new(
-                slip_position.powi(2),
-                slip_position.powi(2),
-                slip_heading.powi(2),
-            )) * TIME_STEP,
-        };
-        let range_finder = RangeFinder {
-            map: Map::localization_room(),
-            beam_angles: RangeFinder::<BEAMS>::evenly_spaced(),
-            max_range: MAX_RANGE,
-            hit_deviation: HIT_DEVIATION,
-            hit_weight: HIT_WEIGHT,
-        };
-        // --8<-- [end:models]
-        Self {
-            unicycle,
-            truth_motion: Unicycle {
-                speed_deviation: 0.0,
-                turn_rate_deviation: 0.0,
-                ..unicycle
-            },
-            range_finder,
-        }
+// --8<-- [start:models]
+/// Builds the models from the scenario's constants.
+///
+/// `Unicycle` is the model the EKF and UKF examples use, unchanged: the particle filter samples it
+/// through the library's blanket `SampleProcess` impl. `RangeFinder` owns the map its beams are
+/// cast into.
+fn models() -> Models {
+    let (slip_position, slip_heading) = SLIP_RATE;
+    let unicycle = Unicycle {
+        time_step: TIME_STEP,
+        speed_deviation: SPEED_DEVIATION,
+        turn_rate_deviation: TURN_RATE_DEVIATION,
+        // Q₀: the slip's random walk over one step. It also keeps the particles diverse.
+        slip: Matrix3::from_diagonal(&Vector3::new(
+            slip_position.powi(2),
+            slip_position.powi(2),
+            slip_heading.powi(2),
+        )) * TIME_STEP,
+    };
+    let range_finder = RangeFinder {
+        map: Map::localization_room(),
+        beam_angles: RangeFinder::<BEAMS>::evenly_spaced(),
+        max_range: MAX_RANGE,
+        hit_deviation: HIT_DEVIATION,
+        hit_weight: HIT_WEIGHT,
+    };
+    Models {
+        unicycle,
+        // The odometry noise is in the readings the filter gets, not in the truth's motion.
+        truth_motion: Unicycle {
+            speed_deviation: 0.0,
+            turn_rate_deviation: 0.0,
+            ..unicycle
+        },
+        range_finder,
     }
 }
+// --8<-- [end:models]
 
 /// The loop's commanded input: constant speed and turn rate.
 const fn command() -> Odometry {
@@ -253,6 +281,139 @@ fn log_sum_exp(first: f64, second: f64) -> f64 {
     top + ((first - top).exp() + (second - top).exp()).ln()
 }
 
+/// The simulated robot: the truth, which the filter never sees.
+#[derive(Clone, Copy, Debug)]
+struct Drive {
+    /// The true pose.
+    truth: Pose,
+    /// Seconds since the start.
+    time: f64,
+}
+
+impl Drive {
+    /// Starts on the loop's west side, heading south, with the block out of view.
+    fn start() -> Self {
+        Self {
+            truth: Pose {
+                position: Vector2::new(LOOP_CENTRE.0 - LOOP_RADIUS, LOOP_CENTRE.1),
+                heading: So2::from_degrees(-90.0),
+            },
+            time: 0.0,
+        }
+    }
+
+    /// Moves the robot one step round the loop and takes a scan.
+    ///
+    /// The first scan is taken before the robot moves, so the first epoch has no odometry
+    /// reading, and the many initial particles are weighted once and never moved.
+    fn epoch(
+        &mut self,
+        step: usize,
+        models: &Models,
+        simulator: &mut Simulator,
+        rng: &mut StdRng,
+    ) -> Result<(Option<Odometry>, SVector<f64, BEAMS>), FilterError> {
+        let reading = if step == 0 {
+            None
+        } else {
+            self.truth = simulator.advance(&models.truth_motion, &self.truth, &command())?;
+            self.time += TIME_STEP;
+            // The reading is the command plus the noise the unicycle's Q describes.
+            Some(Odometry {
+                speed: SPEED_DEVIATION.mul_add(simulator.standard_normal(), command().speed),
+                turn_rate: TURN_RATE_DEVIATION.mul_add(simulator.standard_normal(), command().turn_rate),
+            })
+        };
+        // `scan` draws from the same hit-or-clutter mixture the filter's likelihood evaluates.
+        let scan = models.range_finder.scan(&self.truth, rng);
+        Ok((reading, scan))
+    }
+
+    /// Carries the robot `KIDNAP_DEGREES` round the loop. The filter is not told.
+    fn kidnap(&mut self) {
+        self.truth = turned(&self.truth, KIDNAP_DEGREES);
+    }
+}
+
+/// The particle filter, with the state augmented MCL keeps beside it.
+struct Localizer {
+    /// The particles and their weights.
+    filter: PoseFilter,
+    /// The short- and long-term averages of the scan likelihood.
+    recovery: Recovery,
+}
+
+impl Localizer {
+    // --8<-- [start:filter]
+    /// Starts with no idea of the pose: `INITIAL_PARTICLES` poses drawn uniformly over the free
+    /// space, with uniform headings. A particle belief needs no mean and no covariance, so
+    /// "anywhere in the room" is a prior it can hold.
+    fn new(map: &Map, rng: &mut StdRng) -> Result<Self, Box<dyn Error>> {
+        let mut particles: ParticleVec<Pose> = Vec::with_capacity(INITIAL_PARTICLES);
+        for _ in 0..INITIAL_PARTICLES {
+            particles.push(Particle::new(
+                map.random_free_pose(rng).ok_or("no free space in the map")?,
+            ));
+        }
+        // The filter owns the generator it samples the process noise with.
+        Ok(Self {
+            filter: ParticleFilter::new(particles, StdRng::seed_from_u64(rng.next_u64()))?,
+            recovery: Recovery::default(),
+        })
+    }
+    // --8<-- [end:filter]
+
+    // --8<-- [start:update]
+    /// One epoch of the recursion, timed for the runtime column.
+    ///
+    /// `predict` moves every particle with a draw from the unicycle. `update` multiplies every
+    /// weight by the range finder's likelihood of the scan at that particle, and resamples when
+    /// the weights have become too uneven.
+    ///
+    /// Returns the update's report and the probability of injecting a random pose.
+    fn step(
+        &mut self,
+        models: &Models,
+        reading: Option<&Odometry>,
+        scan: &SVector<f64, BEAMS>,
+        metrics: &mut MonteCarlo,
+    ) -> Result<(ParticleReport<f64>, f64), FilterError> {
+        let filter = &mut self.filter;
+        let report = metrics.time(|| {
+            if let Some(reading) = reading {
+                filter.predict(&models.unicycle, reading)?;
+            }
+            filter.update(&models.range_finder, scan)
+        })?;
+        // The report carries log p(z_k | z_{1:k-1}), the evidence augmented MCL averages.
+        let injection = self.recovery.observe(&report);
+        Ok((report, injection))
+    }
+    // --8<-- [end:update]
+
+    /// Edits the particle set after an epoch's posterior has been recorded: thins the first scan's
+    /// cloud to `PARTICLES`, and injects random poses if the evidence has dropped.
+    fn maintain(
+        &mut self,
+        step: usize,
+        report: &ParticleReport<f64>,
+        injection: f64,
+        map: &Map,
+        rng: &mut StdRng,
+    ) -> Result<(), Box<dyn Error>> {
+        if step == 0 {
+            self.filter = thin(&self.filter, PARTICLES, rng)?;
+        }
+        // --8<-- [start:inject]
+        // Only right after a resampling, when the weights are equal.
+        if report.resampled() && injection > 0.0 {
+            self.filter = inject(&self.filter, map, injection, rng)?;
+        }
+        // --8<-- [end:inject]
+        Ok(())
+    }
+}
+
 /// One epoch of a run, kept until the run ends so it can be scored.
 #[derive(Clone, Debug)]
 struct Epoch {
@@ -271,6 +432,41 @@ struct Epoch {
 }
 
 impl Epoch {
+    /// Records the filter's posterior after one epoch's update: its weighted mean and sample
+    /// covariance, and how much of its weight is near the truth and near the twin.
+    fn observe(
+        step: usize,
+        drive: &Drive,
+        filter: &PoseFilter,
+        injection: f64,
+        figure: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let Drive { truth, time } = *drive;
+        // The weighted mean, taken on the manifold. With two modes it lies between them.
+        let estimate = filter.estimate()?;
+        let samples = filter
+            .belief()
+            .iter()
+            .map(|particle| (&particle.state, particle.log_weight.exp()));
+        let covariance = weighted_covariance(&estimate, samples);
+        Ok(Self {
+            time,
+            truth,
+            estimate: (estimate, covariance),
+            weights: (
+                weight_near(filter.belief(), &truth),
+                weight_near(filter.belief(), &turned(&truth, 180.0)),
+            ),
+            injection,
+            // With its own generator, so drawing the figures does not change the results.
+            particles: if figure {
+                snapshot(filter, &mut StdRng::seed_from_u64(u64::try_from(step)?))?
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
     /// Whether the filter is localized: most of its weight is near the truth.
     fn localized(&self) -> bool {
         self.weights.0 >= LOCALIZED_WEIGHT
@@ -333,86 +529,23 @@ struct Experiment {
 }
 
 impl Experiment {
-    /// Runs the filter on one simulated drive.
+    /// One Monte Carlo run: simulates a drive, localizes on it, and scores it once it has ended.
     fn drive(&mut self, run: u32) -> Result<(), Box<dyn Error>> {
-        let Models {
-            unicycle,
-            truth_motion,
-            range_finder,
-        } = self.models.clone();
-        let map = &range_finder.map;
-        // Start on the loop's west side, heading south, with the block out of view.
-        let mut truth = Pose {
-            position: Vector2::new(LOOP_CENTRE.0 - LOOP_RADIUS, LOOP_CENTRE.1),
-            heading: So2::from_degrees(-90.0),
-        };
-        // --8<-- [start:filter]
-        let mut particles: ParticleVec<Pose> = Vec::with_capacity(INITIAL_PARTICLES);
-        for _ in 0..INITIAL_PARTICLES {
-            particles.push(Particle::new(
-                map.random_free_pose(&mut self.rng).ok_or("no free space in the map")?,
-            ));
-        }
-        let mut filter: PoseFilter = ParticleFilter::new(particles, StdRng::seed_from_u64(self.rng.next_u64()))?;
-        let mut recovery = Recovery::default();
-        // --8<-- [end:filter]
+        let models = self.models.clone();
+        let map = &models.range_finder.map;
+        let mut drive = Drive::start();
+        let mut localizer = Localizer::new(map, &mut self.rng)?;
         let mut epochs = Vec::with_capacity(self.steps);
-        let mut time = 0.0;
         for step in 0..self.steps {
-            // The first scan is taken before the robot moves, so the many initial particles are
-            // weighted once and never moved.
-            let reading = if step == 0 {
-                None
-            } else {
-                truth = self.simulator.advance(&truth_motion, &truth, &command())?;
-                time += TIME_STEP;
-                Some(Odometry {
-                    speed: SPEED_DEVIATION.mul_add(self.simulator.standard_normal(), command().speed),
-                    turn_rate: TURN_RATE_DEVIATION.mul_add(self.simulator.standard_normal(), command().turn_rate),
-                })
-            };
-            let scan = range_finder.scan(&truth, &mut self.rng);
-            // --8<-- [start:update]
-            let report = self.metrics.time(|| {
-                if let Some(reading) = &reading {
-                    filter.predict(&unicycle, reading)?;
-                }
-                filter.update(&range_finder, &scan)
-            })?;
-            let injection = recovery.observe(&report);
-            // --8<-- [end:update]
-            let estimate = filter.estimate()?;
-            let samples = filter
-                .belief()
-                .iter()
-                .map(|particle| (&particle.state, particle.log_weight.exp()));
-            let covariance = weighted_covariance(&estimate, samples);
-            epochs.push(Epoch {
-                time,
-                truth,
-                estimate: (estimate, covariance),
-                weights: (
-                    weight_near(filter.belief(), &truth),
-                    weight_near(filter.belief(), &turned(&truth, 180.0)),
-                ),
-                injection,
-                // With its own generator, so drawing the figures does not change the results.
-                particles: if self.figure {
-                    snapshot(&filter, &mut StdRng::seed_from_u64(u64::try_from(step)?))?
-                } else {
-                    Vec::new()
-                },
-            });
-            if step == 0 {
-                filter = thin(&filter, PARTICLES, &mut self.rng)?;
-            }
-            // --8<-- [start:inject]
-            if report.resampled() && injection > 0.0 {
-                filter = inject(&filter, map, injection, &mut self.rng)?;
-            }
-            // --8<-- [end:inject]
+            // Simulate: the truth moves, and the range finder scans the room.
+            let (reading, scan) = drive.epoch(step, &models, &mut self.simulator, &mut self.rng)?;
+            // Filter: move the particles with the odometry, reweight them with the scan.
+            let (report, injection) = localizer.step(&models, reading.as_ref(), &scan, &mut self.metrics)?;
+            // Record the posterior before anything edits the particle set.
+            epochs.push(Epoch::observe(step, &drive, &localizer.filter, injection, self.figure)?);
+            localizer.maintain(step, &report, injection, map, &mut self.rng)?;
             if step == self.kidnap_step {
-                truth = turned(&truth, KIDNAP_DEGREES);
+                drive.kidnap();
             }
         }
         self.score(run, epochs)
@@ -499,7 +632,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     let steps = usize::try_from(options.steps)?;
     let mut experiment = Experiment {
-        models: Models::new(),
+        models: models(),
         steps,
         kidnap_step: steps / 2,
         simulator: Simulator::new(options.seed),
@@ -514,6 +647,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         experiment.drive(run)?;
     }
 
+    let tally = report(&experiment, options.runs);
+    if options.figure {
+        for path in figures(&experiment)? {
+            println!("figure: {}", path.display());
+        }
+    }
+    check(&experiment, &tally)
+}
+
+/// How many runs localized before the kidnapping, recovered after it, and showed two modes.
+#[derive(Clone, Copy, Debug)]
+struct Tally {
+    /// Runs that localized for good before the kidnapping.
+    converged: usize,
+    /// Runs that localized for good after it.
+    recovered: usize,
+    /// Runs whose posterior had two modes before the kidnapping.
+    bimodal: usize,
+}
+
+/// Prints the harness summary, the times to converge and to recover, and the count of runs with
+/// two modes. Returns the counts, for the checks.
+fn report(experiment: &Experiment, runs: u32) -> Tally {
     println!("{}", Summary::HEADER);
     let summary = experiment.metrics.summary("PF R²×SO(2)");
     println!("{summary}");
@@ -531,7 +687,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "  localized for good before the kidnapping in {} of {} runs: median {:.1} s, slowest {:.1} s",
         converged.len(),
-        options.runs,
+        runs,
         median(&converged),
         converged.iter().copied().fold(f64::NAN, f64::max),
     );
@@ -539,7 +695,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "  kidnapped at {:.1} s; recovered for good in {} of {} runs: median {:.1} s after it, slowest {:.1} s",
         experiment.kidnap_time(),
         recovered.len(),
-        options.runs,
+        runs,
         median(&recovered),
         recovered.iter().copied().fold(f64::NAN, f64::max),
     );
@@ -547,19 +703,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         "  two modes (at least {:.0}% of the weight on the truth and on its twin) in {bimodal} of {} runs; {} \
          localized epochs with a collapsed cloud",
         100.0 * MODE_WEIGHT,
-        options.runs,
+        runs,
         experiment.collapsed,
     );
     println!(
         "  NEES is recorded only on settled, localized epochs; the % column counts the {} epochs settled in every run",
         summary.nees.steps_checked,
     );
-    if options.figure {
-        for path in figures(&experiment)? {
-            println!("figure: {}", path.display());
-        }
+    Tally {
+        converged: converged.len(),
+        recovered: recovered.len(),
+        bimodal,
     }
-    check(&experiment, converged.len(), recovered.len(), bimodal)
 }
 
 /// The median of some values, NaN for none.
@@ -679,7 +834,12 @@ fn figures(experiment: &Experiment) -> Result<Vec<PathBuf>, Box<dyn Error>> {
 /// horizon a few do not settle in time. The NEES check is on its mean over the epochs where the
 /// filter is localized for good, after it settles, against the bounds for a single epoch, as in
 /// the other navigation examples.
-fn check(experiment: &Experiment, converged: usize, recovered: usize, bimodal: usize) -> Result<(), Box<dyn Error>> {
+fn check(experiment: &Experiment, tally: &Tally) -> Result<(), Box<dyn Error>> {
+    let Tally {
+        converged,
+        recovered,
+        bimodal,
+    } = *tally;
     let runs = u32::try_from(experiment.outcomes.len())?;
     let required = MINIMUM_SUCCESS * f64::from(runs);
     for (name, count) in [

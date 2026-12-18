@@ -1,15 +1,22 @@
 # Examples
 
 !!! note "Models first"
-    Each example page starts with the mathematical model: the system, the state, and what is
-    observed. Code and results are added as each variant is implemented; the coverage table
-    below shows which have them. Progress is tracked under the
+    Each example page starts with the mathematical model: the system, the state, the process and
+    what is observed, as equations. Its Code section then shows how each equation is written as
+    a model: the struct, the base trait and every capability trait, taken from the source that
+    runs. Results come last. [Models](../concepts/models.md) explains what the traits are and
+    why a model is declared in two layers. Progress is tracked under the
     [`example` label](https://github.com/jbrodovsky/estimate/labels/example).
 
 Every filter gets at least one example, and most get two: one in navigation, where state
 estimation is the everyday tool, and one somewhere else, to show that the filters never know
 what problem they are solving. Within an example the same model `impl`s are reused across filters,
 so swapping the filter is a one-line change. That is the point to demonstrate.
+
+The pages assume you know Bayes' rule, linear algebra and the basic Kalman filter. Each filter or
+idea beyond that gets a short recap where a page first uses it. To write a model of your own,
+read [Models](../concepts/models.md) first, then the Code section of the example closest to your
+problem. The [harness page](harness.md) walks through the smallest complete example.
 
 ## Coverage
 
