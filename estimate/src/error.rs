@@ -35,6 +35,8 @@
 //! assert_eq!(gain(1.0, 0.0), Err(FilterError::NotPositiveDefinite));
 //! ```
 
+use crate::manifold::MeanError;
+
 /// Why a predict or update step failed.
 ///
 /// A filter that returns `Err` leaves its belief unchanged (see the [module docs](self)).
@@ -83,7 +85,8 @@ pub enum FilterError {
     },
     /// An iteration did not converge within its bound.
     ///
-    /// Raised by [`weighted_mean`](crate::manifold::weighted_mean) (the UKF's sigma-point mean,
+    /// Converted from [`MeanError::NotConverged`], raised by
+    /// [`weighted_mean`](crate::manifold::weighted_mean) (the UKF's sigma-point mean,
     /// the particle filter's point estimate) when the tangent step is still above the tolerance
     /// after the maximum number of iterations, usually because the points are spread too widely
     /// on a curved manifold.
@@ -124,6 +127,16 @@ impl core::fmt::Display for FilterError {
 }
 
 impl core::error::Error for FilterError {}
+
+impl From<MeanError> for FilterError {
+    fn from(error: MeanError) -> Self {
+        match error {
+            MeanError::NotConverged => Self::NotConverged,
+            MeanError::NonFinite => Self::NonFinite,
+            MeanError::DimensionMismatch { expected, found } => Self::DimensionMismatch { expected, found },
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

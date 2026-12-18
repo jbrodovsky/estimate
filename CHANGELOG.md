@@ -8,8 +8,16 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Documentation
+
+- Brand pass: a logo, a README banner (light and dark) with badges, and a user guide restyled in
+  the crate's accent colour, in a look shared with its companion crates.
+
 ### Added
 
+- User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,
+  histogram, EnKF, RBPF, delayed measurements), each opening with the model, assumptions and
+  predict/update equations before the implementation, and a guide to choosing a filter.
 - `UnscentedKalmanFilter::with_covariance_reset` and `UnscentedKalmanFilter::covariance_reset`:
   the opt-in covariance reset $P \leftarrow G P G^\top$ after each update, the same as
   `KalmanFilter`'s, off by default. On $SO(3)$ at large initial attitude errors the UKF without
@@ -93,6 +101,12 @@ minor version bump (0.x) may contain breaking changes.
   tested. To support them, `ConstantVelocity` and `Radar` also implement the model traits for
   `DVector<f64>`, and `Lorenz96` for every `SVector<f64, N>`. The other example pages say why they
   are fixed-size only.
+- **Breaking:** `manifold::weighted_mean` returns the new `manifold::MeanError` instead of
+  `FilterError`, so `manifold.rs` imports nothing from the rest of the crate and stays cheap to
+  split into its own crate. `MeanError` has the three variants `weighted_mean` could already
+  raise (`NotConverged`, `NonFinite`, `DimensionMismatch`), and `From<MeanError> for FilterError`
+  maps each onto the variant of the same name, so `?` inside a filter is unchanged. Code that
+  matched on the `FilterError` returned by `weighted_mean` matches on `MeanError` instead.
 - `fusion::Rollback` keeps a filter snapshot only for stored predicts, not for updates, which
   never needed one: a late measurement always restarts at a predict. An update no longer clones
   the filter, a replay clones it once per predict instead of once per step, and a filter that

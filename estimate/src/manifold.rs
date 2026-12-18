@@ -71,8 +71,6 @@ use core::borrow::Borrow;
 use nalgebra::allocator::Allocator;
 use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 
-use crate::FilterError;
-
 /// A tangent vector $\delta \in \mathbb{R}^n$ of the manifold `X`.
 ///
 /// # Examples
@@ -372,7 +370,7 @@ where
 pub struct MeanOptions<T> {
     /// Stop once the tangent step $\lVert \delta \rVert$ is at most this.
     pub tolerance: T,
-    /// Give up with [`FilterError::NotConverged`] after this many steps.
+    /// Give up with [`MeanError::NotConverged`] after this many steps.
     pub max_iterations: usize,
 }
 
@@ -384,6 +382,53 @@ impl<T: RealField> Default for MeanOptions<T> {
         }
     }
 }
+
+/// Why [`weighted_mean`] failed.
+///
+/// The manifold layer's own error, so that this module depends on nothing in the crate but
+/// itself and `nalgebra`. Each variant converts into the [`FilterError`](crate::FilterError)
+/// variant of the same name, so `?` propagates it from inside a filter.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::manifold::MeanError;
+///
+/// assert_eq!(MeanError::NotConverged.to_string(), "iteration did not converge");
+/// assert_eq!(FilterError::from(MeanError::NonFinite), FilterError::NonFinite);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MeanError {
+    /// The tangent step was still above the tolerance after the last iteration.
+    ///
+    /// Usually because the points are spread too widely on a curved manifold.
+    NotConverged,
+    /// A tangent step was NaN or $\pm\infty$.
+    NonFinite,
+    /// A `Dyn` point does not have the tangent dimension of the starting point.
+    DimensionMismatch {
+        /// The tangent dimension of the starting point.
+        expected: usize,
+        /// The tangent dimension of the point.
+        found: usize,
+    },
+}
+
+impl core::fmt::Display for MeanError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotConverged => write!(f, "iteration did not converge"),
+            Self::NonFinite => write!(f, "non-finite value encountered"),
+            Self::DimensionMismatch { expected, found } => {
+                write!(f, "dimension mismatch: expected {expected}, found {found}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for MeanError {}
 
 /// The weighted mean of points on a manifold, by iterating in the tangent space.
 ///
@@ -413,9 +458,11 @@ impl<T: RealField> Default for MeanOptions<T> {
 ///
 /// # Errors
 ///
-/// [`FilterError::NotConverged`] if the step is still larger than the tolerance after
-/// `options.max_iterations` steps, [`FilterError::NonFinite`] if a step is NaN or $\pm\infty$, and
-/// [`FilterError::DimensionMismatch`] if a `Dyn` point has a different dimension from `start`.
+/// [`MeanError::NotConverged`] if the step is still larger than the tolerance after
+/// `options.max_iterations` steps, [`MeanError::NonFinite`] if a step is NaN or $\pm\infty$, and
+/// [`MeanError::DimensionMismatch`] if a `Dyn` point has a different dimension from `start`.
+/// Each converts into the [`FilterError`](crate::FilterError) variant of the same name, so `?`
+/// works inside a filter.
 ///
 /// # Examples
 ///
@@ -423,17 +470,16 @@ impl<T: RealField> Default for MeanOptions<T> {
 ///
 /// ```
 /// use core::f64::consts::PI;
-/// use estimate::FilterError;
 /// use estimate::manifold::so2::So2;
-/// use estimate::manifold::{MeanOptions, weighted_mean};
+/// use estimate::manifold::{MeanError, MeanOptions, weighted_mean};
 ///
 /// let headings = [So2::from_radians(PI - 0.1), So2::from_radians(-PI + 0.1)];
 /// let points = headings.iter().map(|heading| (heading, 0.5));
 /// let mean = weighted_mean(&headings[0], &points, &MeanOptions::default())?;
 /// assert!((mean.radians().abs() - PI).abs() < 1e-9);
-/// # Ok::<(), FilterError>(())
+/// # Ok::<(), MeanError>(())
 /// ```
-pub fn weighted_mean<T, X, P, I>(start: &X, points: &I, options: &MeanOptions<T>) -> Result<X, FilterError>
+pub fn weighted_mean<T, X, P, I>(start: &X, points: &I, options: &MeanOptions<T>) -> Result<X, MeanError>
 where
     T: RealField,
     X: Manifold<Scalar = T>,
@@ -448,7 +494,7 @@ where
         for (point, weight) in points.clone() {
             let point = point.borrow();
             if point.tangent_dim() != dim {
-                return Err(FilterError::DimensionMismatch {
+                return Err(MeanError::DimensionMismatch {
                     expected: dim,
                     found: point.tangent_dim(),
                 });
@@ -456,14 +502,14 @@ where
             step += point.boxminus(&mean) * weight;
         }
         if !step.iter().all(T::is_finite) {
-            return Err(FilterError::NonFinite);
+            return Err(MeanError::NonFinite);
         }
         mean = mean.boxplus(&step);
         if step.norm() <= options.tolerance {
             return Ok(mean);
         }
     }
-    Err(FilterError::NotConverged)
+    Err(MeanError::NotConverged)
 }
 
 /// Checks of the $\boxplus$/$\boxminus$ axioms for any [`Manifold`], for property-based tests.
@@ -2365,8 +2411,7 @@ mod mean_tests {
     use nalgebra::{Vector2, Vector3};
 
     use super::so3::{Right, So3};
-    use super::{Manifold, MeanOptions, weighted_mean};
-    use crate::FilterError;
+    use super::{Manifold, MeanError, MeanOptions, weighted_mean};
 
     #[test]
     fn euclidean_mean_is_the_weighted_sum() {
@@ -2418,14 +2463,14 @@ mod mean_tests {
         };
         let start = So3::<f64, Right>::from_rotation_vector(&Vector3::zeros());
         let result = weighted_mean(&start, &points.iter().map(|point| (point, 1.0 / 3.0)), &options);
-        assert_eq!(result.unwrap_err(), FilterError::NotConverged);
+        assert_eq!(result.unwrap_err(), MeanError::NotConverged);
         assert_eq!(
             weighted_mean(
                 &Vector2::new(f64::NAN, 0.0),
                 &[(Vector2::zeros(), 1.0)],
                 &MeanOptions::default()
             ),
-            Err(FilterError::NonFinite)
+            Err(MeanError::NonFinite)
         );
     }
 
@@ -2441,7 +2486,7 @@ mod mean_tests {
                 &points.iter().map(|(point, weight)| (point, *weight)),
                 &MeanOptions::default()
             ),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
+            Err(MeanError::DimensionMismatch { expected: 2, found: 3 })
         );
     }
 }

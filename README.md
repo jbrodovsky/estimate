@@ -1,3 +1,20 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jbrodovsky/estimate/main/docs/assets/brand/banner-dark.svg">
+    <img alt="estimate: Recursive Bayesian estimation in Rust. Written the way the math is written." src="https://raw.githubusercontent.com/jbrodovsky/estimate/main/docs/assets/brand/banner-light.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://crates.io/crates/estimate"><img alt="crates.io" src="https://img.shields.io/crates/v/estimate?style=flat-square&logo=rust&color=0B6FA8"></a>
+  <a href="https://docs.rs/estimate"><img alt="docs.rs" src="https://img.shields.io/docsrs/estimate?style=flat-square&logo=docsdotrs&label=docs.rs"></a>
+  <a href="https://github.com/jbrodovsky/estimate/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/jbrodovsky/estimate/ci.yml?branch=main&style=flat-square&logo=github&label=CI"></a>
+  <a href="https://jbrodovsky.github.io/estimate/"><img alt="user guide" src="https://img.shields.io/badge/guide-GitHub%20Pages-0B6FA8?style=flat-square&logo=materialformkdocs&logoColor=white"></a>
+  <a href="https://docs.rs/estimate"><img alt="no_std, allocation-free" src="https://img.shields.io/badge/no__std-allocation--free-0B6FA8?style=flat-square"></a>
+  <a href="https://github.com/jbrodovsky/estimate/blob/main/rust-toolchain.toml"><img alt="MSRV" src="https://img.shields.io/crates/msrv/estimate?style=flat-square&label=MSRV"></a>
+  <a href="https://github.com/jbrodovsky/estimate#license"><img alt="license" src="https://img.shields.io/crates/l/estimate?style=flat-square"></a>
+</p>
+
 # estimate
 
 Recursive Bayesian estimation in Rust, written the way the math is written.

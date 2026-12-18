@@ -1,0 +1,82 @@
+# Rao-Blackwellized particle filter (RBPF)
+
+## Theory
+
+Many systems are hard in only a few dimensions. Split the state as $x = (x^n, x^l)$: a hard part
+$x^n$ (a position in a map, a discrete mode) and a part $x^l$ that is linear-Gaussian once $x^n$ is
+known (sensor biases, velocities given a mode). Then
+
+$$
+p(x^n_{0:k}, x^l_k \mid z_{1:k}) = p(x^l_k \mid x^n_{0:k}, z_{1:k}) \; p(x^n_{0:k} \mid z_{1:k}),
+$$
+
+and the first factor is exactly a Kalman filter. The RBPF samples only $x^n$ with particles and
+gives each particle its own Kalman filter for $x^l$. By the Rao-Blackwell theorem, integrating
+$x^l$ out analytically never increases the estimator's variance, so the same accuracy needs far
+fewer particles than a plain particle filter on the full state.
+
+The model is the mixed linear/nonlinear form of the marginalized particle filter (Schön,
+Gustafsson and Nordlund, 2005):
+
+$$
+\begin{aligned}
+x^n_{k+1} &= b(x^n_k, u_k) \oplus \left( A^n(x^n_k)\, x^l_k + w^n_k \right),
+  & w^n_k &\sim \mathcal{N}(0, Q^n) \\
+x^l_{k+1} &= f^l(x^n_k, x^n_{k+1}) + A^l(x^n_k, x^n_{k+1})\, x^l_k + w^l_k,
+  & w^l_k &\sim \mathcal{N}(0, Q^l) \\
+z_k &= h(x^n_k) \boxplus \left( C(x^n_k)\, x^l_k + e_k \right), & e_k &\sim \mathcal{N}(0, R)
+\end{aligned}
+$$
+
+For each particle $i$ with filter $\mathcal{N}(\hat x^{l,i}, P^{l,i})$:
+
+- **Predict.** Draw $b^i$ (which may be random, such as a mode jump), then the coupled increment
+  $\delta^i \sim \mathcal{N}(A^n \hat x^{l,i}, A^n P^{l,i} A^{n\top} + Q^n)$, and set
+  $x^{n,i} \leftarrow b^i \oplus \delta^i$. The increment is a measurement of $x^l$, so the
+  particle's filter is updated with it, then predicted with $A^l$, $f^l$, $Q^l$.
+- **Update.** Each filter is updated with $z \boxminus h(x^{n,i}) = C x^l + e$, and its marginal
+  likelihood $\mathcal{N}(z;\, h \boxplus C \hat x^{l,i},\, C P^{l,i} C^\top + R)$ multiplies the
+  particle's weight. Weights are then normalized and resampled as in the
+  [particle filter](particle.md).
+
+**Assumptions:** conditionally linear-Gaussian substructure as above, with independent process
+noises. Memory is $N (n_n + n_l + n_l^2)$ numbers.
+
+## In estimate
+
+- **Type:** `rao_blackwell::RaoBlackwellizedParticleFilter<T, N, F, S, R>`: nonlinear part `N`,
+  per-particle filter `F` (normally a `Kf`), storage `S`, random number generator `R`. Each
+  particle's state is a `Conditional { nonlinear, linear }`.
+- **Model capabilities:** `ConditionallyLinearProcess` (returns a `NonlinearStep` and a
+  `LinearStep`) and `ConditionallyLinearMeasurement` (returns a `LinearObservation`).
+- **Nothing is reimplemented:** the per-particle filter's own `predict` and `update` do the
+  Gaussian work and `particle::resample` does the resampling.
+- **Two uses, one implementation:** continuous $x^n$ (terrain navigation, map matching), where $N$
+  is a manifold and $\oplus$ is $\boxplus$; or discrete modes (jump Markov linear systems), where
+  $N$ is a mode index and the coupling has dimension zero (`NonlinearStep::uncoupled`).
+- **Builders:** `with_resampling` and `with_resample_threshold`, as for the particle filter.
+- **Readout:** `estimate()`; `probability(|mode| ..)` for the weight of a set of modes;
+  `linear_mixture()` for the moments of $x^l$ over all particles; `highest_weight()`.
+
+```rust
+use estimate::covariance::Dense;
+use estimate::filter::{Predict, Update};
+use estimate::gaussian::Kf;
+use estimate::particle::Particle;
+use estimate::rao_blackwell::{Conditional, RaoBlackwellizedParticleFilter};
+use rand_pcg::Pcg64Mcg;
+
+let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+let particles: [_; 100] = core::array::from_fn(|index| Particle {
+    state: Conditional { nonlinear: index % 2, linear: start.clone() },
+    log_weight: 0.0_f64,
+});
+let mut filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(3))?;
+filter.predict(&drift_model, &())?;
+filter.update(&position_model, &measurement)?;
+let climbing = filter.probability(|mode| *mode == 1);
+```
+
+**Worked examples:** [maneuvering target](../examples/tracking.md#maneuvering-target-with-the-rbpf),
+[map matching with odometry biases](../examples/navigation.md#map-matching-with-odometry-biases-rbpf),
+[machine health, hybrid state](../examples/machine-health.md#hybrid-state-rbpf-v03).

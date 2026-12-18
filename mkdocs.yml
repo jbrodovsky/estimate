@@ -7,8 +7,19 @@ edit_uri: edit/main/docs/
 exclude_docs: |
   requirements.txt
 
+copyright: >-
+  estimate is one of three no_std GNC crates that share conventions, with
+  <a href="https://jbrodovsky.github.io/regulate/">regulate</a> and <a href="https://jbrodovsky.github.io/orientate/">orientate</a>. MIT or Apache-2.0.
+
 theme:
   name: material
+  logo: assets/brand/logo.svg
+  favicon: assets/brand/logo.svg
+  icon:
+    repo: fontawesome/brands/github
+  font:
+    text: IBM Plex Sans
+    code: IBM Plex Mono
   features:
     - navigation.sections
     - navigation.indexes
@@ -20,11 +31,15 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
@@ -60,6 +75,7 @@ extra_javascript:
 
 extra_css:
   - https://unpkg.com/katex@0/dist/katex.min.css
+  - stylesheets/brand.css
 
 nav:
   - Home: index.md
@@ -69,7 +85,16 @@ nav:
       - Manifolds: concepts/manifolds.md
       - Models: concepts/models.md
       - Filters: concepts/filters.md
-  - Filters: filters/index.md
+  - Filters:
+      - filters/index.md
+      - Kalman filter (KF / EKF / ESKF): filters/kalman.md
+      - Unscented Kalman filter: filters/ukf.md
+      - Information filter: filters/information.md
+      - Particle filter: filters/particle.md
+      - Histogram / grid filter: filters/histogram.md
+      - Ensemble Kalman filter: filters/enkf.md
+      - Rao-Blackwellized particle filter: filters/rbpf.md
+      - Delayed measurements: filters/fusion.md
   - Examples:
       - examples/index.md
       - Example harness: examples/harness.md
