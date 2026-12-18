@@ -1,7 +1,7 @@
 /* Brand stylesheet for the estimate user guide.
  *
- * estimate, regulate and orientate share this file word for word except for the three accent
- * values below, so the three sites read as one family with a colour each. Regenerate rather than
+ * estimate, regulate and orientate share this file word for word except for the colour values
+ * at the top of :root, so the three sites read as one family with a palette each. Regenerate rather than
  * hand-edit if the family changes: the source of truth is the brand kit in the project files.
  */
 
@@ -12,11 +12,14 @@
   --brand-accent: #3FB6F2;
   --brand-accent-deep: #0B6FA8;
   --brand-accent-soft: rgba(63, 182, 242, 0.12);
-
-  /* Shared by the whole family. */
+  /* This crate's base: the header, the logo tile and the dark-mode background. */
   --brand-ink: #14213d;
+  --brand-ink-light: #253456;
   --brand-night: #0c1424;
   --brand-night-raised: #111c31;
+  --brand-footer: #080e1a;
+
+  /* Shared by the whole family. */
   --brand-paper: #f5f7fa;
   --brand-slate: #4a5872;
   --brand-grid-light: #e1e7ef;
@@ -28,7 +31,7 @@
 
 [data-md-color-primary="custom"] {
   --md-primary-fg-color: var(--brand-ink);
-  --md-primary-fg-color--light: #253456;
+  --md-primary-fg-color--light: var(--brand-ink-light);
   --md-primary-fg-color--dark: var(--brand-night);
   --md-primary-bg-color: var(--brand-paper);
   --md-primary-bg-color--light: rgba(245, 247, 250, 0.7);
@@ -46,11 +49,10 @@
 }
 
 [data-md-color-scheme="slate"] {
-  --md-hue: 222;
   --md-default-bg-color: var(--brand-night);
   --md-code-bg-color: var(--brand-night-raised);
-  --md-footer-bg-color: #080e1a;
-  --md-footer-bg-color--dark: #060b15;
+  --md-footer-bg-color: var(--brand-footer);
+  --md-footer-bg-color--dark: var(--brand-night);
   --md-typeset-a-color: var(--brand-accent);
   --md-accent-fg-color: var(--brand-accent);
 }
@@ -60,10 +62,6 @@
 .md-header {
   background-color: var(--brand-ink);
   box-shadow: inset 0 -3px 0 var(--brand-accent);
-}
-
-[data-md-color-scheme="slate"] .md-header {
-  background-color: var(--brand-night);
 }
 
 .md-header__button.md-logo img {
