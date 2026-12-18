@@ -1,4 +1,15 @@
-# estimate
+# estimate { .crate-title }
+
+<div class="crate-hero" markdown>
+
+![estimate: Recursive Bayesian estimation in Rust. Written the way the math is written.](assets/brand/banner-light.svg#only-light)
+![estimate: Recursive Bayesian estimation in Rust. Written the way the math is written.](assets/brand/banner-dark.svg#only-dark)
+
+[Get started](getting-started.md){ .md-button .md-button--primary }
+[API reference](https://docs.rs/estimate){ .md-button }
+[crates.io](https://crates.io/crates/estimate){ .md-button }
+
+</div>
 
 Recursive Bayesian estimation in Rust, written the way the math is written.
 
