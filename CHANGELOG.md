@@ -8,6 +8,11 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Documentation
+
+- Brand pass: a logo, a README banner (light and dark) with badges, and a user guide restyled in
+  the crate's accent colour, in a look shared with its companion crates.
+
 ### Added
 
 - User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,
