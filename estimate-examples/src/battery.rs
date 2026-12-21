@@ -849,6 +849,62 @@ where
         Ok(estimate)
     }
     // --8<-- [end:estimator_step]
+
+    /// Takes one sample period with no reading: predicts to the next sample, with no update.
+    ///
+    /// For a sensor that did not answer. The caller supplies a stand-in for the current, such as
+    /// the last one measured, and how far off it may be. That deviation takes the place of
+    /// [`Sensors::current_deviation`] in $Q$ for this period, so the belief widens by more than it
+    /// does between readings. $Q$ treats the error as independent from one sample to the next, so
+    /// over a long gap with a steady error the belief widens too little.
+    ///
+    /// # Arguments
+    ///
+    /// * `current` - The current assumed over the period, in amperes, positive on discharge.
+    /// * `current_deviation` - The standard deviation of that assumption, in amperes.
+    ///
+    /// # Returns
+    ///
+    /// The belief at this sample, over $(\text{SoC}, V_1)$, before the prediction.
+    ///
+    /// # Errors
+    ///
+    /// A [`FilterError`] from the prediction, such as [`FilterError::NonFinite`] for a NaN
+    /// current. The filter is then unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::covariance::Covariance;
+    /// use estimate_examples::battery::{Cell, Sensors, SocEstimator};
+    ///
+    /// let cell = Cell::<f64>::nmc_3ah()?;
+    /// let mut estimator = SocEstimator::<f64>::new(cell, &Sensors::nominal(), 0.5, 0.01)?;
+    /// let before = estimator.coast(3.0, 1.0)?;
+    /// let after = estimator.coast(3.0, 1.0)?;
+    /// assert!(after.mean().x < before.mean().x);
+    /// assert!(after.covariance().dense().m11 > before.covariance().dense().m11);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    // --8<-- [start:estimator_coast]
+    pub fn coast(
+        &mut self,
+        current: T,
+        current_deviation: T,
+    ) -> Result<Gaussian<Vector2<T>, Dense<T, U2>>, FilterError> {
+        // The same cell, with the current known only as well as the caller says.
+        let sensors = Sensors {
+            current_deviation,
+            ..self.sensors
+        };
+        let process = process(&self.cell, &sensors)?;
+        let mut filter = self.filter.clone();
+        let belief = filter.belief().clone();
+        filter.predict(&process, &Vector1::new(current))?;
+        self.filter = filter;
+        Ok(belief)
+    }
+    // --8<-- [end:estimator_coast]
 }
 
 /// The prior standard deviation of $V_1$ for a rested cell, in volts.
@@ -1518,11 +1574,12 @@ pub fn samples(recording: &[u8]) -> impl Iterator<Item = Sample> + '_ {
 
 #[cfg(test)]
 mod tests {
+    use estimate::covariance::Covariance;
     use estimate::model::{GaussianMeasurement, LinearizeMeasurement, MeasurementModel};
     use nalgebra::{Matrix1, Matrix1x2, Vector1, Vector2};
     use proptest::prelude::*;
 
-    use super::{Cell, Ocv, Sensors, TerminalVoltage};
+    use super::{Cell, Ocv, Sensors, SocEstimator, TerminalVoltage};
 
     /// The voltage sensor, with the central-difference default Jacobian.
     struct Numeric<'a>(TerminalVoltage<'a, f64>);
@@ -1566,6 +1623,30 @@ mod tests {
             prop_assert!(cell.ocv.voltage(soc + step) >= cell.ocv.voltage(soc));
             prop_assert!(cell.ocv.slope(soc) >= 0.0);
         }
+    }
+
+    #[test]
+    fn coasting_widens_the_belief_and_a_reading_recovers_it() {
+        let cell = Cell::<f64>::nmc_3ah().expect("a valid table");
+        // At rest, the terminal voltage is the OCV.
+        let rested = cell.ocv.voltage(0.8);
+        let mut estimator = SocEstimator::<f64>::new(cell, &Sensors::nominal(), 0.8, 0.1).expect("a valid prior");
+        for _ in 0..60 {
+            estimator.step(0.0, rested).expect("a finite reading");
+        }
+        let settled = estimator.step(0.0, rested).expect("a finite reading").soc_deviation();
+        let mut previous = 0.0;
+        for _ in 0..60 {
+            let belief = estimator.coast(0.0, 2.0).expect("a finite current");
+            let deviation = belief.covariance().dense().m11.sqrt();
+            assert!(deviation > previous, "{deviation} after {previous}");
+            previous = deviation;
+        }
+        assert!(previous > settled);
+        assert!(estimator.coast(f64::NAN, 2.0).is_err());
+        let recovered = estimator.step(0.0, rested).expect("a finite reading");
+        assert!(recovered.soc_deviation() < previous);
+        assert!((recovered.soc - 0.8).abs() < 0.01);
     }
 
     #[test]

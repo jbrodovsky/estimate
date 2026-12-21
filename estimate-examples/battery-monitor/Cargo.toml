@@ -1,0 +1,39 @@
+[package]
+name = "estimate-battery-monitor"
+description = "A battery charge monitor for the Nucleo-F446RE: an INA226 sensor, the SoC estimator and Embassy."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "battery_monitor"
+
+[[bin]]
+name = "estimate-battery-monitor"
+test = false
+bench = false
+
+[dependencies]
+# The I2C trait, so that the sensor driver runs on any chip, and on the host against a simulated one.
+embedded-hal = "1.0"
+estimate = { path = "../../estimate", default-features = false, features = ["libm"] }
+estimate-examples = { path = "..", default-features = false }
+nalgebra.workspace = true
+
+# The board: Embassy's STM32 drivers, its executor and its clock. Another STM32 needs only its own
+# feature name here, its memory.x, and its pins in src/main.rs.
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+embassy-stm32 = { version = "0.6", default-features = false, features = ["rt", "stm32f446re", "time-driver-tim2"] }
+embassy-time = "0.5"
+# A `static` that is filled once at run time: the executor lives in one.
+static_cell = "2.1"
+
+[lints]
+workspace = true

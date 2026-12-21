@@ -134,7 +134,7 @@ impl<X, P: SampleProcess<X>>                             Predict<P> for Particle
 
 ```
 estimate/            core: manifold, model, filter traits + all filters (no_std)
-estimate-examples/   worked examples and their simulation harness; firmware/ is the battery example on bare metal (unpublished)
+estimate-examples/   worked examples and their simulation harness; firmware/ and battery-monitor/ are the battery example on a microcontroller (unpublished)
 estimate-py/         PyO3 bindings (later)
 ```
 
@@ -202,14 +202,14 @@ The code alone won't make it the go-to library; FilterPy owes its position large
 
 ```
 estimate/          core crate (no_std): manifold, model, covariance, filter, filter families
-estimate-examples/ worked examples and the shared simulation harness (unpublished); firmware/ runs the battery
-                   example on a Cortex-M4F
+estimate-examples/ worked examples and the shared simulation harness (unpublished); firmware/ replays the
+                   battery example on a Cortex-M4F, battery-monitor/ deploys it on a real board
 xtask/             repository tooling (`cargo xtask doc-lint`)
 docs/              user guide (MkDocs); docs/design.md records design decisions
 mkdocs.yml         docs site config
 ```
 
-Preview the docs with `just serve`, or `uvx --with-requirements docs/requirements.txt mkdocs serve`.
+`just doctor` lists the developer tools you have and what the missing ones are for. Preview the docs with `just serve`, or `uvx --with-requirements docs/requirements.txt mkdocs serve`.
 
 ## Features
 

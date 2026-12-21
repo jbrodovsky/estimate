@@ -154,6 +154,11 @@ jobs:
       - run: cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
       - name: Footprint (flash is .vector_table + .text + .rodata + .data, RAM is .data + .bss + stack)
         run: size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
+      # The battery monitor: the same estimator as firmware to deploy, on Embassy.
+      - run: cargo clippy -p estimate-battery-monitor --target thumbv7em-none-eabihf
+      - run: cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
+      - name: Battery monitor footprint
+        run: size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-monitor
 
   qemu:
     name: battery firmware under QEMU (Cortex-M4F)

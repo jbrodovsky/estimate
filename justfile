@@ -11,6 +11,27 @@ export RUSTDOCFLAGS := "-D warnings --html-in-header estimate/katex-header.html"
 default:
     @just --list
 
+# Which developer tools are installed, and what each missing one is for. Installs nothing.
+doctor:
+    #!/usr/bin/env bash
+    set -u
+    missing=0
+    check() { # command, need, used for, install
+        if command -v "$1" > /dev/null; then
+            printf 'found    %-16s %s\n' "$1" "$3"
+        else
+            printf 'missing  %-16s %s (%s)\n         %-16s install: %s\n' "$1" "$3" "$2" "" "$4"
+            if [ "$2" = "needed" ]; then missing=1; fi
+        fi
+    }
+    check cargo needed "everything" "https://rustup.rs"
+    check uv "for the docs" "just user-guide, just serve" "https://docs.astral.sh/uv/"
+    check cargo-tarpaulin "for coverage" "just coverage" "cargo install cargo-tarpaulin"
+    check size "for firmware" "just bare-metal" "your system's binutils package"
+    check qemu-system-arm "for firmware" "just qemu" "apt install qemu-system-arm"
+    check probe-rs "only to flash a board" "running the battery monitor on hardware" "https://probe.rs/docs/getting-started/installation"
+    exit "$missing"
+
 # Every CI job, in order.
 ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu
 
@@ -76,13 +97,16 @@ user-guide:
 serve port="8000":
     uvx --with-requirements docs/requirements.txt mkdocs serve --livereload --dev-addr localhost:{{port}} --watch estimate --watch estimate-examples
 
-# bare metal (thumbv7em-none-eabihf): any std use in the core fails to link. Then the battery
-# firmware: clippy for the target (the workspace clippy only sees its host build), build, footprint.
+# bare metal (thumbv7em-none-eabihf): any std use in the core fails to link. Then the two battery
+# firmwares: clippy for the target (the workspace clippy only sees their host builds), build, footprint.
 bare-metal:
     cargo build -p estimate --no-default-features --features libm --target thumbv7em-none-eabihf
     cargo clippy -p estimate-battery-firmware --target thumbv7em-none-eabihf
     cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
     size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
+    cargo clippy -p estimate-battery-monitor --target thumbv7em-none-eabihf
+    cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
+    size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-monitor
 
 # Not a CI job: the battery firmware's footprint with each estimator built alone, for the table in
 # docs/examples/battery.md. Rebuilds the full firmware last, so that `just qemu` runs all four.

@@ -56,7 +56,7 @@ marginal likelihood, nowcasting from backfilled reports by rollback, and ensembl
 
 [**Battery state of charge**](battery.md): an equivalent-circuit cell model, run unchanged on the
 desktop and on a Cortex-M4F with `f32` and no allocation. Includes the flat-OCV observability
-problem and parameter tracking as the cell ages.
+problem, parameter tracking as the cell ages, and firmware to deploy with a real sensor.
 
 [**Lorenz-96**](lorenz96.md): the 40-variable chaotic benchmark from data assimilation. How
 filter cost scales with dimension, and an EnKF with fewer members than state dimensions.

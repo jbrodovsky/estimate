@@ -22,9 +22,10 @@ use syn::{
 };
 
 /// Library crates whose public API `doc-lint` checks: (crate name, root file under the workspace).
-const CRATES: [(&str, &str); 2] = [
+const CRATES: [(&str, &str); 3] = [
     ("estimate", "estimate/src/lib.rs"),
     ("estimate_examples", "estimate-examples/src/lib.rs"),
+    ("battery_monitor", "estimate-examples/battery-monitor/src/lib.rs"),
 ];
 
 /// The standard doc sections, in the order they must appear.

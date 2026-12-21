@@ -16,6 +16,12 @@ minor version bump (0.x) may contain breaking changes.
   lines that build (#92, #93). The filter pages' code is complete, compiled and tested (#96). The
   Filter interface page explains how to gate outliers, which no filter does by itself (#94), and
   lists every `FilterError`. Unreleased API is marked (#95).
+- `estimate-examples/battery-monitor`: the battery example as firmware to deploy, on a
+  Nucleo-F446RE with an INA226 sensor and Embassy. It reports once a second, carries on when the
+  sensor does not answer, and restarts if it hangs. The battery page covers wiring and flashing.
+- `battery::SocEstimator::coast` in `estimate-examples`: a step without a reading, which widens the
+  belief by how well the current is known.
+- `just doctor` lists the developer tools you have and what the missing ones are for.
 - `just serve` serves the user guide locally.
 - The crate's `homepage` is the user guide on GitHub Pages; `www.estimate.rs` never resolved (#97).
 
