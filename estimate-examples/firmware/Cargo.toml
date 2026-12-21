@@ -16,7 +16,8 @@ bench = false
 
 [dependencies]
 estimate = { path = "../../estimate", default-features = false, features = ["libm"] }
-estimate-battery = { path = ".." }
+# Without `std` the examples crate is only the battery model and filters: no simulator, no plotting.
+estimate-examples = { path = "..", default-features = false }
 nalgebra.workspace = true
 
 # The bare-metal runtime, for `thumbv7em-none-eabihf` only. On the host the binary replays the same

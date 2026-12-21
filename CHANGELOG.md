@@ -12,6 +12,12 @@ minor version bump (0.x) may contain breaking changes.
 
 - Brand pass: a logo, a README banner (light and dark) with badges, and a user guide restyled in
   the crate's accent colour, in a look shared with its companion crates.
+- User guide: Getting started runs as pasted, prints the uncertainty, and gives `no_std` dependency
+  lines that build (#92, #93). The filter pages' code is complete, compiled and tested (#96). The
+  Filter interface page explains how to gate outliers, which no filter does by itself (#94), and
+  lists every `FilterError`. Unreleased API is marked (#95).
+- `just serve` serves the user guide locally.
+- The crate's `homepage` is the user guide on GitHub Pages; `www.estimate.rs` never resolved (#97).
 
 ### Added
 
@@ -64,7 +70,7 @@ minor version bump (0.x) may contain breaking changes.
   from a wrong guess the UKF is within 1% in 2 s (median) and stays consistent, while the EKF takes
   25 s and is overconfident for over two minutes. Then SoC with $R_0$ and the capacity in the
   state, under both filters, tracking a 20% capacity fade and 50% $R_0$ growth to 1.4% and
-  0.24 mΩ RMS, while an EKF that believes the datasheet drifts to 26% SoC error. `estimate-battery`
+  0.24 mΩ RMS, while an EKF that believes the datasheet drifts to 26% SoC error. The battery model
   gains `SocEstimator<T, F>`, generic over its filter with the EKF as default, `GaussianFilter`,
   and the augmented `Aging`, `AgingProcess`, `AgingVoltage`, `AgingEstimator` and `AgingEstimate`.
   The firmware replays its recording through the EKF, the UKF and both augmented filters, and
@@ -88,6 +94,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Changed
 
+- The battery example's `no_std` model and filters moved from the unpublished `estimate-battery`
+  crate to `estimate_examples::battery`, and its firmware to `estimate-examples/firmware`.
+  `estimate-examples` has a default `std` feature, which the firmware turns off, and its simulator
+  and metrics now live in `estimate_examples::harness`, still re-exported at the crate root.
 - User guide: the Models page now explains why a model is declared in two layers (a base trait
   for its types, capability traits for what it can compute) and shows each capability as compiled
   code (`estimate/tests/models_guide.rs`). The example pages show every model's trait impls, with
@@ -113,8 +123,15 @@ minor version bump (0.x) may contain breaking changes.
   keeps its data on the heap (`ParticleVec`) holds heap memory for the stored predicts alone:
   15 particle sets instead of 120 in `epidemic_delayed`.
 
+### Removed
+
+- `estimate-derive`, an empty, unpublished placeholder. `#[derive(Manifold)]` is still planned.
+
 ### Fixed
 
+- The battery firmware reported half the instructions per filter step: its calibration loop runs two
+  instructions per iteration, and it counted one. The EKF takes 1,411 and the augmented UKF 18,913.
+  The ratios between the filters were right.
 - The covariance reset of `KalmanFilter` and `UnscentedKalmanFilter` takes $G$ at the correction
   read back through $\boxminus$, $x \boxminus x^-$, instead of at $K y$. This changes released
   behavior: the EKF's reset has been there since 0.1.0. The two agree unless $K y$ is past the

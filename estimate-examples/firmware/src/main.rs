@@ -26,13 +26,13 @@ use estimate::FilterError;
 use estimate::filter::{Predict, Update};
 use estimate::gaussian::{GaussianReport, Ukf};
 use estimate::model::LinearProcess;
-use estimate_battery::{
+use estimate_examples::battery::{
     Aging, AgingEstimate, AgingEstimator, AgingProcess, AgingVoltage, Cell, Estimate, GaussianFilter, OcvError,
     Sensors, SocEstimator, TerminalVoltage, samples,
 };
 use nalgebra::{ComplexField, U1, U2, Vector2, Vector4};
 
-/// The recording: run 0 of the desktop example, [`estimate_battery::SAMPLE_BYTES`] per second.
+/// The recording: run 0 of the desktop example, [`estimate_examples::battery::SAMPLE_BYTES`] per second.
 static RECORDING: &[u8] = include_bytes!("../../data/drive.bin");
 
 /// The initial guess and its standard deviation, as in the desktop example: the cell is at 0.90.
@@ -352,8 +352,10 @@ mod target {
 
     /// The SysTick reload: its counter is 24 bits wide.
     const RELOAD: u32 = 0x00FF_FFFF;
-    /// Instructions in the calibration delay loop.
+    /// Iterations of the calibration delay loop.
     const CALIBRATION: u32 = 10_000_000;
+    /// Instructions in one iteration of `cortex_m::asm::delay`: a `subs` and a `bne`.
+    const INSTRUCTIONS_PER_ITERATION: f64 = 2.0;
 
     /// SysTick, counting down from [`RELOAD`] at the core clock.
     struct SysTick;
@@ -399,7 +401,7 @@ mod target {
         writeln!(out, "estimate-battery firmware: SoC estimators in f32 on a Cortex-M4F")?;
         let mut clock = SysTick;
         let reports = replay_all(&mut out, &mut clock)?;
-        // `delay(n)` runs n / 2 iterations of a two-instruction loop. Under QEMU's `-icount`,
+        // `delay(n)` runs n iterations of a two-instruction loop. Under QEMU's `-icount`,
         // SysTick advances in proportion to instructions executed, so the ratio of tick counts
         // is a ratio of instruction counts. On hardware it would be a ratio of cycles to the
         // delay loop's, which is not one instruction per cycle.
@@ -409,7 +411,8 @@ mod target {
         let calibration = clock.ticks(start, end);
         writeln!(out, "SysTick: {calibration} ticks for the delay loop")?;
         for totals in reports.iter().flatten() {
-            let per_step = f64::from(CALIBRATION) * totals.ticks / (f64::from(calibration) * f64::from(totals.samples));
+            let instructions_per_tick = INSTRUCTIONS_PER_ITERATION * f64::from(CALIBRATION) / f64::from(calibration);
+            let per_step = instructions_per_tick * totals.ticks / f64::from(totals.samples);
             writeln!(
                 out,
                 "{}: {:.0} ticks for {} steps, instructions per step (QEMU -icount): {per_step:.0}",

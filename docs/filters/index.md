@@ -4,13 +4,16 @@ Every filter in `estimate` approximates the same recursion, the Bayes filter (se
 [Bayesian estimation](../concepts/bayesian-estimation.md)):
 
 $$
-\text{predict:}\quad p(x_k \mid z_{1:k-1}) = \int p(x_k \mid x_{k-1}, u_k)\, p(x_{k-1} \mid z_{1:k-1})\, dx_{k-1},
-\qquad
-\text{update:}\quad p(x_k \mid z_{1:k}) \propto p(z_k \mid x_k)\, p(x_k \mid z_{1:k-1}).
+\begin{aligned}
+\text{predict:}\quad & p(x_k \mid z_{1:k-1}) = \int p(x_k \mid x_{k-1}, u_k)\, p(x_{k-1} \mid z_{1:k-1})\, dx_{k-1} \\
+\text{update:}\quad  & p(x_k \mid z_{1:k}) \propto p(z_k \mid x_k)\, p(x_k \mid z_{1:k-1})
+\end{aligned}
 $$
 
 They differ in how they represent the belief and what they assume about the models. Each page
-starts with that theory, then shows the implementation.
+starts with that theory, then shows the implementation. Its code is compiled and tested in CI
+(`estimate/tests/filters_guide.rs`), and is the body of a function that returns
+`Result<(), FilterError>`.
 
 | Filter | Belief | Assumes | Model capabilities |
 |---|---|---|---|
@@ -39,4 +42,4 @@ starts with that theory, then shows the implementation.
 Because models declare capabilities rather than target a filter, one model usually runs in several
 filters unchanged: every Gaussian model is also a sampler and a likelihood. See
 [Models](../concepts/models.md) and, for the shared `Predict` / `Update` traits and error handling,
-[Filters (concepts)](../concepts/filters.md).
+[The filter interface](../concepts/filters.md).

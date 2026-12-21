@@ -1,15 +1,15 @@
 //! Battery state of charge with an EKF: the desktop half of the notebook-to-microcontroller
 //! example.
 //!
-//! A simulated 3 Ah cell follows a pulse discharge, then a drive cycle. The `estimate-battery`
-//! crate's [`SocEstimator`] tracks its state of charge from the measured current and terminal
+//! A simulated 3 Ah cell follows a pulse discharge, then a drive cycle. The `battery`
+//! module's [`SocEstimator`] tracks its state of charge from the measured current and terminal
 //! voltage, from a wrong initial guess, and is compared with coulomb counting. The same estimator
 //! runs in `f64` and in `f32` on every run, which measures what the microcontroller's single
 //! precision costs. See `docs/examples/battery.md`.
 //!
 //! # The models
 //!
-//! The models are defined in `estimate-battery/src/lib.rs`, a `no_std` crate that the firmware
+//! The models are defined in `estimate-examples/src/battery.rs`, a `no_std` module that the firmware
 //! compiles unchanged. The state is $x = (\text{SoC}, V_1)$, the state of charge and the
 //! polarization voltage.
 //!
@@ -42,7 +42,7 @@
 //! then the error after settling, the convergence time, the drift of coulomb counting and the
 //! `f32`–`f64` difference. It writes one CSV per run under `target/examples/battery/`, and
 //! `--figure` redraws `docs/examples/figures/battery_*.svg` and rewrites the firmware's input,
-//! `estimate-battery/data/drive.bin`, from run 0. It exits with an error if the mean NEES leaves
+//! `estimate-examples/data/drive.bin`, from run 0. It exits with an error if the mean NEES leaves
 //! its bounds after settling, if the NIS leaves its bounds on too many steps, if a run does not
 //! converge, or if the `f32` estimate strays from the `f64` one.
 
@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 
 use estimate::FilterError;
 use estimate::model::{GaussianProcess, LinearProcess};
-use estimate_battery::{Cell, Estimate, Sample, Sensors, SocEstimator, process};
+use estimate_examples::battery::{Cell, Estimate, Sample, Sensors, SocEstimator, process};
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
 use nalgebra::{Matrix2, U1, U2, Vector1, Vector2};
@@ -209,7 +209,7 @@ struct Models {
 // --8<-- [start:models]
 /// Builds the cell, its sensors and its process model.
 ///
-/// All three come from `estimate_battery`: `Cell::nmc_3ah` and `Sensors::nominal` are the
+/// All three come from `estimate_examples::battery`: `Cell::nmc_3ah` and `Sensors::nominal` are the
 /// scenario's parameters, and `process` discretizes the cell's dynamics into a `LinearProcess`.
 fn models() -> Result<Models, Box<dyn Error>> {
     let cell = Cell::nmc_3ah()?;
@@ -606,7 +606,7 @@ fn figures(results: &Results, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>>
 
 /// Writes run 0's measurements and true SoC as the firmware's input, in `f32`.
 fn record(run_zero: &[Row]) -> Result<PathBuf, Box<dyn Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../estimate-battery/data/drive.bin");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/drive.bin");
     let bytes: Vec<u8> = run_zero
         .iter()
         .flat_map(|row| {

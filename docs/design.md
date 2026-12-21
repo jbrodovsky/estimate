@@ -1,7 +1,6 @@
 # Design decisions
 
-The full design doc lives in Claude Docs ("estimate — Design Doc"). This file records the
-decisions that shape the code.
+This page records the decisions that shape the code.
 
 ## Resolved
 
@@ -17,8 +16,9 @@ decisions that shape the code.
 4. **Square-root / UD forms:** a covariance-representation type parameter on Gaussian filters.
 5. **Lie groups:** built in-house. `sophus_lie` 0.15 is marked `#![no_std]` but enables default
    (std) features on `sophus_autodiff`, nalgebra, rand and snafu, and pins nalgebra 0.33.
-6. **Governance:** independent open-source project. Not published yet.
-7. **Domain:** not registered yet.
+6. **Governance:** independent open-source project. Published on crates.io
+   since 2026-12-08.
+7. **Domain:** not registered yet. Until it is, the crate's `homepage` is the GitHub Pages site.
 8. **Errors:** one non-generic `FilterError` (`Copy`, `Eq`, `#[non_exhaustive]`, payloads only
    `usize`), so signatures stay `Result<_, FilterError>`. `Gated` carries no test statistic;
    callers who need it gate themselves using the `UpdateReport`. New variants (UKF mean not
@@ -100,8 +100,8 @@ decisions that shape the code.
     over long stretches (navigation), or has a part shared by every run (the battery's current
     bias), the per-step NEES swings even when the filter is right on average; those examples
     check that the mean NEES is inside its bounds instead, after the filter has converged from
-    its prior if that takes time (attitude, battery). `estimate-examples` needs `std` and
-    depends on `estimate`'s default features, so the `no_std` clippy jobs pass
+    its prior if that takes time (attitude, battery). The examples need `std`
+    (`estimate-examples`' default feature), so the `no_std` clippy jobs pass
     `--exclude estimate-examples`; otherwise Cargo's feature unification turns `std` back on for
     the whole workspace.
 17. **Docs hosting:** the user guide deploys to GitHub Pages from `.github/workflows/docs.yml` on
@@ -110,12 +110,13 @@ decisions that shape the code.
     domain without changing the workflow. Chosen by James, 2026-12-08.
 18. **User-guide code is compiled:** pages include code from tested sources with
     `pymdownx.snippets` (`--8<-- "path:section"`), so it cannot go stale. Getting started pulls
-    from `estimate/tests/getting_started.rs`, and the Models page from
-    `estimate/tests/models_guide.rs`.
+    from `estimate/tests/getting_started.rs`, the Models page from
+    `estimate/tests/models_guide.rs`, and the filter pages from `estimate/tests/filters_guide.rs`.
 19. **The embedded demonstration (#26):** the battery example's model and filter live in
-    `estimate-battery`, a `no_std` crate generic over the scalar, compiled unchanged into the
-    desktop example and into `estimate-battery/firmware`, a cortex-m-rt binary for
-    `thumbv7em-none-eabihf`. The firmware is a workspace member that also builds for the host,
+    `estimate_examples::battery`, a `no_std` module generic over the scalar, compiled unchanged into the
+    desktop example and into `estimate-examples/firmware`, a cortex-m-rt binary for
+    `thumbv7em-none-eabihf`. The firmware takes `estimate-examples` without its default `std`
+    feature, which leaves only that module. It is a workspace member that also builds for the host,
     where it replays the same recording with std, so the workspace clippy and test jobs need no
     exclusions; the `bare-metal` job lints and builds it for the target. CI's `qemu` job runs it
     on QEMU's `mps2-an386`, a Cortex-M4 with an FPU. The `lm3s6965evb` first planned is a
@@ -123,7 +124,7 @@ decisions that shape the code.
     estimates against the host's to $10^{-5}$; they agree exactly. Its link arguments come from
     a build script, because CI's `RUSTFLAGS` would replace a `.cargo/config.toml` `rustflags`
     entry. Its input is run 0 of the desktop example, committed as
-    `estimate-battery/data/drive.bin` (86 KB) and embedded with `include_bytes!`. Cost per step
+    `estimate-examples/data/drive.bin` (86 KB) and embedded with `include_bytes!`. Cost per step
     is an instruction count under QEMU's `-icount`, since QEMU does not model cycles.
 20. **Sampling and density capabilities:** `SampleProcess<X: Manifold>`, and
     `TransitionDensity<X>` / `Likelihood<X>` with an associated `type Scalar` (histogram states are

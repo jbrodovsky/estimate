@@ -3,7 +3,7 @@
 //!
 //! A simulated 3 Ah cell cycles between 90% and 20% state of charge for 17 hours, a dozen
 //! cycles, while it loses 20% of its capacity and gains 50% in series resistance $R_0$. The
-//! `estimate-battery` crate's [`AgingEstimator`] tracks $x = (\text{SoC}, V_1, R_0, c)$, with
+//! `battery` module's [`AgingEstimator`] tracks $x = (\text{SoC}, V_1, R_0, c)$, with
 //! $c = 1/C_{\mathrm{cap}}$ and both parameters as slow random walks, under the EKF and the UKF,
 //! and the UKF again in `f32`. The v0.1 [`SocEstimator`], which trusts the datasheet's capacity
 //! and $R_0$, runs beside them. Each run's cell starts off the datasheet by the spread the filter
@@ -11,7 +11,7 @@
 //!
 //! # The models
 //!
-//! The models are defined in `estimate-battery/src/lib.rs`. Putting two parameters in the state
+//! The models are defined in `estimate-examples/src/battery.rs`. Putting two parameters in the state
 //! makes the process nonlinear, so it is written out trait by trait, where the two-state process
 //! was a ready-made `LinearProcess`.
 //!
@@ -52,7 +52,9 @@ use std::path::PathBuf;
 use estimate::FilterError;
 use estimate::gaussian::{Ekf, Ukf};
 use estimate::model::GaussianProcess;
-use estimate_battery::{Aging, AgingEstimate, AgingEstimator, AgingProcess, Cell, Estimate, Sensors, SocEstimator};
+use estimate_examples::battery::{
+    Aging, AgingEstimate, AgingEstimator, AgingProcess, Cell, Estimate, Sensors, SocEstimator,
+};
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
 use nalgebra::{Vector1, Vector2, Vector4};

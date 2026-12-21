@@ -46,20 +46,14 @@ Both wrappers live in `fusion` and work around any filter.
   a predict interval.
 - **`fusion::Rollback<F, M, Time, N>`**: history capacity `N`. `predict(input, time)`,
   `update(measurement, time)`, and `update_batch(&[(measurement, time)])`, which does one rollback
-  and replay for several late measurements.
+  and replay for several late measurements (unreleased: on `main`, not in 0.3.0).
 - **`fusion::DelayedHorizon<F, M, Time, D, K>`**: delay `D` steps, `K` measurement slots. Needs
   `PropagateEstimate` (the process model's mean $f(\hat x, u)$). `step(input, time)` returns a
   `StepReport`; `measure(measurement, time)` buffers; `output()` is the present estimate and
   `filter()` the delayed one. `with_correction_gain(tau)?` sets $\tau$ (default `1`).
 
 ```rust
-use estimate::fusion::Rollback;
-
-let mut estimator = Rollback::<_, _, u32, 8>::new(filter, models, 0);
-estimator.predict((), 1)?;
-estimator.predict((), 2)?;
-estimator.predict((), 3)?;
-estimator.update(1.1, 1)?; // stamped t = 1, arrives at t = 3: same belief as on time
+--8<-- "estimate/tests/filters_guide.rs:rollback"
 ```
 
 **Worked examples:** [delayed GNSS](../examples/navigation.md#delayed-gnss-rollback-and-the-delayed-horizon),

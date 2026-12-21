@@ -43,8 +43,8 @@ jobs:
         include:
           - name: default
             flags: ""
-          # estimate-examples needs std and depends on estimate's default features. Cargo unifies
-          # features across the workspace, so it is excluded here or it would turn std back on.
+          # The examples need std. Cargo unifies features across the workspace, so estimate-examples
+          # is excluded here or it would turn std back on.
           - name: no_std
             flags: --exclude estimate-examples --no-default-features
           - name: no_std + alloc
@@ -150,7 +150,7 @@ jobs:
       - run: cargo build -p estimate --no-default-features --features libm --target thumbv7em-none-eabihf
       # The battery example's model, filter and firmware, linted as the target sees them: the
       # clippy job only builds the firmware's host half.
-      - run: cargo clippy -p estimate-battery -p estimate-battery-firmware --target thumbv7em-none-eabihf
+      - run: cargo clippy -p estimate-battery-firmware --target thumbv7em-none-eabihf
       - run: cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
       - name: Footprint (flash is .vector_table + .text + .rodata + .data, RAM is .data + .bss + stack)
         run: size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware

@@ -50,17 +50,11 @@ concentrates the weight on few particles; more particles or a broader likelihood
 often the better point estimate. The update report (`ParticleReport`) carries
 $\log p(z_k \mid z_{1:k-1})$, $N_{\text{eff}}$, and whether it resampled.
 
-```rust
-use estimate::filter::{Estimate, Predict, Update};
-use estimate::particle::{Particle, ParticleArray, ParticleFilter};
-use rand_pcg::Pcg64Mcg;
+Add a random number generator to your dependencies, such as `rand_pcg = "0.10"`. Any generator that
+implements the `Rng` trait of `rand_core` 0.10 works.
 
-let particles: ParticleArray<Vector1<f64>, 200> =
-    core::array::from_fn(|index| Particle::new(Vector1::new(-2.0 + 0.02 * index as f64)));
-let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(1))?;
-filter.predict(&motion_model, &input)?;
-filter.update(&sensor_model, &measurement)?;
-let estimate = filter.estimate()?;
+```rust
+--8<-- "estimate/tests/filters_guide.rs:particle"
 ```
 
 **Worked example:** [global localization](../examples/navigation.md#global-localization-with-the-particle-filter).

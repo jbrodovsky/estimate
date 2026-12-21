@@ -30,7 +30,7 @@ For security vulnerabilities, follow [SECURITY.md](SECURITY.md) and don't open a
   other version will disagree with CI.
 - **[just](https://github.com/casey/just)** runs the task recipes in the [`justfile`](justfile).
 - **[uv](https://docs.astral.sh/uv/)** builds the MkDocs user guide (`just user-guide`). Preview
-  it with `uvx --with-requirements docs/requirements.txt mkdocs serve`.
+  it at <http://localhost:8000/estimate/> with `just serve`.
 - **[cargo-tarpaulin](https://github.com/xd009642/tarpaulin)** measures coverage
   (`just coverage`): `cargo install cargo-tarpaulin`.
 - **[QEMU](https://www.qemu.org)**'s `qemu-system-arm` runs the battery example's firmware on an

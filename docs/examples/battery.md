@@ -140,8 +140,8 @@ steadier.
 
 - `no_std`, `f32`, `Const<2>` and `Const<4>` dimensions, no allocation; every step returns a
   `Result`
-- The model and filter live in one `no_std` crate, `estimate-battery`, compiled into both the
-  desktop example and a bare-metal binary, `estimate-battery/firmware`
+- The model and filter live in one `no_std` module, `estimate_examples::battery`, compiled into both the
+  desktop example and a bare-metal binary, `estimate-examples/firmware`
 - The binary runs under QEMU on an Arm MPS2 AN386 board, a Cortex-M4 with an FPU, with
   semihosting, so that CI can check its estimates against the same code on the host, on the same
   recording. (The `lm3s6965evb` first planned is a Cortex-M3 without an FPU, which cannot run a
@@ -222,14 +222,14 @@ How the model above maps onto the crate.
 | Math | In `estimate` |
 |---|---|
 | State $(\text{SoC}, V_1) \in \mathbb{R}^2$ | `nalgebra::Vector2<T>`, with `T` = `f32` on the microcontroller and `f64` for the comparison |
-| $\operatorname{OCV}$ and $\operatorname{OCV}'$ | `estimate_battery::Ocv`: a monotone piecewise cubic through the table, with its exact derivative, linear outside it |
-| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess<T, U2, U1>`, built by `estimate_battery::process`, with the measured current as its one-element input |
-| Terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::TerminalVoltage`, implementing `GaussianMeasurement` (`Z = Vector1<T>`) and `LinearizeMeasurement` with the analytic $H$ |
-| Filter | `gaussian::Ekf<Vector2<T>>` or `gaussian::Ukf<Vector2<T>>`, the `F` in `estimate_battery::SocEstimator<T, F>`, which defaults to the EKF. Both implement `estimate_battery::GaussianFilter`, which starts a filter from a mean and covariance |
+| $\operatorname{OCV}$ and $\operatorname{OCV}'$ | `estimate_examples::battery::Ocv`: a monotone piecewise cubic through the table, with its exact derivative, linear outside it |
+| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess<T, U2, U1>`, built by `estimate_examples::battery::process`, with the measured current as its one-element input |
+| Terminal voltage $h(x)$, $H$, $R$ | `estimate_examples::battery::TerminalVoltage`, implementing `GaussianMeasurement` (`Z = Vector1<T>`) and `LinearizeMeasurement` with the analytic $H$ |
+| Filter | `gaussian::Ekf<Vector2<T>>` or `gaussian::Ukf<Vector2<T>>`, the `F` in `estimate_examples::battery::SocEstimator<T, F>`, which defaults to the EKF. Both implement `estimate_examples::battery::GaussianFilter`, which starts a filter from a mean and covariance |
 | Augmented state $(\text{SoC}, V_1, R_0, c) \in \mathbb{R}^4$ | `nalgebra::Vector4<T>` |
-| Augmented process $f(x, \tilde I)$, $F$, $Q_k$ | `estimate_battery::AgingProcess`, implementing `GaussianProcess` and `LinearizeProcess` |
-| Augmented terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::AgingVoltage`, implementing `GaussianMeasurement` and `LinearizeMeasurement` |
-| Augmented filter | `estimate_battery::AgingEstimator<T, F>`, with `F` = `Ekf<Vector4<T>>` by default or `Ukf<Vector4<T>>` |
+| Augmented process $f(x, \tilde I)$, $F$, $Q_k$ | `estimate_examples::battery::AgingProcess`, implementing `GaussianProcess` and `LinearizeProcess` |
+| Augmented terminal voltage $h(x)$, $H$, $R$ | `estimate_examples::battery::AgingVoltage`, implementing `GaussianMeasurement` and `LinearizeMeasurement` |
+| Augmented filter | `estimate_examples::battery::AgingEstimator<T, F>`, with `F` = `Ekf<Vector4<T>>` by default or `Ukf<Vector4<T>>` |
 | `no_std` build | `estimate = { default-features = false, features = ["libm"] }`, `Const` dimensions only, no allocation, every step returns `Result` and never panics |
 
 ## Code
@@ -244,7 +244,7 @@ How the model above maps onto the crate.
 Each model is a struct holding its parameters, a base trait that names its types, and one
 capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
 they are layered that way; this section is the code for each. The models and the estimators are
-in `estimate-battery/src/lib.rs`. They are generic over the scalar `T`, so the same `impl`s run in
+in `estimate-examples/src/battery.rs`. They are generic over the scalar `T`, so the same `impl`s run in
 `f64` on the desktop and in `f32` on the microcontroller.
 
 | Math | In the code | Called by |
@@ -265,7 +265,7 @@ in `estimate-battery/src/lib.rs`. They are generic over the scalar `T`, so the s
 no traits: the models below are built from it.
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:cell"
+--8<-- "estimate-examples/src/battery.rs:cell"
 ```
 
 `Sensors` holds the sample period $\Delta t$, the noise of the two sensors, $\sigma_I$ and
@@ -281,7 +281,7 @@ traits from $A$, $B$ and $Q$: `transition` returns $A x + B u$, `process_noise` 
 `transition_jacobian` returns $A$. Its input is a vector, here the one-element measured current:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:process"
+--8<-- "estimate-examples/src/battery.rs:process"
 ```
 
 `transition` returns the noise-free prediction. The current sensor's noise is not added to the
@@ -301,7 +301,7 @@ is the model itself: `observe` is $h(x)$ and `measurement_noise` is $R$, both fr
 straight from the OCV curve's derivative:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:terminal_voltage"
+--8<-- "estimate-examples/src/battery.rs:terminal_voltage"
 ```
 
 The EKF calls all three impls. The UKF calls only the first two: it evaluates `observe` at each
@@ -313,11 +313,11 @@ EKF a finite-difference Jacobian instead of the exact one.
 `SocEstimator` owns the cell, the process and a filter:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:estimator"
+--8<-- "estimate-examples/src/battery.rs:estimator"
 ```
 
 It is generic over its filter `F`, which defaults to the EKF. Its `impl` asks three things of
-`F`: that it can start from a prior mean and covariance (`estimate_battery::GaussianFilter`),
+`F`: that it can start from a prior mean and covariance (`estimate_examples::battery::GaussianFilter`),
 that it can predict through the process (`Predict<LinearProcess<T, U2, U1>>`), and that it can
 update on the terminal voltage (`Update<TerminalVoltage<'_, T>>`). Both `Ekf` and `Ukf` can,
 because the two models implement what each filter needs. Choosing the UKF is a type parameter, as
@@ -331,7 +331,7 @@ the filter, so a failed step leaves the estimator as it was. This is the code th
 microcontroller:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:estimator_step"
+--8<-- "estimate-examples/src/battery.rs:estimator_step"
 ```
 
 ### The augmented model
@@ -342,7 +342,7 @@ longer a `LinearProcess` and its traits are written by hand. The struct holds th
 and the sensors:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_process_struct"
+--8<-- "estimate-examples/src/battery.rs:aging_process_struct"
 ```
 
 `ProcessModel` names the input, the measured current. `GaussianProcess` is the model:
@@ -351,7 +351,7 @@ depends on the state, because the current noise reaches the SoC through $c$; the
 the state for that reason. `LinearizeProcess` is $F$:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_process"
+--8<-- "estimate-examples/src/battery.rs:aging_process"
 ```
 
 `AgingVoltage` is `TerminalVoltage` with $R_0$ taken from the state. The voltage depends on $R_0$
@@ -359,14 +359,14 @@ through the current, so $H$ has $-\tilde I_k$ in its $R_0$ column, and the curre
 reaches the voltage is scaled by the estimated $R_0$:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_voltage"
+--8<-- "estimate-examples/src/battery.rs:aging_voltage"
 ```
 
 `AgingEstimator` is the same loop as `SocEstimator`, over four states. It starts from the
 datasheet's $R_0$ and capacity, with the uncertainty that `Aging` gives them:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_estimator_new"
+--8<-- "estimate-examples/src/battery.rs:aging_estimator_new"
 ```
 
 ### The v0.1 desktop example
@@ -406,7 +406,7 @@ model run on its own, with no voltage update to correct it:
 ```
 
 `--figure` also writes run 0's measured current, measured voltage and true SoC, in `f32`, to
-`estimate-battery/data/drive.bin`. That is the firmware's input.
+`estimate-examples/data/drive.bin`. That is the firmware's input.
 
 ### The flat-region example
 
@@ -473,20 +473,20 @@ The firmware embeds the recording with `include_bytes!` and replays it through e
 turn, all in `f32`:
 
 ```rust
---8<-- "estimate-battery/firmware/src/main.rs:estimators"
+--8<-- "estimate-examples/firmware/src/main.rs:estimators"
 ```
 
 Each replay times the filter step alone:
 
 ```rust
---8<-- "estimate-battery/firmware/src/main.rs:replay"
+--8<-- "estimate-examples/firmware/src/main.rs:replay"
 ```
 
 On the target, `main` sets up SysTick, runs the replays, and converts the time spent into
 instruction counts:
 
 ```rust
---8<-- "estimate-battery/firmware/src/main.rs:target"
+--8<-- "estimate-examples/firmware/src/main.rs:target"
 ```
 
 Built for the host, the same binary replays the recording with std, and `--compare FILE` checks a
@@ -742,10 +742,10 @@ aging-ukf: settled from sample 30: SoC RMSE 0.1813%, largest error 0.4529%
 aging-ukf: final SoC 0.1869 +/- 0.0011, true 0.1861; R0 30.02 mOhm, capacity 3.013 Ah
 aging-ukf: estimator state 360 bytes
 SysTick: 500000 ticks for the delay loop
-ekf: 253112 ticks for 7200 steps, instructions per step (QEMU -icount): 703
-ukf: 887340 ticks for 7200 steps, instructions per step (QEMU -icount): 2465
-aging-ekf: 1400099 ticks for 7200 steps, instructions per step (QEMU -icount): 3889
-aging-ukf: 3408898 ticks for 7200 steps, instructions per step (QEMU -icount): 9469
+ekf: 254021 ticks for 7200 steps, instructions per step (QEMU -icount): 1411
+ukf: 887207 ticks for 7200 steps, instructions per step (QEMU -icount): 4929
+aging-ekf: 1407295 ticks for 7200 steps, instructions per step (QEMU -icount): 7818
+aging-ukf: 3404382 ticks for 7200 steps, instructions per step (QEMU -icount): 18913
 ```
 
 and the host's replay of the same recording, compared row by row:
@@ -799,27 +799,27 @@ print it with `{}`, and would lose most of the rest.
 
 QEMU does not model the Cortex-M4's pipeline, so it cannot count cycles. With `-icount shift=0`,
 though, its clock advances by a fixed amount per instruction executed. The firmware times each
-replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of known length. The
-ratio gives instructions per filter step: one update, one prediction, and the copy of the filter
-that makes a failed step leave it unchanged.
+replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of 10 million iterations
+of two instructions. The ratio gives instructions per filter step: one update, one prediction, and
+the copy of the filter that makes a failed step leave it unchanged.
 
 | Estimator | Instructions per step | Against the EKF |
 |---|---|---|
-| EKF | 703 | 1 |
-| UKF | 2,465 | 3.5 |
-| Augmented EKF | 3,889 | 5.5 |
-| Augmented UKF | 9,469 | 13.5 |
+| EKF | 1,411 | 1 |
+| UKF | 4,929 | 3.5 |
+| Augmented EKF | 7,818 | 5.5 |
+| Augmented UKF | 18,913 | 13.4 |
 
 The UKF pushes five sigma points (nine on the augmented state) through the process and the
 measurement, and factors the covariance to make them; the EKF evaluates each model and its
-Jacobian once. v0.1's binary, which held the EKF alone, measured 679 instructions for the same
-step code. SysTick ticks once per 20 instructions here, and the replay around the step compiles
+Jacobian once. v0.1's binary, which held the EKF alone, measured 1,358 instructions for the same
+step code. SysTick ticks once per 40 instructions here, and the replay around the step compiles
 differently in a binary that holds four estimators.
 
-Most Cortex-M4 instructions take one or two cycles, so even the augmented UKF is under 20,000
-cycles per step on hardware: under a millisecond at 20 MHz, against a one-second sample period.
-On hardware the same SysTick measurement counts cycles, but the delay loop no longer runs at one
-instruction per cycle, so its calibration would need replacing.
+Most Cortex-M4 instructions take one or two cycles, so even the augmented UKF should take about
+20,000 to 40,000 cycles per step on hardware: one or two milliseconds at 20 MHz, against a
+one-second sample period. On hardware the same SysTick measurement counts cycles, but the delay
+loop no longer runs at one instruction per cycle, so its calibration would need replacing.
 
 ## References
 

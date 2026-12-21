@@ -1,7 +1,7 @@
 //! Battery state of charge with an EKF or a UKF, on the desktop and on microcontrollers.
 //!
 //! A first-order Thevenin cell model and the filters that track it, with and without the cell's
-//! $R_0$ and capacity in the state. The crate is `no_std`, allocates nothing, uses `Const`
+//! $R_0$ and capacity in the state. The module is `no_std`, allocates nothing, uses `Const`
 //! dimensions only, and is generic over the scalar, so the same code runs as `f64` in a desktop
 //! example and as `f32` on a Cortex-M4F. Every step returns a `Result` and nothing panics.
 //!
@@ -26,7 +26,7 @@
 //!
 //! ```
 //! use estimate::FilterError;
-//! use estimate_battery::{Cell, Sensors, SocEstimator};
+//! use estimate_examples::battery::{Cell, Sensors, SocEstimator};
 //!
 //! let cell = Cell::<f32>::nmc_3ah()?;
 //! let sensors = Sensors::<f32>::nominal();
@@ -43,8 +43,6 @@
 //! assert!((estimate.soc - 0.4).abs() < 0.01);
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
-
-#![no_std]
 
 use core::fmt;
 
@@ -67,7 +65,7 @@ use nalgebra::{
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::{Ocv, OcvError};
+/// use estimate_examples::battery::{Ocv, OcvError};
 ///
 /// let backwards = Ocv::new([(0.0_f64, 3.0), (1.0, 2.9)]);
 /// assert_eq!(backwards.err(), Some(OcvError::NotMonotone));
@@ -129,14 +127,14 @@ struct Knot<T> {
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::Ocv;
+/// use estimate_examples::battery::Ocv;
 ///
 /// let ocv = Ocv::new([(0.0_f64, 3.0), (0.5, 3.7), (1.0, 4.2)])?;
 /// assert!((ocv.voltage(0.5) - 3.7).abs() < 1e-12);
 /// assert!(ocv.slope(0.25) > 0.0);
 /// // Linear beyond full: the end slope, 1.0 V per unit SoC.
 /// assert!((ocv.voltage(1.1) - 4.3).abs() < 1e-12);
-/// # Ok::<(), estimate_battery::OcvError>(())
+/// # Ok::<(), estimate_examples::battery::OcvError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ocv<T, const N: usize> {
@@ -164,7 +162,7 @@ impl<T: RealField + Copy, const N: usize> Ocv<T, N> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::{Ocv, OcvError};
+    /// use estimate_examples::battery::{Ocv, OcvError};
     ///
     /// let ocv = Ocv::new([(0.0_f32, 3.0), (1.0, 4.2)])?;
     /// assert!((ocv.slope(0.5) - 1.2).abs() < 1e-6);
@@ -274,11 +272,11 @@ impl<T: RealField + Copy, const N: usize> Ocv<T, N> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::Ocv;
+    /// use estimate_examples::battery::Ocv;
     ///
     /// let ocv = Ocv::new([(0.0_f64, 3.0), (1.0, 4.0)])?;
     /// assert!((ocv.voltage(0.25) - 3.25).abs() < 1e-12);
-    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// # Ok::<(), estimate_examples::battery::OcvError>(())
     /// ```
     pub fn voltage(&self, soc: T) -> T {
         self.evaluate(soc).0
@@ -297,11 +295,11 @@ impl<T: RealField + Copy, const N: usize> Ocv<T, N> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::Ocv;
+    /// use estimate_examples::battery::Ocv;
     ///
     /// let ocv = Ocv::new([(0.0_f64, 3.0), (1.0, 4.0)])?;
     /// assert!((ocv.slope(0.25) - 1.0).abs() < 1e-12);
-    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// # Ok::<(), estimate_examples::battery::OcvError>(())
     /// ```
     pub fn slope(&self, soc: T) -> T {
         self.evaluate(soc).1
@@ -326,12 +324,12 @@ pub const NMC_POINTS: usize = 11;
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::Cell;
+/// use estimate_examples::battery::Cell;
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
 /// // R1 C1, the polarization time constant: 30 s.
 /// assert!((cell.polarization_resistance * cell.polarization_capacitance - 30.0).abs() < 1e-9);
-/// # Ok::<(), estimate_battery::OcvError>(())
+/// # Ok::<(), estimate_examples::battery::OcvError>(())
 /// ```
 // --8<-- [start:cell]
 #[derive(Clone, Debug, PartialEq)]
@@ -369,11 +367,11 @@ impl<T: RealField + Copy> Cell<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::Cell;
+    /// use estimate_examples::battery::Cell;
     ///
     /// let cell = Cell::<f32>::nmc_3ah()?;
     /// assert!((cell.ocv.voltage(1.0) - 4.18).abs() < 1e-6);
-    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// # Ok::<(), estimate_examples::battery::OcvError>(())
     /// ```
     pub fn nmc_3ah() -> Result<Self, OcvError> {
         const TABLE: [(f64, f64); NMC_POINTS] = [
@@ -405,7 +403,7 @@ impl<T: RealField + Copy> Cell<T> {
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::Sensors;
+/// use estimate_examples::battery::Sensors;
 ///
 /// let sensors = Sensors::<f64>::nominal();
 /// assert_eq!(sensors.time_step, 1.0);
@@ -438,7 +436,7 @@ impl<T: RealField + Copy> Sensors<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::Sensors;
+    /// use estimate_examples::battery::Sensors;
     ///
     /// assert!((Sensors::<f32>::nominal().voltage_deviation - 0.005).abs() < 1e-9);
     /// ```
@@ -481,7 +479,7 @@ impl<T: RealField + Copy> Sensors<T> {
 ///
 /// ```
 /// use estimate::model::GaussianProcess;
-/// use estimate_battery::{Cell, Sensors, process};
+/// use estimate_examples::battery::{Cell, Sensors, process};
 /// use nalgebra::{Vector1, Vector2};
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
@@ -530,7 +528,7 @@ pub fn process<T: RealField + Copy>(
 ///
 /// ```
 /// use estimate::model::GaussianMeasurement;
-/// use estimate_battery::{Cell, Sensors, TerminalVoltage};
+/// use estimate_examples::battery::{Cell, Sensors, TerminalVoltage};
 /// use nalgebra::Vector2;
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
@@ -539,7 +537,7 @@ pub fn process<T: RealField + Copy>(
 /// // Full, polarized by 10 mV, at 2 A: 4.18 - 0.01 - 0.06.
 /// let voltage = sensor.observe(&Vector2::new(1.0, 0.01));
 /// assert!((voltage.x - 4.11).abs() < 1e-9);
-/// # Ok::<(), estimate_battery::OcvError>(())
+/// # Ok::<(), estimate_examples::battery::OcvError>(())
 /// ```
 // --8<-- [start:terminal_voltage]
 #[derive(Clone, Copy, Debug)]
@@ -588,7 +586,7 @@ impl<T: RealField + Copy> LinearizeMeasurement<Vector2<T>> for TerminalVoltage<'
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::{Cell, Sensors, SocEstimator};
+/// use estimate_examples::battery::{Cell, Sensors, SocEstimator};
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
 /// let mut estimator = SocEstimator::<f64>::new(cell, &Sensors::nominal(), 0.5, 0.1)?;
@@ -618,7 +616,7 @@ impl<T: RealField + Copy> Estimate<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::Estimate;
+    /// use estimate_examples::battery::Estimate;
     /// use nalgebra::Matrix2;
     ///
     /// let estimate = Estimate { soc: 0.5_f64, polarization: 0.0, covariance: Matrix2::new(0.04, 0.0, 0.0, 1.0), nis: 1.0 };
@@ -641,7 +639,7 @@ impl<T: RealField + Copy> Estimate<T> {
 /// use estimate::covariance::Dense;
 /// use estimate::filter::Filter;
 /// use estimate::gaussian::{Ekf, Ukf};
-/// use estimate_battery::GaussianFilter;
+/// use estimate_examples::battery::GaussianFilter;
 /// use nalgebra::{Matrix2, Vector2};
 ///
 /// let covariance = Dense::new(Matrix2::new(0.01_f64, 0.0, 0.0, 1e-6))?;
@@ -676,7 +674,7 @@ where
     /// use estimate::FilterError;
     /// use estimate::covariance::Dense;
     /// use estimate::gaussian::Ukf;
-    /// use estimate_battery::GaussianFilter;
+    /// use estimate_examples::battery::GaussianFilter;
     /// use nalgebra::{Matrix2, Vector2};
     ///
     /// let unknown = Ukf::from_prior(Vector2::new(f64::NAN, 0.0), Dense::new(Matrix2::identity())?);
@@ -716,7 +714,7 @@ where
 ///
 /// ```
 /// use estimate::gaussian::Ukf;
-/// use estimate_battery::{Cell, Sensors, SocEstimator};
+/// use estimate_examples::battery::{Cell, Sensors, SocEstimator};
 ///
 /// let cell = Cell::<f32>::nmc_3ah()?;
 /// let mut extended = SocEstimator::<f32>::new(cell.clone(), &Sensors::nominal(), 0.6, 0.3)?;
@@ -776,12 +774,12 @@ where
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::{Cell, Sensors, SocEstimator};
+    /// use estimate_examples::battery::{Cell, Sensors, SocEstimator};
     ///
     /// let cell = Cell::<f64>::nmc_3ah()?;
     /// let unknown = SocEstimator::<f64>::new(cell, &Sensors::nominal(), f64::NAN, 0.1);
     /// assert_eq!(unknown.err(), Some(estimate::FilterError::NonFinite));
-    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// # Ok::<(), estimate_examples::battery::OcvError>(())
     /// ```
     pub fn new(cell: Cell<T>, sensors: &Sensors<T>, soc: T, soc_deviation: T) -> Result<Self, FilterError> {
         let polarization_deviation: T = nalgebra::convert(RESTED_POLARIZATION_DEVIATION);
@@ -819,7 +817,7 @@ where
     ///
     /// ```
     /// use estimate::FilterError;
-    /// use estimate_battery::{Cell, Sensors, SocEstimator};
+    /// use estimate_examples::battery::{Cell, Sensors, SocEstimator};
     ///
     /// let cell = Cell::<f64>::nmc_3ah()?;
     /// let mut estimator = SocEstimator::<f64>::new(cell, &Sensors::nominal(), 0.5, 0.1)?;
@@ -867,7 +865,7 @@ const RESTED_POLARIZATION_DEVIATION: f64 = 0.002;
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::Aging;
+/// use estimate_examples::battery::Aging;
 ///
 /// let aging = Aging::<f64>::nominal();
 /// // c's prior deviation is 5% of 1 / 10,800 A·s.
@@ -901,7 +899,7 @@ impl<T: RealField + Copy> Aging<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::Aging;
+    /// use estimate_examples::battery::Aging;
     ///
     /// assert!((Aging::<f32>::nominal().series_resistance_deviation - 0.005).abs() < 1e-9);
     /// ```
@@ -949,7 +947,7 @@ impl<T: RealField + Copy> Aging<T> {
 ///
 /// ```
 /// use estimate::model::GaussianProcess;
-/// use estimate_battery::{Aging, AgingProcess, Cell, Sensors};
+/// use estimate_examples::battery::{Aging, AgingProcess, Cell, Sensors};
 /// use nalgebra::{Vector1, Vector4};
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
@@ -1001,12 +999,12 @@ impl<T: RealField + Copy> AgingProcess<T> {
     ///
     /// ```
     /// use estimate::FilterError;
-    /// use estimate_battery::{Aging, AgingProcess, Cell, Sensors};
+    /// use estimate_examples::battery::{Aging, AgingProcess, Cell, Sensors};
     ///
     /// let cell = Cell { polarization_capacitance: f64::NAN, ..Cell::nmc_3ah()? };
     /// let model = AgingProcess::new(&cell, &Sensors::nominal(), &Aging::nominal());
     /// assert_eq!(model.err(), Some(FilterError::NonFinite));
-    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// # Ok::<(), estimate_examples::battery::OcvError>(())
     /// ```
     pub fn new(cell: &Cell<T>, sensors: &Sensors<T>, aging: &Aging<T>) -> Result<Self, FilterError> {
         let decay = (-sensors.time_step / (cell.polarization_resistance * cell.polarization_capacitance)).exp();
@@ -1098,7 +1096,7 @@ impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
 ///
 /// ```
 /// use estimate::model::GaussianMeasurement;
-/// use estimate_battery::{AgingVoltage, Cell, Sensors};
+/// use estimate_examples::battery::{AgingVoltage, Cell, Sensors};
 /// use nalgebra::Vector4;
 ///
 /// let cell = Cell::<f64>::nmc_3ah()?;
@@ -1107,7 +1105,7 @@ impl<T: RealField + Copy> LinearizeProcess<Vector4<T>> for AgingProcess<T> {
 /// // Full, polarized by 10 mV, at 2 A through an aged 45 mΩ: 4.18 - 0.01 - 0.09.
 /// let voltage = sensor.observe(&Vector4::new(1.0, 0.01, 0.045, 1.0 / 10_800.0));
 /// assert!((voltage.x - 4.08).abs() < 1e-9);
-/// # Ok::<(), estimate_battery::OcvError>(())
+/// # Ok::<(), estimate_examples::battery::OcvError>(())
 /// ```
 // --8<-- [start:aging_voltage]
 #[derive(Clone, Copy, Debug)]
@@ -1160,7 +1158,7 @@ impl<T: RealField + Copy> LinearizeMeasurement<Vector4<T>> for AgingVoltage<'_, 
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::AgingEstimate;
+/// use estimate_examples::battery::AgingEstimate;
 /// use nalgebra::Matrix4;
 ///
 /// let estimate = AgingEstimate {
@@ -1200,7 +1198,7 @@ impl<T: RealField + Copy> AgingEstimate<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::AgingEstimate;
+    /// use estimate_examples::battery::AgingEstimate;
     /// use nalgebra::Matrix4;
     ///
     /// let covariance = Matrix4::from_diagonal(&[0.04_f64, 0.0, 0.0, 0.0].into());
@@ -1220,7 +1218,7 @@ impl<T: RealField + Copy> AgingEstimate<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::AgingEstimate;
+    /// use estimate_examples::battery::AgingEstimate;
     /// use nalgebra::Matrix4;
     ///
     /// let covariance = Matrix4::from_diagonal(&[0.0_f64, 0.0, 1e-6, 0.0].into());
@@ -1240,7 +1238,7 @@ impl<T: RealField + Copy> AgingEstimate<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::AgingEstimate;
+    /// use estimate_examples::battery::AgingEstimate;
     /// use nalgebra::Matrix4;
     ///
     /// let estimate = AgingEstimate { soc: 0.5_f64, polarization: 0.0, series_resistance: 0.03, inverse_capacity: 1.0 / 8640.0, covariance: Matrix4::zeros(), nis: 1.0 };
@@ -1260,7 +1258,7 @@ impl<T: RealField + Copy> AgingEstimate<T> {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::AgingEstimate;
+    /// use estimate_examples::battery::AgingEstimate;
     /// use nalgebra::Matrix4;
     ///
     /// // c = 1e-4 ± 1e-6, a 1% deviation, so C = 10,000 ± 100 A·s.
@@ -1283,7 +1281,7 @@ impl<T: RealField + Copy> AgingEstimate<T> {
 ///
 /// ```
 /// use estimate::gaussian::Ukf;
-/// use estimate_battery::{Aging, AgingEstimator, Cell, Sensors};
+/// use estimate_examples::battery::{Aging, AgingEstimator, Cell, Sensors};
 ///
 /// // A cell whose R0 has grown from 30 to 40 mΩ, pulsed between rest and 3 A.
 /// let cell = Cell::<f32>::nmc_3ah()?;
@@ -1344,12 +1342,12 @@ where
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::{Aging, AgingEstimator, Cell, Sensors};
+    /// use estimate_examples::battery::{Aging, AgingEstimator, Cell, Sensors};
     ///
     /// let cell = Cell::<f64>::nmc_3ah()?;
     /// let unknown = AgingEstimator::<f64>::new(cell, &Sensors::nominal(), &Aging::nominal(), f64::NAN, 0.1);
     /// assert_eq!(unknown.err(), Some(estimate::FilterError::NonFinite));
-    /// # Ok::<(), estimate_battery::OcvError>(())
+    /// # Ok::<(), estimate_examples::battery::OcvError>(())
     /// ```
     // --8<-- [start:aging_estimator_new]
     pub fn new(
@@ -1398,7 +1396,7 @@ where
     ///
     /// ```
     /// use estimate::FilterError;
-    /// use estimate_battery::{Aging, AgingEstimator, Cell, Sensors};
+    /// use estimate_examples::battery::{Aging, AgingEstimator, Cell, Sensors};
     ///
     /// let cell = Cell::<f64>::nmc_3ah()?;
     /// let mut estimator = AgingEstimator::<f64>::new(cell, &Sensors::nominal(), &Aging::nominal(), 0.5, 0.1)?;
@@ -1440,7 +1438,7 @@ pub const SAMPLE_BYTES: usize = 12;
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::{Sample, samples};
+/// use estimate_examples::battery::{Sample, samples};
 ///
 /// let sample = Sample { current: 1.5, voltage: 3.9, true_soc: 0.75 };
 /// let recording = [sample.to_le_bytes(), sample.to_le_bytes()].concat();
@@ -1467,7 +1465,7 @@ impl Sample {
     /// # Examples
     ///
     /// ```
-    /// use estimate_battery::{SAMPLE_BYTES, Sample};
+    /// use estimate_examples::battery::{SAMPLE_BYTES, Sample};
     ///
     /// let bytes = Sample { current: 0.0, voltage: 0.0, true_soc: 1.0 }.to_le_bytes();
     /// assert_eq!(bytes.len(), SAMPLE_BYTES);
@@ -1498,7 +1496,7 @@ impl Sample {
 /// # Examples
 ///
 /// ```
-/// use estimate_battery::{Sample, samples};
+/// use estimate_examples::battery::{Sample, samples};
 ///
 /// let mut recording = Sample { current: 2.0, voltage: 3.7, true_soc: 0.5 }.to_le_bytes().to_vec();
 /// recording.push(0);
@@ -1520,8 +1518,6 @@ pub fn samples(recording: &[u8]) -> impl Iterator<Item = Sample> + '_ {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
     use estimate::model::{GaussianMeasurement, LinearizeMeasurement, MeasurementModel};
     use nalgebra::{Matrix1, Matrix1x2, Vector1, Vector2};
     use proptest::prelude::*;

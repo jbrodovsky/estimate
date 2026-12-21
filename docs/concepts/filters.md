@@ -1,4 +1,4 @@
-# Filters
+# The filter interface
 
 A filter holds a belief and offers two operations, each generic over the model (static dispatch,
 no `dyn Filter`):
@@ -20,7 +20,7 @@ capability each filter asks for.
 ## Errors
 
 The core never panics. Every failure (an innovation covariance that is not positive definite,
-non-finite values, particle degeneracy, a gated measurement) comes back as a `FilterError`, and a
+non-finite values, particle degeneracy) comes back as a `FilterError`, and a
 filter that returns an error **leaves its belief unchanged**.
 
 | Variant               | Meaning                                                              |
@@ -28,8 +28,12 @@ filter that returns an error **leaves its belief unchanged**.
 | `NotPositiveDefinite` | a covariance (usually S = H P Hᵀ + R) failed its Cholesky factorization |
 | `NonFinite`           | a NaN or ±∞ in the state, covariance, weights or a model output     |
 | `Degenerate`          | every particle or histogram weight is zero or non-finite            |
-| `Gated`               | the measurement failed the validation gate; skip it and carry on    |
+| `Gated`               | your own `fusion::Models` rejected the measurement; no filter returns it itself (see [Outliers](#outliers)) |
 | `DimensionMismatch`   | a `Dyn`-sized input does not match the expected dimension           |
+| `NotConverged`        | a mean on a manifold did not settle, usually because the points are spread too widely |
+| `OutsideHorizon`      | a late measurement is older than `Rollback`'s history                |
+| `UnalignedTime`       | a measurement's time is not one the filter stepped to                |
+| `BufferFull`          | `DelayedHorizon` has no free measurement slot                        |
 
 The enum is `#[non_exhaustive]`, so match with a `_` arm.
 
@@ -41,7 +45,24 @@ $$
 \log p(z_k \mid z_{1:k-1}),
 $$
 
-which is what you need for gating outliers, tuning noise and comparing models.
+which is what you need for tuning noise and comparing models. Gaussian filters also report the
+innovation $y$, its covariance $S$ and the NIS, $y^\top S^{-1} y$.
+
+## Outliers
+
+Filters do not reject outliers for you. `update` commits the posterior before it returns the
+report, so to gate a measurement, update a copy and keep it only if the NIS is plausible:
+
+```rust
+--8<-- "estimate/tests/filters_guide.rs:gate"
+```
+
+For a consistent filter the NIS follows a $\chi^2$ distribution with as many degrees of freedom as
+the measurement has dimensions. Its 99% points are 6.63, 9.21 and 11.34 for one, two and three.
+Be careful with a gate while the filter is still converging: one that is overconfident rejects the
+good readings that would correct it. The [attitude example](../examples/attitude.md) shows both
+sides. A particle filter can instead use a [heavy-tailed
+likelihood](models.md#when-the-noise-is-not-gaussian).
 
 ## Time
 
@@ -51,7 +72,7 @@ out-of-sequence measurements are handled by wrappers in `fusion` that work aroun
 - **Rollback** (`fusion::Rollback`): a fixed-capacity history of (time, step), with a filter
   snapshot before each predict. On a late measurement, restore the snapshot before it, update,
   and replay every later predict and update; `update_batch` does that once for several late
-  measurements. Exact and general. You describe how to replay once, by implementing
+  measurements (unreleased: on `main`, not in 0.3.0). Exact and general. You describe how to replay once, by implementing
   `fusion::Models` for your filter, with an `Input` type and a `Measurement` type (usually an
   enum over your sensors). Time is your own type (integer ticks or `f64` seconds), and a late
   measurement must carry a time the filter actually stepped to.

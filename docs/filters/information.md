@@ -49,14 +49,7 @@ the covariance-form KF is simpler.
 - **Log-likelihood** is reported only once the prior is proper.
 
 ```rust
-use estimate::filter::Update;
-use estimate::gaussian::{Information, InformationFilter};
-
-// No prior at all.
-let mut filter = InformationFilter::new(Information::new(Vector2::zeros(), Matrix2::zeros())?);
-filter.update(&along_x, &Vector1::new(3.0))?;
-filter.update(&along_y, &Vector1::new(-1.0))?;
-let mean = filter.belief().mean()?; // exists now that Y is positive definite
+--8<-- "estimate/tests/filters_guide.rs:information"
 ```
 
 **Worked example:** [three radars from no prior](../examples/tracking.md#three-radars-from-no-prior-the-information-filter).

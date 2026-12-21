@@ -90,9 +90,9 @@ battery example, [#26](https://github.com/jbrodovsky/estimate/issues/26).
 
 - **Crates.** Examples live in `estimate-examples`, a separate, unpublished workspace crate, so
   simulation and plotting dependencies (`rand`, `rand_distr`, `plotters`) never touch the core
-  crate's dependency tree. The battery example's model and filter live in `estimate-battery`, a
-  `no_std` crate that both the desktop example and its bare-metal firmware
-  (`estimate-battery/firmware`) compile unchanged.
+  crate's dependency tree. The battery example's model and filter live in `estimate_examples::battery`,
+  a `no_std` module that both the desktop example and its bare-metal firmware
+  (`estimate-examples/firmware`) compile unchanged.
 - **Plots.** Examples render their figures in Rust (`estimate_examples::figure::Figure`, built on
   `plotters`) when run with `--figure`; no Python.
 - **Shared harness.** A seeded truth simulator and metrics (RMSE, NEES, NIS, runtime) shared by

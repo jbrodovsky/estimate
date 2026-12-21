@@ -1,18 +1,21 @@
 # Getting started
 
-```sh
-cargo add estimate
-```
-
-or, in `Cargo.toml`:
+In `Cargo.toml`:
 
 ```toml
 [dependencies]
 estimate = "0.3"
+nalgebra = "0.35"
 ```
 
+`nalgebra` supplies the vector and matrix types your models use. `estimate` 0.3 needs version 0.35
+exactly, because its API takes nalgebra's types (it also re-exports the crate as
+`estimate::nalgebra`).
+
 Before 1.0, a minor release (0.x) may contain breaking changes; the
-[changelog](https://github.com/jbrodovsky/estimate/blob/main/CHANGELOG.md) marks them.
+[changelog](https://github.com/jbrodovsky/estimate/blob/main/CHANGELOG.md) marks them. This
+guide follows the `main` branch; anything the latest release does not have yet is marked
+"unreleased".
 
 ## Features
 
@@ -23,10 +26,13 @@ Before 1.0, a minor release (0.x) may contain breaking changes; the
 | `libm`  | off     | float math for `no_std` targets |
 
 For a microcontroller, turn off the defaults and use fixed (`Const<N>`) dimensions, the
-"Fixed size" tab below:
+"Fixed size" tab below. Turn off nalgebra's defaults too: leaving them on brings `std` back, and
+the build fails.
 
 ```toml
-estimate = { git = "https://github.com/jbrodovsky/estimate", default-features = false, features = ["libm"] }
+[dependencies]
+estimate = { version = "0.3", default-features = false, features = ["libm"] }
+nalgebra = { version = "0.35", default-features = false }
 ```
 
 ## The shape of a program
@@ -35,13 +41,6 @@ Every program has the same three steps: describe the problem with models, pick a
 the predict/update recursion. Here a constant-velocity target is tracked from position readings
 with a Kalman filter. This code is compiled and tested in CI (`estimate/tests/getting_started.rs` and
 `getting_started_dynamic.rs`), so it is always current.
-
-The examples import `nalgebra` directly, so add it alongside `estimate` (or use the re-export,
-`estimate::nalgebra`):
-
-```toml
-nalgebra = "0.35"
-```
 
 The program comes in two flavours. **Fixed size** is the default: states are stack-allocated
 vectors such as `Vector2<f64>`, sizes are checked by the compiler, and the code runs without an
@@ -62,6 +61,17 @@ both flavours follows your choice.
     --8<-- "estimate/tests/getting_started_dynamic.rs:program"
     ```
 
+Paste either one into `src/main.rs`, and `cargo run` prints:
+
+```text
+log-likelihood of the readings: -5.88
+position: 6.00 ± 0.36
+velocity: 0.99 ± 0.17
+```
+
+Only `println!` and the `Vec` of NIS values need `std`. The models and the filter calls in the
+"Fixed size" tab build for a microcontroller as they are.
+
 What to notice:
 
 - Each model is declared in two layers. `ProcessModel` and `MeasurementModel` say what the model
@@ -77,16 +87,18 @@ What to notice:
   is written with matrix products, since a `DVector` has no `.x` and `.y`. See
   [Fixed and dynamic dimensions](concepts/models.md#fixed-and-dynamic-dimensions).
 - `Kf` and `Ekf` are the same type. See [KF, EKF and ESKF are one filter](filters/index.md).
+- The belief is a mean and a covariance. The square roots of the covariance's diagonal are the
+  standard deviations printed after each $\pm$.
 - `update` returns a report: NIS for consistency checks, and $\log p(z_k \mid z_{1:k-1})$ for
   comparing models.
 
 For a model whose matrices are fixed, `model::LinearProcess` and `model::LinearMeasurement` save
 writing the traits; the crate-level rustdoc shows that version.
 
-## Building the docs
+## Where next
 
-```bash
-uvx --with-requirements docs/requirements.txt mkdocs serve
-```
-
-API reference: `cargo doc --workspace --no-deps --open`.
+- [Models](concepts/models.md): write the models for your own problem.
+- [Choosing a filter](filters/index.md#choosing-one): which one fits it.
+- [Outliers](concepts/filters.md#outliers) and [late measurements](filters/fusion.md): what real
+  sensors do.
+- [API reference](https://docs.rs/estimate) on docs.rs.

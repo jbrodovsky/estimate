@@ -54,20 +54,14 @@ against one each (plus Jacobians) for the EKF.
 |---|---|---|
 | `with_parameters(UnscentedParameters::new(alpha, beta, kappa)?)` | $\alpha = 1$, $\beta = 2$, $\kappa = 0$ | sigma-point scaling |
 | `with_mean_options(MeanOptions { .. })` | tolerance $\sqrt{\varepsilon}$, 20 iterations | the manifold mean's convergence |
-| `with_covariance_reset(true)` | off | move $P$ to the tangent space at $x$ after an update, as in the [KF](kalman.md) |
+| `with_covariance_reset(true)` | off | move $P$ to the tangent space at $x$ after an update, as in the [KF](kalman.md) (unreleased: on `main`, not in 0.3.0) |
 
 The default $\alpha = 1$ is deliberate: the often quoted $\alpha = 10^{-3}$ gives a central weight
 near $-10^6$ for small $n$, which amplifies rounding error, can make $P$ indefinite, and keeps the
 sigma points too close to the mean to see the nonlinearity.
 
 ```rust
-use estimate::covariance::Dense;
-use estimate::filter::{Predict, Update};
-use estimate::gaussian::Ukf;
-
-let mut filter = Ukf::new(initial_mean, Dense::new(initial_covariance)?)?;
-filter.predict(&motion_model, &input)?;
-let report = filter.update(&sensor_model, &measurement)?;
+--8<-- "estimate/tests/filters_guide.rs:unscented"
 ```
 
 **Worked examples:** [tracking](../examples/tracking.md#the-ukf-through-the-close-pass),

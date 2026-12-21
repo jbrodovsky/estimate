@@ -243,15 +243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "estimate-battery"
-version = "0.3.0"
-dependencies = [
- "estimate",
- "nalgebra",
- "proptest",
-]
-
-[[package]]
 name = "estimate-battery-firmware"
 version = "0.3.0"
 dependencies = [
@@ -259,21 +250,16 @@ dependencies = [
  "cortex-m-rt",
  "cortex-m-semihosting",
  "estimate",
- "estimate-battery",
+ "estimate-examples",
  "nalgebra",
  "panic-semihosting",
 ]
-
-[[package]]
-name = "estimate-derive"
-version = "0.3.0"
 
 [[package]]
 name = "estimate-examples"
 version = "0.3.0"
 dependencies = [
  "estimate",
- "estimate-battery",
  "nalgebra",
  "num-traits",
  "plotters",
