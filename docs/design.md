@@ -235,7 +235,10 @@ This page records the decisions that shape the code.
     the monitor are a `no_std` library generic over `embedded_hal::i2c::I2c`, tested on the host;
     only `main.rs` names the board. The board is the Nucleo-F446RE: the core CI already targets,
     with a debug probe and serial port on board. The executor is started by hand because the output
-    of `#[embassy_executor::main]` does not pass the workspace's lints.
+    of `#[embassy_executor::main]` does not pass the workspace's lints. CI's `renode` job runs the
+    image in Renode, since QEMU's STM32 boards have no I2C sensor to talk to. Three models in
+    `renode/board.cs` are ours: the INA226, which Renode lacks, and the I2C controller and TIM2,
+    whose Renode versions fail polled reads and lose simultaneous compare events (1.17.1).
 
 ## Constraints
 

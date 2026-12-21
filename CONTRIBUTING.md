@@ -34,6 +34,7 @@ and installs nothing.
 | [cargo-tarpaulin](https://github.com/xd009642/tarpaulin) | `just coverage` | `cargo install cargo-tarpaulin` |
 | GNU `size` | firmware sizes in `just bare-metal` | binutils, for example `apt install binutils` |
 | [QEMU](https://www.qemu.org) | `just qemu`, the battery firmware on an emulated Cortex-M4F | `apt install --no-install-recommends qemu-system-arm` |
+| [Renode](https://renode.io) 1.17 | `just renode`, the battery monitor on an emulated board and sensor | the `linux-portable` archive from its [releases](https://github.com/renode/renode/releases), then put it on the `PATH` or name it in `RENODE` |
 | [probe-rs](https://probe.rs) | flashing the battery monitor to a real board; no check needs it | [its guide](https://probe.rs/docs/getting-started/installation) |
 
 - **Toolchain:** it is pinned in [`rust-toolchain.toml`](rust-toolchain.toml). The first `cargo`
@@ -64,6 +65,7 @@ just ci
 | `user-guide` | strict MkDocs build of the user guide                                  |
 | `bare-metal` | the core builds for `thumbv7em-none-eabihf`, so any `std` use fails; the two battery firmwares are linted and built for it |
 | `qemu`       | the battery firmware runs under QEMU and matches the same code on the host |
+| `renode`     | the battery monitor runs under Renode, matches the host, survives a silent sensor and restarts when it hangs |
 
 Every warning is an error, both locally and in CI. Run `just` with no arguments to list all
 recipes, so you can run one job at a time.

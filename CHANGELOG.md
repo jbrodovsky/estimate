@@ -19,6 +19,7 @@ minor version bump (0.x) may contain breaking changes.
 - `estimate-examples/battery-monitor`: the battery example as firmware to deploy, on a
   Nucleo-F446RE with an INA226 sensor and Embassy. It reports once a second, carries on when the
   sensor does not answer, and restarts if it hangs. The battery page covers wiring and flashing.
+  `just renode` and a CI job run the firmware image on an emulated board and sensor.
 - `battery::SocEstimator::coast` in `estimate-examples`: a step without a reading, which widens the
   belief by how well the current is known.
 - `just doctor` lists the developer tools you have and what the missing ones are for.

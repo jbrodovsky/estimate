@@ -1,0 +1,18 @@
+# The battery monitor on an emulated Nucleo-F446RE, with the recorded drive as its battery.
+# test.sh sets the paths: $drive the recording, $firmware the image, $serial the output.
+
+include $ORIGIN/board.cs
+mach create "monitor"
+machine LoadPlatformDescription $ORIGIN/nucleo_f446re.repl
+sysbus.i2c1.sensor Load $drive
+sysbus.usart2 CreateFileBackend $serial true
+
+macro reset
+"""
+    sysbus LoadELF $firmware
+"""
+runMacro $reset
+
+# As fast as the host allows, rather than in real time.
+emulation SetGlobalAdvanceImmediately true
+emulation SetGlobalQuantum "0.01"

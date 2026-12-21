@@ -502,9 +502,9 @@ The firmware above is a bench test: it replays a recording, reports over a debug
 a second it measures the battery, steps the filter, and prints the state of charge on a serial port.
 
 !!! warning "Not yet run on a board"
-    The driver and the monitor are tested on the host against a simulated sensor, and CI builds the
-    firmware for the chip. The firmware itself has not run on hardware. It estimates charge and
-    protects nothing: a lithium cell also needs a protection circuit.
+    CI runs the firmware on an emulated board and sensor. It has not run on hardware, and an
+    emulator does not check wiring, electrical noise, clock accuracy or power use. It estimates
+    charge and protects nothing: a lithium cell also needs a protection circuit.
 
 ### What it is built from
 
@@ -580,6 +580,25 @@ soc 0.4536 +/- 0.0025 no reading for 61 s
 soc 0.4523 +/- 0.0023 nis 1.43
 soc 0.4516 +/- 0.0022 nis 0.57
 ```
+
+To run the firmware image itself, use [Renode](https://renode.io), which emulates the chip:
+
+```bash
+just renode
+```
+
+It boots the same file that you would flash, with an emulated INA226 on the I2C bus, and checks
+three things:
+
+```text
+drive: the firmware matches the host on all 7200 seconds
+silent: the firmware matches the host on all 400 seconds
+watchdog: the firmware restarted and reported again
+```
+
+The first is the whole recorded drive, two hours in about ten seconds. In the second the sensor
+stops answering for a minute. In the third the chip's timer stops, so the monitor never wakes, and
+the watchdog restarts it.
 
 ### Wire it
 

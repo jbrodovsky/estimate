@@ -29,11 +29,12 @@ doctor:
     check cargo-tarpaulin "for coverage" "just coverage" "cargo install cargo-tarpaulin"
     check size "for firmware" "just bare-metal" "your system's binutils package"
     check qemu-system-arm "for firmware" "just qemu" "apt install qemu-system-arm"
+    check "${RENODE:-renode}" "for firmware" "just renode" "the linux-portable archive from https://github.com/renode/renode/releases"
     check probe-rs "only to flash a board" "running the battery monitor on hardware" "https://probe.rs/docs/getting-started/installation"
     exit "$missing"
 
 # Every CI job, in order.
-ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu
+ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu renode
 
 # rustfmt: check formatting.
 fmt:
@@ -120,3 +121,10 @@ qemu: bare-metal
     timeout 300 qemu-system-arm -machine mps2-an386 -nographic -semihosting-config enable=on,target=native -icount shift=0 -kernel target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware > target/battery-qemu.txt
     cat target/battery-qemu.txt
     cargo run --release -p estimate-battery-firmware -- --compare target/battery-qemu.txt
+
+# The battery monitor's firmware image in Renode, on an emulated board and sensor: the whole recorded
+# drive against the host, a sensor that stops answering, and the watchdog. Needs `renode` 1.17, on
+# the PATH or named by RENODE.
+renode:
+    cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
+    estimate-examples/battery-monitor/renode/test.sh
