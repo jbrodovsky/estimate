@@ -742,10 +742,10 @@ aging-ukf: settled from sample 30: SoC RMSE 0.1813%, largest error 0.4529%
 aging-ukf: final SoC 0.1869 +/- 0.0011, true 0.1861; R0 30.02 mOhm, capacity 3.013 Ah
 aging-ukf: estimator state 360 bytes
 SysTick: 500000 ticks for the delay loop
-ekf: 253112 ticks for 7200 steps, instructions per step (QEMU -icount): 1406
-ukf: 887340 ticks for 7200 steps, instructions per step (QEMU -icount): 4930
-aging-ekf: 1400099 ticks for 7200 steps, instructions per step (QEMU -icount): 7778
-aging-ukf: 3408898 ticks for 7200 steps, instructions per step (QEMU -icount): 18938
+ekf: 254021 ticks for 7200 steps, instructions per step (QEMU -icount): 1411
+ukf: 887207 ticks for 7200 steps, instructions per step (QEMU -icount): 4929
+aging-ekf: 1407295 ticks for 7200 steps, instructions per step (QEMU -icount): 7818
+aging-ukf: 3404382 ticks for 7200 steps, instructions per step (QEMU -icount): 18913
 ```
 
 and the host's replay of the same recording, compared row by row:
@@ -805,10 +805,10 @@ the copy of the filter that makes a failed step leave it unchanged.
 
 | Estimator | Instructions per step | Against the EKF |
 |---|---|---|
-| EKF | 1,406 | 1 |
-| UKF | 4,930 | 3.5 |
-| Augmented EKF | 7,778 | 5.5 |
-| Augmented UKF | 18,938 | 13.5 |
+| EKF | 1,411 | 1 |
+| UKF | 4,929 | 3.5 |
+| Augmented EKF | 7,818 | 5.5 |
+| Augmented UKF | 18,913 | 13.4 |
 
 The UKF pushes five sigma points (nine on the augmented state) through the process and the
 measurement, and factors the covariance to make them; the EKF evaluates each model and its
