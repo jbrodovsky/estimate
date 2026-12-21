@@ -2,6 +2,7 @@
 members = [
     "estimate",
     "estimate-examples",
+    "estimate-examples/battery-monitor",
     "estimate-examples/firmware",
     "xtask",
 ]

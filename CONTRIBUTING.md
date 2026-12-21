@@ -23,19 +23,25 @@ For security vulnerabilities, follow [SECURITY.md](SECURITY.md) and don't open a
 
 ## Setup
 
-- **Rust:** the toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml). With
-  [rustup](https://rustup.rs) installed, the first `cargo` command in the repo installs the
-  pinned version, its components (clippy, rustfmt, rust-src) and the `thumbv7em-none-eabihf`
-  target. Use the pinned toolchain: pedantic and nursery lints change between releases, so any
-  other version will disagree with CI.
-- **[just](https://github.com/casey/just)** runs the task recipes in the [`justfile`](justfile).
-- **[uv](https://docs.astral.sh/uv/)** builds the MkDocs user guide (`just user-guide`). Preview
-  it at <http://localhost:8000/estimate/> with `just serve`.
-- **[cargo-tarpaulin](https://github.com/xd009642/tarpaulin)** measures coverage
-  (`just coverage`): `cargo install cargo-tarpaulin`.
-- **[QEMU](https://www.qemu.org)**'s `qemu-system-arm` runs the battery example's firmware on an
-  emulated Cortex-M4F (`just qemu`), for example `apt install qemu-system-arm`. GNU `size`, from
-  binutils, prints the firmware's footprint (`just bare-metal`).
+Only the first two are needed to work on the library. `just doctor` lists which of these you have
+and installs nothing.
+
+| Tool | Needed for | Install |
+| ---- | ---------- | ------- |
+| [rustup](https://rustup.rs) | everything | from its site |
+| [just](https://github.com/casey/just) | the recipes in the [`justfile`](justfile) | `cargo install just` |
+| [uv](https://docs.astral.sh/uv/) | the user guide: `just user-guide`, `just serve` | from its site |
+| [cargo-tarpaulin](https://github.com/xd009642/tarpaulin) | `just coverage` | `cargo install cargo-tarpaulin` |
+| GNU `size` | firmware sizes in `just bare-metal` | binutils, for example `apt install binutils` |
+| [QEMU](https://www.qemu.org) | `just qemu`, the battery firmware on an emulated Cortex-M4F | `apt install --no-install-recommends qemu-system-arm` |
+| [Renode](https://renode.io) 1.17 | `just renode`, the battery monitor on an emulated board and sensor | the `linux-portable` archive from its [releases](https://github.com/renode/renode/releases), then put it on the `PATH` or name it in `RENODE` |
+| [probe-rs](https://probe.rs) | flashing the battery monitor to a real board; no check needs it | [its guide](https://probe.rs/docs/getting-started/installation) |
+
+- **Toolchain:** it is pinned in [`rust-toolchain.toml`](rust-toolchain.toml). The first `cargo`
+  command in the repo installs the pinned version, its components (clippy, rustfmt, rust-src) and
+  the `thumbv7em-none-eabihf` target. Use it: pedantic and nursery lints change between releases,
+  so any other version will disagree with CI.
+- **User guide:** `just serve` previews it at <http://localhost:8000/estimate/>.
 
 ## Before you open a pull request
 
@@ -57,8 +63,9 @@ just ci
 | `rustdoc`    | `cargo doc` with every rustdoc lint denied                             |
 | `doc-lint`   | `cargo xtask doc-lint`: every public item follows the doc template     |
 | `user-guide` | strict MkDocs build of the user guide                                  |
-| `bare-metal` | the core builds for `thumbv7em-none-eabihf`, so any `std` use fails; the battery firmware is linted and built for it |
+| `bare-metal` | the core builds for `thumbv7em-none-eabihf`, so any `std` use fails; the two battery firmwares are linted and built for it |
 | `qemu`       | the battery firmware runs under QEMU and matches the same code on the host |
+| `renode`     | the battery monitor runs under Renode, matches the host, survives a silent sensor and restarts when it hangs |
 
 Every warning is an error, both locally and in CI. Run `just` with no arguments to list all
 recipes, so you can run one job at a time.

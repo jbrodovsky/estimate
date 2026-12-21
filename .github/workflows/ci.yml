@@ -154,6 +154,11 @@ jobs:
       - run: cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
       - name: Footprint (flash is .vector_table + .text + .rodata + .data, RAM is .data + .bss + stack)
         run: size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware
+      # The battery monitor: the same estimator as firmware to deploy, on Embassy.
+      - run: cargo clippy -p estimate-battery-monitor --target thumbv7em-none-eabihf
+      - run: cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
+      - name: Battery monitor footprint
+        run: size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-monitor
 
   qemu:
     name: battery firmware under QEMU (Cortex-M4F)
@@ -179,3 +184,31 @@ jobs:
       - run: cat target/battery-qemu.txt
       # The same code and recording on the host: the rows must agree to the stated tolerance.
       - run: cargo run --release -p estimate-battery-firmware -- --compare target/battery-qemu.txt
+
+  renode:
+    name: battery monitor under Renode (Nucleo-F446RE)
+    runs-on: ubuntu-latest
+    env:
+      RENODE_VERSION: 1.17.1
+      RENODE_SHA256: ac94177678f0ad8f76f0a95bb1b8ad666b448d9a71545b1a06c80b3a847f8d9c
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - uses: Swatinem/rust-cache@v2
+      # The portable build carries its own runtime. Pinned by version and checksum.
+      - name: Install Renode
+        run: |
+          archive="renode-$RENODE_VERSION.linux-portable.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/renode/renode/releases/download/v$RENODE_VERSION/$archive"
+          echo "$RENODE_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/renode"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/renode" --strip-components=1
+          echo "$RUNNER_TEMP/renode" >> "$GITHUB_PATH"
+      - run: cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
+      # The firmware image on an emulated board and sensor: the whole recorded drive against the
+      # host, a sensor that stops answering, and the watchdog.
+      - run: estimate-examples/battery-monitor/renode/test.sh
+      - name: Renode's logs
+        if: failure()
+        run: tail -n 50 target/battery-monitor-renode/*.log

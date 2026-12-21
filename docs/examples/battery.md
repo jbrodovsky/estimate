@@ -495,6 +495,175 @@ target run's rows against its own. Locally, `just qemu` runs both and compares t
 `aging-ukf`, the binary holds that estimator alone. `just firmware-footprint` builds each one that
 way and sizes it.
 
+## Deploy it
+
+The firmware above is a bench test: it replays a recording, reports over a debugger and stops.
+`estimate-examples/battery-monitor` is the same estimator as firmware you would leave running. Once
+a second it measures the battery, steps the filter, and prints the state of charge on a serial port.
+
+!!! warning "Not yet run on a board"
+    CI runs the firmware on an emulated board and sensor. It has not run on hardware, and an
+    emulator does not check wiring, electrical noise, clock accuracy or power use. It estimates
+    charge and protects nothing: a lithium cell also needs a protection circuit.
+
+### What it is built from
+
+| Part | Choice | Why |
+|---|---|---|
+| Board | Nucleo-F446RE | A Cortex-M4 with an FPU, and a debug probe and USB serial port on board |
+| Sensor | INA226 | Measures the shunt's voltage and the battery's together, over I2C |
+| Framework | [Embassy](https://embassy.dev) | Maintained drivers for every STM32, a timer that sleeps between samples, no heap |
+| Filter | The UKF, in `f32` | The charge is unknown at power-on, where [the UKF does better](#the-ukf-in-the-flat-region) |
+
+It has no operating system. A larger runtime such as [Copper](https://github.com/copper-project/copper-rs)
+earns its place when many sensors and tasks share a schedule. Here there is one of each. For a
+product that runs from the battery it measures, a low-power chip such as an STM32L4 would suit
+better.
+
+### The sensor
+
+The driver asks for any bus that implements [`embedded-hal`](https://docs.rs/embedded-hal)'s `I2c`
+trait, so the same code runs on the chip and in a test on your computer:
+
+```rust
+--8<-- "estimate-examples/battery-monitor/src/lib.rs:sensor"
+```
+
+It takes each measurement once, and starts over after a failure, because a chip that lost power
+comes back with its default settings.
+
+### When the sensor does not answer
+
+A loose wire must not stop the estimate, or leave it falsely confident. `SocEstimator::coast`
+predicts without an update. The caller says how well it knows the current, and that goes into $Q$:
+
+```rust
+--8<-- "estimate-examples/src/battery.rs:estimator_coast"
+```
+
+The monitor assumes that the last current continues, give or take 2 A, until readings return:
+
+```rust
+--8<-- "estimate-examples/battery-monitor/src/lib.rs:monitor"
+```
+
+### The firmware's main loop
+
+Only this part knows about the board:
+
+```rust
+--8<-- "estimate-examples/battery-monitor/src/main.rs:firmware"
+```
+
+The watchdog restarts the chip unless a second completes at least every 4 s, so a hung bus or a
+failed filter leads to a fresh start rather than a silent monitor.
+
+### Try it without a board
+
+The same binary built for your computer runs the monitor over the recorded drive, with a simulated
+INA226 that rounds to the real one's resolution:
+
+```bash
+cargo run --release -p estimate-battery-monitor
+```
+
+`--silent 3000 3060` disconnects the sensor for a minute:
+
+```text
+soc 0.4595 +/- 0.0016 nis 0.33
+soc 0.4593 +/- 0.0016 nis 0.02
+soc 0.4592 +/- 0.0016 no reading for 1 s
+soc 0.4591 +/- 0.0016 no reading for 2 s
+...
+soc 0.4537 +/- 0.0025 no reading for 60 s
+soc 0.4536 +/- 0.0025 no reading for 61 s
+soc 0.4523 +/- 0.0023 nis 1.43
+soc 0.4516 +/- 0.0022 nis 0.57
+```
+
+To run the firmware image itself, use [Renode](https://renode.io), which emulates the chip:
+
+```bash
+just renode
+```
+
+It boots the same file that you would flash, with an emulated INA226 on the I2C bus, and checks
+three things:
+
+```text
+drive: the firmware matches the host on all 7200 seconds
+silent: the firmware matches the host on all 400 seconds
+watchdog: the firmware restarted and reported again
+```
+
+The first is the whole recorded drive, two hours in about ten seconds. In the second the sensor
+stops answering for a minute. In the third the chip's timer stops, so the monitor never wakes, and
+the watchdog restarts it.
+
+### Wire it
+
+| INA226 | Connect to |
+|---|---|
+| VCC, GND | 3V3 and GND on the Nucleo |
+| SCL, SDA | D15 and D14 (PB8 and PB9), with pull-up resistors, which most breakout boards include |
+| A0, A1 | GND, for address `0x40` |
+| IN+ | The battery's positive terminal |
+| IN− | The load's positive terminal, with the 10 mΩ shunt between IN+ and IN− |
+| VBUS | The battery's positive terminal |
+
+The battery's negative terminal joins the load's and the Nucleo's GND. Discharge then reads as
+positive, as the model expects. Many breakout boards come with a 100 mΩ shunt, which reads only up
+to 0.8 A: replace it, or change `SHUNT_RESISTANCE` to match.
+
+### Build and flash it
+
+1. Install [probe-rs](https://probe.rs/docs/getting-started/installation), and on Linux its
+   [udev rules](https://probe.rs/docs/getting-started/probe-setup). `just doctor` lists the tools
+   you have. Connect the board and check that its probe is listed:
+
+    ```bash
+    probe-rs list
+    ```
+
+2. Build:
+
+    ```bash
+    cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
+    ```
+
+3. Flash. This replaces whatever program is on the board:
+
+    ```bash
+    probe-rs download --chip STM32F446RETx target/thumbv7em-none-eabihf/firmware/estimate-battery-monitor
+    ```
+
+    ```bash
+    probe-rs reset --chip STM32F446RETx
+    ```
+
+4. Open the board's serial port at 115200 baud. On Linux it is usually `/dev/ttyACM0`:
+
+    ```bash
+    stty -F /dev/ttyACM0 115200 raw && cat /dev/ttyACM0
+    ```
+
+    You should see one `soc` line a second. `no reading` means that the sensor does not answer:
+    check SCL, SDA and the address. A NIS that stays far above 1 means that the model does not fit
+    your battery.
+
+The firmware takes 31 KB of flash and 496 bytes of static RAM. The filter lives in that RAM, inside
+Embassy's task.
+
+### Make it yours
+
+- **Your cell:** `Cell::nmc_3ah` describes this example's cell. Measure your own OCV curve,
+  resistances and capacity, or the estimate will be confidently wrong.
+- **Your shunt:** `SHUNT_RESISTANCE`. Its tolerance scales the current directly.
+- **Another STM32:** its feature name in `Cargo.toml`, its memory in `memory.x`, and its pins in
+  `main.rs`. The driver and the monitor stay as they are.
+- **Next steps:** save the estimate before power-off, sleep more deeply between samples, or track
+  the cell's aging with [the augmented model](#the-augmented-model).
+
 ## Results
 
 ### The EKF on the desktop (v0.1)

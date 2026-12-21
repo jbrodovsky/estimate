@@ -228,6 +228,17 @@ This page records the decisions that shape the code.
     a jump Markov linear filter. `N` needs no `Manifold` bound except for `Estimate`. The
     process noises $w^n$, $w^l$ are independent ($Q^{nl} = 0$); a correlated model can be
     decorrelated by the usual Gram-Schmidt step before it reaches the filter.
+29. **The deployable battery firmware:** `estimate-examples/battery-monitor`, beside the replay
+    firmware of decision 19 rather than in place of it, which still checks the target against the
+    host and measures cost. Embassy, chosen by James over Copper, 2026-12-21: one sensor read a
+    second needs a timer and an I2C driver, not a task graph with a heap. The sensor driver and
+    the monitor are a `no_std` library generic over `embedded_hal::i2c::I2c`, tested on the host;
+    only `main.rs` names the board. The board is the Nucleo-F446RE: the core CI already targets,
+    with a debug probe and serial port on board. The executor is started by hand because the output
+    of `#[embassy_executor::main]` does not pass the workspace's lints. CI's `renode` job runs the
+    image in Renode, since QEMU's STM32 boards have no I2C sensor to talk to. Three models in
+    `renode/board.cs` are ours: the INA226, which Renode lacks, and the I2C controller and TIM2,
+    whose Renode versions fail polled reads and lose simultaneous compare events (1.17.1).
 
 ## Constraints
 
