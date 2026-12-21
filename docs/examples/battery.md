@@ -742,10 +742,10 @@ aging-ukf: settled from sample 30: SoC RMSE 0.1813%, largest error 0.4529%
 aging-ukf: final SoC 0.1869 +/- 0.0011, true 0.1861; R0 30.02 mOhm, capacity 3.013 Ah
 aging-ukf: estimator state 360 bytes
 SysTick: 500000 ticks for the delay loop
-ekf: 253112 ticks for 7200 steps, instructions per step (QEMU -icount): 703
-ukf: 887340 ticks for 7200 steps, instructions per step (QEMU -icount): 2465
-aging-ekf: 1400099 ticks for 7200 steps, instructions per step (QEMU -icount): 3889
-aging-ukf: 3408898 ticks for 7200 steps, instructions per step (QEMU -icount): 9469
+ekf: 253112 ticks for 7200 steps, instructions per step (QEMU -icount): 1406
+ukf: 887340 ticks for 7200 steps, instructions per step (QEMU -icount): 4930
+aging-ekf: 1400099 ticks for 7200 steps, instructions per step (QEMU -icount): 7778
+aging-ukf: 3408898 ticks for 7200 steps, instructions per step (QEMU -icount): 18938
 ```
 
 and the host's replay of the same recording, compared row by row:
@@ -799,27 +799,27 @@ print it with `{}`, and would lose most of the rest.
 
 QEMU does not model the Cortex-M4's pipeline, so it cannot count cycles. With `-icount shift=0`,
 though, its clock advances by a fixed amount per instruction executed. The firmware times each
-replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of known length. The
-ratio gives instructions per filter step: one update, one prediction, and the copy of the filter
-that makes a failed step leave it unchanged.
+replay with SysTick, then times `cortex_m::asm::delay(10_000_000)`, a loop of 10 million iterations
+of two instructions. The ratio gives instructions per filter step: one update, one prediction, and
+the copy of the filter that makes a failed step leave it unchanged.
 
 | Estimator | Instructions per step | Against the EKF |
 |---|---|---|
-| EKF | 703 | 1 |
-| UKF | 2,465 | 3.5 |
-| Augmented EKF | 3,889 | 5.5 |
-| Augmented UKF | 9,469 | 13.5 |
+| EKF | 1,406 | 1 |
+| UKF | 4,930 | 3.5 |
+| Augmented EKF | 7,778 | 5.5 |
+| Augmented UKF | 18,938 | 13.5 |
 
 The UKF pushes five sigma points (nine on the augmented state) through the process and the
 measurement, and factors the covariance to make them; the EKF evaluates each model and its
-Jacobian once. v0.1's binary, which held the EKF alone, measured 679 instructions for the same
-step code. SysTick ticks once per 20 instructions here, and the replay around the step compiles
+Jacobian once. v0.1's binary, which held the EKF alone, measured 1,358 instructions for the same
+step code. SysTick ticks once per 40 instructions here, and the replay around the step compiles
 differently in a binary that holds four estimators.
 
-Most Cortex-M4 instructions take one or two cycles, so even the augmented UKF is under 20,000
-cycles per step on hardware: under a millisecond at 20 MHz, against a one-second sample period.
-On hardware the same SysTick measurement counts cycles, but the delay loop no longer runs at one
-instruction per cycle, so its calibration would need replacing.
+Most Cortex-M4 instructions take one or two cycles, so even the augmented UKF should take about
+20,000 to 40,000 cycles per step on hardware: one or two milliseconds at 20 MHz, against a
+one-second sample period. On hardware the same SysTick measurement counts cycles, but the delay
+loop no longer runs at one instruction per cycle, so its calibration would need replacing.
 
 ## References
 

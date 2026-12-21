@@ -129,6 +129,9 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Fixed
 
+- The battery firmware reported half the instructions per filter step: its calibration loop runs two
+  instructions per iteration, and it counted one. The EKF takes 1,406 and the augmented UKF 18,938.
+  The ratios between the filters were right.
 - The covariance reset of `KalmanFilter` and `UnscentedKalmanFilter` takes $G$ at the correction
   read back through $\boxminus$, $x \boxminus x^-$, instead of at $K y$. This changes released
   behavior: the EKF's reset has been there since 0.1.0. The two agree unless $K y$ is past the
