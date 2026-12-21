@@ -67,13 +67,7 @@ unimodal belief; for the EKF, mild nonlinearity relative to $P$.
   forms planned. See [Design decisions](../design.md).
 
 ```rust
-use estimate::covariance::Dense;
-use estimate::filter::{Predict, Update};
-use estimate::gaussian::Kf;
-
-let mut filter = Kf::new(initial_mean, Dense::new(initial_covariance)?)?;
-filter.predict(&motion_model, &input)?;
-let report = filter.update(&sensor_model, &measurement)?;
+--8<-- "estimate/tests/filters_guide.rs:kalman"
 ```
 
 **Worked examples:** [tracking](../examples/tracking.md), [navigation](../examples/navigation.md),

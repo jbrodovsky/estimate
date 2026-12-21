@@ -10,18 +10,23 @@ rust-version.workspace = true
 # Never published: simulation dependencies stay out of the core crate's tree.
 publish = false
 
+[features]
+default = ["std"]
+# The harness and every example module but `battery`. Without it the crate is `no_std`: the battery
+# model and filters alone, as the firmware in `firmware/` compiles them.
+std = ["estimate/std", "nalgebra/std", "dep:num-traits", "dep:plotters", "dep:rand", "dep:rand_distr"]
+
 [dependencies]
-estimate = { path = "../estimate" }
-nalgebra = { workspace = true, features = ["std"] }
+# `libm` supplies the float math on the firmware's target.
+estimate = { path = "../estimate", default-features = false, features = ["libm"] }
+nalgebra.workspace = true
 # f64 counts to the u64 the binomial sampler takes, without `as` (epidemic).
-num-traits.workspace = true
-plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series"] }
-rand = "0.10"
-rand_distr = "0.6"
+num-traits = { workspace = true, optional = true }
+plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series"], optional = true }
+rand = { version = "0.10", optional = true }
+rand_distr = { version = "0.6", optional = true }
 
 [dev-dependencies]
-# The battery example's model and filter, shared with its firmware.
-estimate-battery = { path = "../estimate-battery" }
 proptest.workspace = true
 
 [lints]

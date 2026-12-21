@@ -3,7 +3,7 @@
 //! The v0.1 cell (`cargo run -p estimate-examples --example battery`) runs a charge-sustaining
 //! hybrid cycle that keeps its state of charge between 31% and 48%, where the OCV curve is
 //! flattest and the voltage says least about SoC. Two estimators track it from the same wrong
-//! guess with the same `estimate-battery` process and measurement `impl`s; only the filter type
+//! guess with the same `battery` module process and measurement `impl`s; only the filter type
 //! changes. `SocEstimator<f64, Ekf<_>>` linearizes the OCV curve at its estimate, and
 //! `SocEstimator<f64, Ukf<_>>` pushes sigma points through it. A third, the UKF in `f32`, measures
 //! what single precision costs. The truth has no current bias and the filters no $Q_0$, so the
@@ -11,7 +11,7 @@
 //!
 //! # The models
 //!
-//! The models are the `battery` example's, from `estimate-battery/src/lib.rs`, unchanged. The
+//! The models are the `battery` example's, from `estimate-examples/src/battery.rs`, unchanged. The
 //! state is $x = (\text{SoC}, V_1)$.
 //!
 //! | Model | What it is | Traits it implements | Which filter calls what |
@@ -51,7 +51,7 @@ use std::path::PathBuf;
 use estimate::FilterError;
 use estimate::gaussian::{Ekf, Ukf};
 use estimate::model::{GaussianProcess, LinearProcess};
-use estimate_battery::{Cell, Estimate, Sensors, SocEstimator, process};
+use estimate_examples::battery::{Cell, Estimate, Sensors, SocEstimator, process};
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
 use nalgebra::{Matrix2, U1, U2, Vector1, Vector2};

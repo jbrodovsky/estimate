@@ -26,13 +26,13 @@ use estimate::FilterError;
 use estimate::filter::{Predict, Update};
 use estimate::gaussian::{GaussianReport, Ukf};
 use estimate::model::LinearProcess;
-use estimate_battery::{
+use estimate_examples::battery::{
     Aging, AgingEstimate, AgingEstimator, AgingProcess, AgingVoltage, Cell, Estimate, GaussianFilter, OcvError,
     Sensors, SocEstimator, TerminalVoltage, samples,
 };
 use nalgebra::{ComplexField, U1, U2, Vector2, Vector4};
 
-/// The recording: run 0 of the desktop example, [`estimate_battery::SAMPLE_BYTES`] per second.
+/// The recording: run 0 of the desktop example, [`estimate_examples::battery::SAMPLE_BYTES`] per second.
 static RECORDING: &[u8] = include_bytes!("../../data/drive.bin");
 
 /// The initial guess and its standard deviation, as in the desktop example: the cell is at 0.90.

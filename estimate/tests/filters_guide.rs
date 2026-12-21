@@ -1,0 +1,387 @@
+//! The code shown on the user guide's per-filter pages and its "Outliers" section.
+//!
+//! `docs/filters/*.md` and `docs/concepts/filters.md` include the regions between the `--8<--`
+//! markers, so the pages always show code that compiles and passes. Each region is a complete
+//! function body, imports included.
+
+use estimate::FilterError;
+
+fn kalman_page() -> Result<(f64, f64), FilterError> {
+    // --8<-- [start:kalman]
+    use estimate::covariance::{Covariance, Dense};
+    use estimate::filter::{Filter, Predict, Update};
+    use estimate::gaussian::Kf;
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Vector1, Vector2};
+
+    // (position, velocity), one second per step, driven by a measured acceleration.
+    let motion = LinearProcess::new(
+        Matrix2::new(1.0, 1.0, 0.0, 1.0),
+        Matrix2x1::new(0.5, 1.0),
+        Matrix2::identity() * 0.01,
+    )?;
+    let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.25))?;
+
+    let mut filter = Kf::new(Vector2::zeros(), Dense::new(Matrix2::identity())?)?;
+    filter.predict(&motion, &Vector1::new(0.2))?;
+    let report = filter.update(&sensor, &Vector1::new(0.3))?;
+
+    let mean = filter.belief().mean();
+    let standard_deviation = filter.belief().covariance().dense().diagonal().map(f64::sqrt);
+    println!(
+        "position {:.2} ± {:.2}, NIS {:.2}",
+        mean.x,
+        standard_deviation.x,
+        report.nis()
+    );
+    // --8<-- [end:kalman]
+    Ok((mean.x, standard_deviation.x))
+}
+
+#[test]
+fn kalman() {
+    let (position, deviation) = kalman_page().unwrap();
+    assert!((position - 0.3).abs() < 0.1 && deviation < 0.5);
+}
+
+fn unscented_page() -> Result<f64, FilterError> {
+    // --8<-- [start:unscented]
+    use estimate::covariance::Dense;
+    use estimate::filter::{Filter, Predict, Update};
+    use estimate::gaussian::Ukf;
+    use estimate::model::{GaussianMeasurement, LinearProcess, MeasurementModel};
+    use nalgebra::{Matrix1, Matrix2, Matrix2x1, Vector1, Vector2};
+
+    /// The distance to a beacon at the origin. Nonlinear, and no Jacobian is written.
+    struct Range;
+    impl MeasurementModel<Vector2<f64>> for Range {
+        type Z = Vector1<f64>;
+    }
+    impl GaussianMeasurement<Vector2<f64>> for Range {
+        fn observe(&self, position: &Vector2<f64>) -> Vector1<f64> {
+            Vector1::new(position.norm())
+        }
+        fn measurement_noise(&self, _position: &Vector2<f64>) -> Matrix1<f64> {
+            Matrix1::new(0.01)
+        }
+    }
+
+    // A position in the plane that drifts at random.
+    let motion = LinearProcess::new(Matrix2::identity(), Matrix2x1::zeros(), Matrix2::identity() * 0.01)?;
+
+    let mut filter = Ukf::new(Vector2::new(3.0, 4.0), Dense::new(Matrix2::identity())?)?;
+    filter.predict(&motion, &Vector1::zeros())?;
+    let report = filter.update(&Range, &Vector1::new(5.5))?;
+    let mean = filter.belief().mean();
+    println!("({:.2}, {:.2}), NIS {:.2}", mean.x, mean.y, report.nis());
+    // --8<-- [end:unscented]
+    Ok(filter.belief().mean().norm())
+}
+
+#[test]
+fn unscented() {
+    assert!((unscented_page().unwrap() - 5.5).abs() < 0.2);
+}
+
+fn information_page() -> Result<[f64; 2], FilterError> {
+    // --8<-- [start:information]
+    use estimate::filter::{Filter, Update};
+    use estimate::gaussian::{Information, InformationFilter};
+    use estimate::model::LinearMeasurement;
+    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Vector1, Vector2};
+
+    // Two sensors, each of which sees one axis.
+    let along_x = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(1.0))?;
+    let along_y = LinearMeasurement::new(Matrix1x2::new(0.0, 1.0), Matrix1::new(1.0))?;
+
+    // No prior at all.
+    let mut filter = InformationFilter::new(Information::new(Vector2::zeros(), Matrix2::zeros())?);
+    filter.update(&along_x, &Vector1::new(3.0))?;
+    filter.update(&along_y, &Vector1::new(-1.0))?;
+    let mean = filter.belief().mean()?; // exists now that Y is positive definite
+    // --8<-- [end:information]
+    Ok([mean.x, mean.y])
+}
+
+#[test]
+fn information() {
+    let [along_x, along_y] = information_page().unwrap();
+    assert!((along_x - 3.0).abs() < 1e-12 && (along_y + 1.0).abs() < 1e-12);
+}
+
+fn particle_page() -> Result<f64, FilterError> {
+    // --8<-- [start:particle]
+    use estimate::filter::{Estimate, Predict, Update};
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use estimate::particle::{Particle, ParticleArray, ParticleFilter};
+    use nalgebra::{Matrix1, Vector1};
+    use rand_pcg::Pcg64Mcg;
+
+    // A random walk, measured directly.
+    let motion = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(0.0), Matrix1::new(0.1))?;
+    let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
+
+    // 200 particles spread evenly from -2 to 2.
+    let mut start = -2.0;
+    let particles: ParticleArray<Vector1<f64>, 200> = core::array::from_fn(|_| {
+        start += 0.02;
+        Particle::new(Vector1::new(start))
+    });
+    let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(1))?;
+    for reading in [0.9, 1.1, 1.0, 0.95] {
+        filter.predict(&motion, &Vector1::zeros())?;
+        filter.update(&sensor, &Vector1::new(reading))?;
+    }
+    let estimate = filter.estimate()?;
+    // --8<-- [end:particle]
+    Ok(estimate.x)
+}
+
+#[test]
+fn particle() {
+    assert!((particle_page().unwrap() - 1.0).abs() < 0.3);
+}
+
+fn histogram_page() -> Result<usize, FilterError> {
+    // --8<-- [start:histogram]
+    use estimate::discrete::{HistogramFilter, TransitionMatrix};
+    use estimate::filter::{Estimate, Predict, Update};
+    use estimate::model::{Likelihood, MeasurementModel};
+    use nalgebra::Matrix3;
+
+    /// A vibration alarm: p(alarm | healthy, worn, failed).
+    struct Alarm;
+    impl MeasurementModel<usize> for Alarm {
+        type Z = bool;
+    }
+    impl Likelihood<usize> for Alarm {
+        type Scalar = f64;
+        fn log_likelihood(&self, mode: &usize, alarm: &bool) -> Result<f64, FilterError> {
+            let probability: f64 = [0.05, 0.6, 0.95].get(*mode).copied().ok_or(FilterError::Degenerate)?;
+            Ok(if *alarm { probability } else { 1.0 - probability }.ln())
+        }
+    }
+
+    // healthy -> worn -> failed; column i holds p(next | i).
+    let wear = TransitionMatrix::new(Matrix3::new(0.95, 0.0, 0.0, 0.05, 0.9, 0.0, 0.0, 0.1, 1.0))?;
+
+    // Certainly healthy at the start.
+    let mut filter = HistogramFilter::new([0.0, f64::NEG_INFINITY, f64::NEG_INFINITY])?;
+    for alarm in [false, true, true, true] {
+        filter.predict(&wear, &())?;
+        filter.update(&Alarm, &alarm)?;
+    }
+    let most_likely_mode = filter.estimate()?; // 1: worn
+    // --8<-- [end:histogram]
+    Ok(most_likely_mode)
+}
+
+#[test]
+fn histogram() {
+    assert_eq!(histogram_page().unwrap(), 1);
+}
+
+fn ensemble_page() -> Result<f64, FilterError> {
+    // --8<-- [start:ensemble]
+    use estimate::ensemble::{Analysis, EnsembleArray, EnsembleKalmanFilter};
+    use estimate::filter::{Estimate, Predict, Update};
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, Vector1};
+    use rand_pcg::Pcg64Mcg;
+
+    // A random walk, measured directly.
+    let motion = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(0.0), Matrix1::new(0.1))?;
+    let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
+
+    // 100 members spread evenly from -2 to 2.
+    let mut start = -2.0;
+    let members: EnsembleArray<Vector1<f64>, 100> = core::array::from_fn(|_| {
+        start += 0.04;
+        Vector1::new(start)
+    });
+    let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(7))?
+        .with_analysis(Analysis::Adjustment)
+        .with_inflation(1.02)?;
+    for reading in [0.9, 1.1, 1.0, 0.95] {
+        filter.predict(&motion, &Vector1::zeros())?;
+        filter.update(&sensor, &Vector1::new(reading))?;
+    }
+    let estimate = filter.estimate()?;
+    // --8<-- [end:ensemble]
+    Ok(estimate.x)
+}
+
+#[test]
+fn ensemble() {
+    assert!((ensemble_page().unwrap() - 1.0).abs() < 0.3);
+}
+
+fn rao_blackwellized_page() -> Result<f64, FilterError> {
+    // --8<-- [start:rao_blackwellized]
+    use estimate::covariance::Dense;
+    use estimate::filter::{Predict, Update};
+    use estimate::gaussian::Kf;
+    use estimate::model::{MeasurementModel, ProcessModel};
+    use estimate::particle::Particle;
+    use estimate::rand_core::Rng;
+    use estimate::rao_blackwell::{
+        Conditional, ConditionallyLinearMeasurement, ConditionallyLinearProcess, LinearObservation, LinearStep,
+        NonlinearStep, RaoBlackwellizedParticleFilter,
+    };
+    use nalgebra::{Matrix1, OVector, U0, U1, Vector1};
+    use rand_pcg::Pcg64Mcg;
+
+    /// Mode 0 drifts by -1 a step and mode 1 by +1. The mode switches with probability 0.1.
+    struct Drift;
+    impl ProcessModel<(usize, Vector1<f64>)> for Drift {
+        type Input = ();
+    }
+    impl ConditionallyLinearProcess<usize, f64, U1> for Drift {
+        type Coupling = U0;
+        fn nonlinear_step<R: Rng + ?Sized>(
+            &self,
+            mode: &usize,
+            _input: &(),
+            rng: &mut R,
+        ) -> Result<NonlinearStep<usize, f64, U0, U1>, FilterError> {
+            let switch = rng.next_u32() < u32::MAX / 10;
+            let other = usize::from(*mode == 0);
+            Ok(NonlinearStep::uncoupled(if switch { other } else { *mode }))
+        }
+        fn couple(&self, mode: &usize, _increment: &OVector<f64, U0>) -> usize {
+            *mode
+        }
+        fn linear_step(
+            &self,
+            _previous: &usize,
+            mode: &usize,
+            _input: &(),
+        ) -> Result<LinearStep<f64, U1>, FilterError> {
+            Ok(LinearStep {
+                transition: Matrix1::new(1.0),
+                offset: Vector1::new(if *mode == 0 { -1.0 } else { 1.0 }),
+                noise: Matrix1::new(0.01),
+            })
+        }
+    }
+
+    /// The position, measured directly.
+    struct Position;
+    impl MeasurementModel<(usize, Vector1<f64>)> for Position {
+        type Z = Vector1<f64>;
+    }
+    impl ConditionallyLinearMeasurement<usize, f64, U1> for Position {
+        fn linear_observation(&self, _mode: &usize) -> Result<LinearObservation<Vector1<f64>, f64, U1>, FilterError> {
+            Ok(LinearObservation {
+                offset: Vector1::zeros(),
+                matrix: Matrix1::new(1.0),
+                noise: Matrix1::new(0.25),
+            })
+        }
+    }
+
+    // 100 particles, half in each mode, each with its own Kalman filter over the position.
+    let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    let particles: [_; 100] = core::array::from_fn(|index| Particle {
+        state: Conditional {
+            nonlinear: index % 2,
+            linear: start.clone(),
+        },
+        log_weight: 0.0_f64,
+    });
+    let mut filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(3))?;
+    for position in [1.0, 2.1, 2.9, 4.1, 5.0] {
+        filter.predict(&Drift, &())?;
+        filter.update(&Position, &Vector1::new(position))?;
+    }
+    let climbing = filter.probability(|mode| *mode == 1); // nearly 1
+    // --8<-- [end:rao_blackwellized]
+    Ok(climbing)
+}
+
+#[test]
+fn rao_blackwellized() {
+    assert!(rao_blackwellized_page().unwrap() > 0.9);
+}
+
+fn rollback_page() -> Result<f64, FilterError> {
+    // --8<-- [start:rollback]
+    use estimate::covariance::Dense;
+    use estimate::filter::{Filter, Predict, Update};
+    use estimate::fusion::{Models, Rollback};
+    use estimate::gaussian::Kf;
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, Vector1};
+
+    /// How to replay: which model each stored input and measurement goes to.
+    struct Walk {
+        motion: LinearProcess<f64, nalgebra::U1, nalgebra::U1>,
+        sensor: LinearMeasurement<f64, nalgebra::U1, nalgebra::U1>,
+    }
+    impl Models<Kf<Vector1<f64>>> for Walk {
+        type Input = ();
+        type Measurement = f64;
+        fn predict(&self, filter: &mut Kf<Vector1<f64>>, _input: &()) -> Result<(), FilterError> {
+            filter.predict(&self.motion, &Vector1::zeros())
+        }
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<(), FilterError> {
+            filter.update(&self.sensor, &Vector1::new(*position)).map(|_| ())
+        }
+    }
+
+    let models = Walk {
+        motion: LinearProcess::new(Matrix1::new(1.0), Matrix1::new(0.0), Matrix1::new(0.1))?,
+        sensor: LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?,
+    };
+    let filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+
+    // Up to 8 stored steps, with integer ticks for time, starting at 0.
+    let mut estimator = Rollback::<_, _, u32, 8>::new(filter, models, 0);
+    estimator.predict((), 1)?;
+    estimator.predict((), 2)?;
+    estimator.predict((), 3)?;
+    estimator.update(1.1, 1)?; // stamped t = 1, arrives at t = 3: same belief as on time
+    let mean = estimator.belief().mean();
+    // --8<-- [end:rollback]
+    Ok(mean.x)
+}
+
+#[test]
+fn rollback() {
+    // K = 1.1 / (1.1 + 0.5), and the walk then predicts no change.
+    assert!((rollback_page().unwrap() - 1.1 * 1.1 / 1.6).abs() < 1e-12);
+}
+
+fn outliers_section() -> Result<(f64, Vec<f64>), FilterError> {
+    use estimate::covariance::Dense;
+    use estimate::filter::{Filter, Update};
+    use estimate::gaussian::Kf;
+    use estimate::model::LinearMeasurement;
+    use nalgebra::{Matrix1, Vector1};
+
+    let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
+    let mut filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    let mut rejected = Vec::new();
+    for reading in [0.4, 50.0, 0.2] {
+        // --8<-- [start:gate]
+        // 99% of good one-dimensional readings have a NIS below this.
+        const GATE: f64 = 6.63;
+
+        let mut candidate = filter.clone();
+        let report = candidate.update(&sensor, &Vector1::new(reading))?;
+        if report.nis() <= GATE {
+            filter = candidate;
+        } else {
+            rejected.push(reading);
+        }
+        // --8<-- [end:gate]
+    }
+    Ok((filter.belief().mean().x, rejected))
+}
+
+#[test]
+fn gate() {
+    let (mean, rejected) = outliers_section().unwrap();
+    assert_eq!(rejected, [50.0]);
+    assert!(mean.abs() < 0.5);
+}

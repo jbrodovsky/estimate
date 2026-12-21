@@ -53,16 +53,11 @@ number of unstable directions, it needs localization, which is not implemented y
 `estimate()` is the members' manifold mean, `covariance()` their sample covariance, `members()` the
 ensemble itself.
 
-```rust
-use estimate::ensemble::{Analysis, EnsembleKalmanFilter};
-use estimate::filter::{Estimate, Predict, Update};
-use rand_pcg::Pcg64Mcg;
+Add a random number generator to your dependencies, such as `rand_pcg = "0.10"`. Any generator that
+implements the `Rng` trait of `rand_core` 0.10 works.
 
-let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(7))?
-    .with_analysis(Analysis::Adjustment)
-    .with_inflation(1.02)?;
-filter.predict(&motion_model, &input)?;
-filter.update(&sensor_model, &measurement)?;
+```rust
+--8<-- "estimate/tests/filters_guide.rs:ensemble"
 ```
 
 **Worked examples:** [Lorenz-96 with N < n](../examples/lorenz96.md#variant-enkf-with-fewer-members-than-state-dimensions-v03),

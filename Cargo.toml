@@ -1,10 +1,8 @@
 [workspace]
 members = [
     "estimate",
-    "estimate-battery",
-    "estimate-battery/firmware",
-    "estimate-derive",
     "estimate-examples",
+    "estimate-examples/firmware",
     "xtask",
 ]
 resolver = "3"
@@ -14,7 +12,7 @@ version = "0.3.0"
 authors = ["James Brodovsky"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-homepage = "https://www.estimate.rs"
+homepage = "https://jbrodovsky.github.io/estimate/"
 repository = "https://github.com/jbrodovsky/estimate"
 categories = [
     "science",
@@ -38,7 +36,7 @@ rand_core = { version = "0.10", default-features = false }
 # Seeded RNG for tests and doc examples.
 rand_pcg = "0.10"
 proptest = "1.12"
-# Dev tooling only (`xtask doc-lint`); estimate-derive will use syn too.
+# Dev tooling only (`xtask doc-lint`).
 syn = { version = "3", features = ["full"] }
 # `span-locations` gives line numbers outside a proc-macro, for `file:line` diagnostics.
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -141,7 +139,7 @@ opt-level = 2
 [profile.dev.package.estimate-examples]
 opt-level = 2
 
-# The battery firmware (`--profile firmware`, see estimate-battery/firmware): optimized for size, as
+# The battery firmware (`--profile firmware`, see estimate-examples/firmware): optimized for size, as
 # microcontroller builds usually are. Fat LTO and one codegen unit let the linker drop what the
 # binary does not reach.
 [profile.firmware]

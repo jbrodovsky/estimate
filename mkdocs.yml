@@ -84,7 +84,7 @@ nav:
       - Bayesian Estimation: concepts/bayesian-estimation.md
       - Manifolds: concepts/manifolds.md
       - Models: concepts/models.md
-      - Filters: concepts/filters.md
+      - Filter interface: concepts/filters.md
   - Filters:
       - filters/index.md
       - Kalman filter (KF / EKF / ESKF): filters/kalman.md

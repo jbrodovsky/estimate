@@ -9,7 +9,7 @@
 
 // --8<-- [start:program]
 use estimate::FilterError;
-use estimate::covariance::Dense;
+use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update, UpdateReport};
 use estimate::gaussian::EkfDyn;
 use estimate::model::{
@@ -89,7 +89,19 @@ fn track(readings: &[f64]) -> Result<(DVector<f64>, Vec<f64>), FilterError> {
         log_likelihood += report.log_marginal_likelihood();
     }
     println!("log-likelihood of the readings: {log_likelihood:.2}");
+
+    // The belief is a mean and a covariance, whose diagonal holds the variances.
+    let mean = filter.belief().mean();
+    let variances = filter.belief().covariance().dense().diagonal();
+    for (name, (value, variance)) in ["position", "velocity"].iter().zip(mean.iter().zip(variances.iter())) {
+        println!("{name}: {value:.2} ± {:.2}", variance.sqrt());
+    }
     Ok((filter.belief().mean().clone(), normalized_innovations))
+}
+
+fn main() -> Result<(), FilterError> {
+    track(&[1.1, 1.9, 3.2, 3.9, 5.1, 6.0])?;
+    Ok(())
 }
 // --8<-- [end:program]
 

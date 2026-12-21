@@ -18,18 +18,12 @@ what problem they are solving. States live on manifolds ($\boxplus$ / $\boxminus
 filter code handles vectors, rotations and poses. One API runs from a desktop research notebook to
 a microcontroller.
 
-!!! note "Status: v0.3.0 on crates.io, pre-1.0"
-    Manifolds ($\mathbb{R}^n$, SO(2), SO(3)), the model and filter traits, every filter family
-    (KF/EKF/ESKF, UKF, information, particle, histogram, EnKF and RBPF) and the
-    delayed-measurement wrappers are implemented, and the code on these pages compiles. The
-    [worked examples](examples/index.md) have code and results for 2-D tracking, 2-D navigation,
-    attitude on SO(3), battery state of charge on a Cortex-M4F, an epidemic, machine health and
-    Lorenz-96; the [coverage table](examples/index.md#coverage) shows the variants still planned.
-    The API may change between minor versions before 1.0.
+!!! alert "Status: Pre-1.0"
+    `estimate` is in pre-1.0 development and is partially dependent on `nalgebra` for its public API. This project is starting with a Major Version 0. As such any minor updates (v0.X) may introduce breaking changes. Patch updates will not. The crate is usable as is demonstrated in the [worked examples](examples/index.md), but not yet stable. It may not hit v1.0 until `nalgebra` reaches v1.0.
 
-## The two equations
+## Bayesian Estimation
 
-Every filter in the crate is an approximation of the same recursion:
+The Bayes filter is the most direct expression of recursive state estimation. It does not assume the belief is Gaussian. It does not assume the models are linear. It simply asks what probability theory says we should believe after a system input and a measurement. The belief is a probability distribution over the state $x_k$ given all measurements $z_{1:k}$ and inputs $u_{1:k}$ up to time $k$:
 
 $$
 \begin{aligned}
@@ -38,8 +32,25 @@ $$
 \end{aligned}
 $$
 
-The filter families differ only in how they represent the belief: a Gaussian on a manifold, a set
-of weighted particles, an ensemble, or a histogram over a grid.
+That makes it beautiful, general, and usually impossible to run directly for any serious system. All the following filters implemented in this package are computationally tractable simplifications of the Bayes filter that make specific simplifying assumptions that define the filter families. The filter families differ only in how they represent the belief: a Gaussian on a manifold, a set of weighted particles, an ensemble, or a histogram over a grid.
+
+## Thesis
+
+**estimate** is a library for recursive Bayesian estimation in Rust, written the way the math is written. Filters only ever call the model's functions — f(x), h(x), and the noise models — and never know what problem they are solving. States live on manifolds, so the same filter code handles vectors, rotations, and poses. One API runs from a desktop research notebook to a microcontroller.
+
+**Positioning:** FilterPy's breadth, with manifold rigor and embedded deployability. No Rust crate currently occupies this niche: existing crates are single-filter (`adskalman`, `kfilter`), abandoned (`filter`, `ukf`, `eskf`), or domain-locked (`nyx-space`).
+
+## Scope and non-goals
+
+Scope is **recursive Bayesian estimation of state-space models**: computing p(xₖ | z₁:ₖ) one step at a time, for any domain — navigation, tracking, robotics, finance, epidemiology.
+
+Non-goals for v1, stated up front to prevent scope creep:
+
+- Smoothers (RTS, fixed-lag) — a separate trait later, not a distortion of the filter traits
+- Factor graphs and batch MAP optimization
+- Parameter learning (EM, gradient-based)
+- MCMC and general probabilistic programming
+- Domain-specific models (INS mechanization, sensor models) — these belong in downstream crates
 
 ## Layers
 

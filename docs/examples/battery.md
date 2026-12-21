@@ -140,8 +140,8 @@ steadier.
 
 - `no_std`, `f32`, `Const<2>` and `Const<4>` dimensions, no allocation; every step returns a
   `Result`
-- The model and filter live in one `no_std` crate, `estimate-battery`, compiled into both the
-  desktop example and a bare-metal binary, `estimate-battery/firmware`
+- The model and filter live in one `no_std` module, `estimate_examples::battery`, compiled into both the
+  desktop example and a bare-metal binary, `estimate-examples/firmware`
 - The binary runs under QEMU on an Arm MPS2 AN386 board, a Cortex-M4 with an FPU, with
   semihosting, so that CI can check its estimates against the same code on the host, on the same
   recording. (The `lm3s6965evb` first planned is a Cortex-M3 without an FPU, which cannot run a
@@ -222,14 +222,14 @@ How the model above maps onto the crate.
 | Math | In `estimate` |
 |---|---|
 | State $(\text{SoC}, V_1) \in \mathbb{R}^2$ | `nalgebra::Vector2<T>`, with `T` = `f32` on the microcontroller and `f64` for the comparison |
-| $\operatorname{OCV}$ and $\operatorname{OCV}'$ | `estimate_battery::Ocv`: a monotone piecewise cubic through the table, with its exact derivative, linear outside it |
-| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess<T, U2, U1>`, built by `estimate_battery::process`, with the measured current as its one-element input |
-| Terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::TerminalVoltage`, implementing `GaussianMeasurement` (`Z = Vector1<T>`) and `LinearizeMeasurement` with the analytic $H$ |
-| Filter | `gaussian::Ekf<Vector2<T>>` or `gaussian::Ukf<Vector2<T>>`, the `F` in `estimate_battery::SocEstimator<T, F>`, which defaults to the EKF. Both implement `estimate_battery::GaussianFilter`, which starts a filter from a mean and covariance |
+| $\operatorname{OCV}$ and $\operatorname{OCV}'$ | `estimate_examples::battery::Ocv`: a monotone piecewise cubic through the table, with its exact derivative, linear outside it |
+| Linear process $A$, $B$, $Q_k$ | `model::LinearProcess<T, U2, U1>`, built by `estimate_examples::battery::process`, with the measured current as its one-element input |
+| Terminal voltage $h(x)$, $H$, $R$ | `estimate_examples::battery::TerminalVoltage`, implementing `GaussianMeasurement` (`Z = Vector1<T>`) and `LinearizeMeasurement` with the analytic $H$ |
+| Filter | `gaussian::Ekf<Vector2<T>>` or `gaussian::Ukf<Vector2<T>>`, the `F` in `estimate_examples::battery::SocEstimator<T, F>`, which defaults to the EKF. Both implement `estimate_examples::battery::GaussianFilter`, which starts a filter from a mean and covariance |
 | Augmented state $(\text{SoC}, V_1, R_0, c) \in \mathbb{R}^4$ | `nalgebra::Vector4<T>` |
-| Augmented process $f(x, \tilde I)$, $F$, $Q_k$ | `estimate_battery::AgingProcess`, implementing `GaussianProcess` and `LinearizeProcess` |
-| Augmented terminal voltage $h(x)$, $H$, $R$ | `estimate_battery::AgingVoltage`, implementing `GaussianMeasurement` and `LinearizeMeasurement` |
-| Augmented filter | `estimate_battery::AgingEstimator<T, F>`, with `F` = `Ekf<Vector4<T>>` by default or `Ukf<Vector4<T>>` |
+| Augmented process $f(x, \tilde I)$, $F$, $Q_k$ | `estimate_examples::battery::AgingProcess`, implementing `GaussianProcess` and `LinearizeProcess` |
+| Augmented terminal voltage $h(x)$, $H$, $R$ | `estimate_examples::battery::AgingVoltage`, implementing `GaussianMeasurement` and `LinearizeMeasurement` |
+| Augmented filter | `estimate_examples::battery::AgingEstimator<T, F>`, with `F` = `Ekf<Vector4<T>>` by default or `Ukf<Vector4<T>>` |
 | `no_std` build | `estimate = { default-features = false, features = ["libm"] }`, `Const` dimensions only, no allocation, every step returns `Result` and never panics |
 
 ## Code
@@ -244,7 +244,7 @@ How the model above maps onto the crate.
 Each model is a struct holding its parameters, a base trait that names its types, and one
 capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
 they are layered that way; this section is the code for each. The models and the estimators are
-in `estimate-battery/src/lib.rs`. They are generic over the scalar `T`, so the same `impl`s run in
+in `estimate-examples/src/battery.rs`. They are generic over the scalar `T`, so the same `impl`s run in
 `f64` on the desktop and in `f32` on the microcontroller.
 
 | Math | In the code | Called by |
@@ -265,7 +265,7 @@ in `estimate-battery/src/lib.rs`. They are generic over the scalar `T`, so the s
 no traits: the models below are built from it.
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:cell"
+--8<-- "estimate-examples/src/battery.rs:cell"
 ```
 
 `Sensors` holds the sample period $\Delta t$, the noise of the two sensors, $\sigma_I$ and
@@ -281,7 +281,7 @@ traits from $A$, $B$ and $Q$: `transition` returns $A x + B u$, `process_noise` 
 `transition_jacobian` returns $A$. Its input is a vector, here the one-element measured current:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:process"
+--8<-- "estimate-examples/src/battery.rs:process"
 ```
 
 `transition` returns the noise-free prediction. The current sensor's noise is not added to the
@@ -301,7 +301,7 @@ is the model itself: `observe` is $h(x)$ and `measurement_noise` is $R$, both fr
 straight from the OCV curve's derivative:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:terminal_voltage"
+--8<-- "estimate-examples/src/battery.rs:terminal_voltage"
 ```
 
 The EKF calls all three impls. The UKF calls only the first two: it evaluates `observe` at each
@@ -313,11 +313,11 @@ EKF a finite-difference Jacobian instead of the exact one.
 `SocEstimator` owns the cell, the process and a filter:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:estimator"
+--8<-- "estimate-examples/src/battery.rs:estimator"
 ```
 
 It is generic over its filter `F`, which defaults to the EKF. Its `impl` asks three things of
-`F`: that it can start from a prior mean and covariance (`estimate_battery::GaussianFilter`),
+`F`: that it can start from a prior mean and covariance (`estimate_examples::battery::GaussianFilter`),
 that it can predict through the process (`Predict<LinearProcess<T, U2, U1>>`), and that it can
 update on the terminal voltage (`Update<TerminalVoltage<'_, T>>`). Both `Ekf` and `Ukf` can,
 because the two models implement what each filter needs. Choosing the UKF is a type parameter, as
@@ -331,7 +331,7 @@ the filter, so a failed step leaves the estimator as it was. This is the code th
 microcontroller:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:estimator_step"
+--8<-- "estimate-examples/src/battery.rs:estimator_step"
 ```
 
 ### The augmented model
@@ -342,7 +342,7 @@ longer a `LinearProcess` and its traits are written by hand. The struct holds th
 and the sensors:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_process_struct"
+--8<-- "estimate-examples/src/battery.rs:aging_process_struct"
 ```
 
 `ProcessModel` names the input, the measured current. `GaussianProcess` is the model:
@@ -351,7 +351,7 @@ depends on the state, because the current noise reaches the SoC through $c$; the
 the state for that reason. `LinearizeProcess` is $F$:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_process"
+--8<-- "estimate-examples/src/battery.rs:aging_process"
 ```
 
 `AgingVoltage` is `TerminalVoltage` with $R_0$ taken from the state. The voltage depends on $R_0$
@@ -359,14 +359,14 @@ through the current, so $H$ has $-\tilde I_k$ in its $R_0$ column, and the curre
 reaches the voltage is scaled by the estimated $R_0$:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_voltage"
+--8<-- "estimate-examples/src/battery.rs:aging_voltage"
 ```
 
 `AgingEstimator` is the same loop as `SocEstimator`, over four states. It starts from the
 datasheet's $R_0$ and capacity, with the uncertainty that `Aging` gives them:
 
 ```rust
---8<-- "estimate-battery/src/lib.rs:aging_estimator_new"
+--8<-- "estimate-examples/src/battery.rs:aging_estimator_new"
 ```
 
 ### The v0.1 desktop example
@@ -406,7 +406,7 @@ model run on its own, with no voltage update to correct it:
 ```
 
 `--figure` also writes run 0's measured current, measured voltage and true SoC, in `f32`, to
-`estimate-battery/data/drive.bin`. That is the firmware's input.
+`estimate-examples/data/drive.bin`. That is the firmware's input.
 
 ### The flat-region example
 
@@ -473,20 +473,20 @@ The firmware embeds the recording with `include_bytes!` and replays it through e
 turn, all in `f32`:
 
 ```rust
---8<-- "estimate-battery/firmware/src/main.rs:estimators"
+--8<-- "estimate-examples/firmware/src/main.rs:estimators"
 ```
 
 Each replay times the filter step alone:
 
 ```rust
---8<-- "estimate-battery/firmware/src/main.rs:replay"
+--8<-- "estimate-examples/firmware/src/main.rs:replay"
 ```
 
 On the target, `main` sets up SysTick, runs the replays, and converts the time spent into
 instruction counts:
 
 ```rust
---8<-- "estimate-battery/firmware/src/main.rs:target"
+--8<-- "estimate-examples/firmware/src/main.rs:target"
 ```
 
 Built for the host, the same binary replays the recording with std, and `--compare FILE` checks a

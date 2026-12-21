@@ -40,15 +40,7 @@ cell. The grid must be fine enough that the belief does not fall between cells.
   and `marginal(bin, &mut out)` sums cells into bins (for example, one axis of a 2-D grid).
 
 ```rust
-use estimate::discrete::{HistogramFilter, TransitionMatrix};
-use estimate::filter::{Estimate, Predict, Update};
-
-// healthy -> worn -> failed; column i holds p(next | i).
-let wear = TransitionMatrix::new(Matrix3::new(0.95, 0.0, 0.0, 0.05, 0.9, 0.0, 0.0, 0.1, 1.0))?;
-let mut filter = HistogramFilter::new([0.0, f64::NEG_INFINITY, f64::NEG_INFINITY])?;
-filter.predict(&wear, &())?;
-filter.update(&alarm_model, &true)?;
-let most_likely_mode = filter.estimate()?;
+--8<-- "estimate/tests/filters_guide.rs:histogram"
 ```
 
 **Worked examples:** [machine health](../examples/machine-health.md),

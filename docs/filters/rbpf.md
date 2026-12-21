@@ -58,23 +58,11 @@ noises. Memory is $N (n_n + n_l + n_l^2)$ numbers.
 - **Readout:** `estimate()`; `probability(|mode| ..)` for the weight of a set of modes;
   `linear_mixture()` for the moments of $x^l$ over all particles; `highest_weight()`.
 
-```rust
-use estimate::covariance::Dense;
-use estimate::filter::{Predict, Update};
-use estimate::gaussian::Kf;
-use estimate::particle::Particle;
-use estimate::rao_blackwell::{Conditional, RaoBlackwellizedParticleFilter};
-use rand_pcg::Pcg64Mcg;
+Add a random number generator to your dependencies, such as `rand_pcg = "0.10"`. Any generator that
+implements the `Rng` trait of `rand_core` 0.10 works.
 
-let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
-let particles: [_; 100] = core::array::from_fn(|index| Particle {
-    state: Conditional { nonlinear: index % 2, linear: start.clone() },
-    log_weight: 0.0_f64,
-});
-let mut filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(3))?;
-filter.predict(&drift_model, &())?;
-filter.update(&position_model, &measurement)?;
-let climbing = filter.probability(|mode| *mode == 1);
+```rust
+--8<-- "estimate/tests/filters_guide.rs:rao_blackwellized"
 ```
 
 **Worked examples:** [maneuvering target](../examples/tracking.md#maneuvering-target-with-the-rbpf),
