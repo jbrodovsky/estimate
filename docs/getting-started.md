@@ -4,11 +4,11 @@ In `Cargo.toml`:
 
 ```toml
 [dependencies]
-estimate = "0.3"
+estimate = "0.4"
 nalgebra = "0.35"
 ```
 
-`nalgebra` supplies the vector and matrix types your models use. `estimate` 0.3 needs version 0.35
+`nalgebra` supplies the vector and matrix types your models use. `estimate` 0.4 needs version 0.35
 exactly, because its API takes nalgebra's types (it also re-exports the crate as
 `estimate::nalgebra`).
 
@@ -24,17 +24,13 @@ a desktop and on a microcontroller. nalgebra does have a default `std` feature, 
 
 ```toml
 [dependencies]
-estimate = "0.3"
+estimate = "0.4"
 nalgebra = { version = "0.35", default-features = false }
 ```
 
 Float math such as $\sin$ and $\sqrt{\cdot}$ comes from the pure-Rust `libm` crate. When something
 in the build turns nalgebra's `std` on, as its default does on a desktop, the platform's math
 library is used instead.
-
-!!! note "Version 0.3.0"
-    A crate without features is unreleased: it is on `main`, not in 0.3.0. With 0.3.0, a
-    microcontroller also needs `default-features = false, features = ["libm"]` on `estimate`.
 
 ## The shape of a program
 

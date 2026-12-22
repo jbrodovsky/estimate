@@ -47,7 +47,7 @@ Both wrappers live in `fusion` and work around any filter.
   a predict interval.
 - **`fusion::Rollback<F, M, Time, N>`**: history capacity `N`. `predict(input, time)`,
   `update(measurement, time)`, and `update_batch(&[(measurement, time)])`, which does one rollback
-  and replay for several late measurements (unreleased: on `main`, not in 0.3.0).
+  and replay for several late measurements.
 - **`fusion::DelayedHorizon<F, M, Time, D, K>`**: delay `D` steps, `K` measurement slots. Needs
   `PropagateEstimate` (the process model's mean $f(\hat x, u)$). `step(input, time)` returns a
   `StepReport`; `measure(measurement, time)` buffers; `output()` is the present estimate and

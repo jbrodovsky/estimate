@@ -54,7 +54,7 @@ against one each (plus Jacobians) for the EKF.
 |---|---|---|
 | `with_parameters(UnscentedParameters::new(alpha, beta, kappa)?)` | $\alpha = 1$, $\beta = 2$, $\kappa = 0$ | sigma-point scaling |
 | `with_mean_options(MeanOptions { .. })` | tolerance $\sqrt{\varepsilon}$, 20 iterations | the manifold mean's convergence |
-| `with_covariance_reset(true)` | off | move $P$ to the tangent space at $x$ after an update, as in the [KF](kalman.md) (unreleased: on `main`, not in 0.3.0) |
+| `with_covariance_reset(true)` | off | move $P$ to the tangent space at $x$ after an update, as in the [KF](kalman.md) |
 
 The default $\alpha = 1$ is deliberate: the often quoted $\alpha = 10^{-3}$ gives a central weight
 near $-10^6$ for small $n$, which amplifies rounding error, can make $P$ indefinite, and keeps the
