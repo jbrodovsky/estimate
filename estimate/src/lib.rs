@@ -13,6 +13,7 @@
 //! - [`filter`] — how inference is done: belief, predict, update
 //! - [`consistency`] — whether a filter's errors match the uncertainty it reports
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
+//! - [`gate`] — rejecting outliers, and recovering from a wrong rejection
 //! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
 //!
@@ -80,6 +81,7 @@ pub mod ensemble;
 pub mod error;
 pub mod filter;
 pub mod fusion;
+pub mod gate;
 pub mod gaussian;
 pub mod manifold;
 pub mod model;

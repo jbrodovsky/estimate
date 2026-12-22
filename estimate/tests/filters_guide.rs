@@ -381,28 +381,29 @@ fn consistency() {
     assert!(consistency_section().unwrap());
 }
 
-fn outliers_section() -> Result<(f64, Vec<f64>), FilterError> {
+fn outliers_section() -> Result<(f64, Vec<(f64, f64)>), FilterError> {
+    // --8<-- [start:gate]
     use estimate::covariance::Dense;
-    use estimate::filter::{Filter, Update};
+    use estimate::filter::Filter;
+    use estimate::gate::{Gate, GateOutcome, GateRecovery};
     use estimate::gaussian::Kf;
     use estimate::model::LinearMeasurement;
-    use nalgebra::{Matrix1, Vector1};
+    use nalgebra::{Matrix1, U1, Vector1};
 
     let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
     let mut filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
-    let mut rejected = Vec::new();
-    // --8<-- [start:gate]
-    // Once, at setup: 99% of good one-dimensional readings have a NIS below this.
-    let gate = estimate::consistency::chi_squared_quantile(0.99, 1)?;
+
+    // Once, at setup, for this sensor: accept 99% of good readings, and on each rejection grow the
+    // uncertainty in what the sensor observes by half.
+    let recovery = GateRecovery::none().with_inflation(1.5)?;
+    let mut gate = Gate::<f64, U1>::new(0.99, recovery)?; // U1: a one-dimensional measurement
 
     // Then for each reading:
+    let mut rejected = Vec::new();
     for reading in [0.4, 50.0, 0.2] {
-        let mut candidate = filter.clone();
-        let report = candidate.update(&sensor, &Vector1::new(reading))?;
-        if report.nis() <= gate {
-            filter = candidate;
-        } else {
-            rejected.push(reading);
+        match gate.update(&mut filter, &sensor, &Vector1::new(reading))? {
+            GateOutcome::Accepted(_) | GateOutcome::Forced(_) => {} // the filter took it
+            GateOutcome::Rejected(report) => rejected.push((reading, report.nis())),
         }
     }
     // --8<-- [end:gate]
@@ -412,6 +413,9 @@ fn outliers_section() -> Result<(f64, Vec<f64>), FilterError> {
 #[test]
 fn gate() {
     let (mean, rejected) = outliers_section().unwrap();
-    assert_eq!(rejected, [50.0]);
+    let [(reading, nis)] = rejected[..] else {
+        panic!("{rejected:?}");
+    };
+    assert_eq!((reading, nis > 1000.0), (50.0, true));
     assert!(mean.abs() < 0.5);
 }

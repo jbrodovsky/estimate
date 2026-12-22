@@ -65,8 +65,8 @@ use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField}
 use rand_core::Rng;
 
 use crate::FilterError;
-use crate::covariance::Gain;
-use crate::filter::{Estimate, Filter, Predict, Update};
+use crate::covariance::{Gain, ObservedDirections, check_inflation};
+use crate::filter::{Estimate, Filter, InflateObserved, Predict, Update};
 use crate::gaussian::GaussianReport;
 use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
 use crate::model::{GaussianMeasurement, SampleProcess, semidefinite_cholesky, standard_normal};
@@ -455,6 +455,67 @@ where
     }
 }
 
+/// What the ensemble predicts about a measurement, before its noise.
+struct PredictedMoments<X: Manifold, Z: Manifold<Scalar = X::Scalar>>
+where
+    DefaultAllocator: Allocator<X::Dim> + Allocator<Z::Dim> + Allocator<Z::Dim, Z::Dim> + Allocator<X::Dim, Z::Dim>,
+{
+    /// $\bar x$.
+    prior_mean: X,
+    /// $\bar z$.
+    predicted_mean: Z,
+    /// $P_{xz} = \sum_i a_i \zeta_i^\top / (N - 1)$.
+    cross_covariance: OMatrix<X::Scalar, X::Dim, Z::Dim>,
+    /// $\sum_i \zeta_i \zeta_i^\top / (N - 1)$, which is $S - R$.
+    predicted_covariance: OMatrix<X::Scalar, Z::Dim, Z::Dim>,
+}
+
+impl<T, X, S, R> EnsembleKalmanFilter<X, S, R>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    S: AsRef<[X]>,
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    /// The mean and covariances of the members' predicted measurements.
+    fn predicted_moments<H>(&self, model: &H) -> Result<PredictedMoments<X, H::Z>, FilterError>
+    where
+        H: GaussianMeasurement<X>,
+        DefaultAllocator: Allocator<<H::Z as Manifold>::Dim>
+            + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+            + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
+    {
+        let members = self.members.as_ref();
+        let sample_weight = unbiased_weight::<T>(members.len())?;
+        let member_weight = T::one() / count_as_scalar(members.len())?;
+        let prior_mean = members_mean(members, &self.mean_options)?;
+        let first_prediction = model.observe(&prior_mean);
+        let predictions = members
+            .iter()
+            .map(|member| (model.observe(member), member_weight.clone()));
+        let predicted_mean = weighted_mean(&first_prediction, &predictions, &self.mean_options)?;
+        let mut cross_covariance = OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros();
+        let mut predicted_covariance = OMatrix::<T, <H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>::zeros();
+        for member in members {
+            let anomaly = member.boxminus(&prior_mean);
+            let measurement_anomaly = model.observe(member).boxminus(&predicted_mean);
+            cross_covariance.ger(sample_weight.clone(), &anomaly, &measurement_anomaly, T::one());
+            predicted_covariance.ger(
+                sample_weight.clone(),
+                &measurement_anomaly,
+                &measurement_anomaly,
+                T::one(),
+            );
+        }
+        Ok(PredictedMoments {
+            prior_mean,
+            predicted_mean,
+            cross_covariance,
+            predicted_covariance,
+        })
+    }
+}
+
 impl<T, X, S, R> Filter for EnsembleKalmanFilter<X, S, R>
 where
     T: RealField,
@@ -529,36 +590,14 @@ where
 
     /// P_xz, S from the anomalies; log p(z) from N(z̄, S); then the [`Analysis`] update.
     fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError> {
-        let members = self.members.as_ref();
-        let sample_weight = unbiased_weight::<T>(members.len())?;
-        let member_weight = T::one() / count_as_scalar(members.len())?;
-        let prior_mean = members_mean(members, &self.mean_options)?;
-        let first_prediction = model.observe(&prior_mean);
-        let predictions = members
-            .iter()
-            .map(|member| (model.observe(member), member_weight.clone()));
-        let predicted_mean = weighted_mean(&first_prediction, &predictions, &self.mean_options)?;
-        let measurement_noise = model.measurement_noise(&prior_mean);
+        let moments = self.predicted_moments(model)?;
+        let measurement_noise = model.measurement_noise(&moments.prior_mean);
         if !measurement_noise.iter().all(T::is_finite) {
             return Err(FilterError::NonFinite);
         }
-
-        // P_xz = Σ aᵢ ζᵢᵀ / (N − 1), S = Σ ζᵢ ζᵢᵀ / (N − 1) + R.
-        let mut cross_covariance = OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros();
-        let mut innovation_covariance = measurement_noise.clone();
-        for member in members {
-            let anomaly = member.boxminus(&prior_mean);
-            let measurement_anomaly = model.observe(member).boxminus(&predicted_mean);
-            cross_covariance.ger(sample_weight.clone(), &anomaly, &measurement_anomaly, T::one());
-            innovation_covariance.ger(
-                sample_weight.clone(),
-                &measurement_anomaly,
-                &measurement_anomaly,
-                T::one(),
-            );
-        }
-        let gain = Gain::from_cross_covariance(&cross_covariance, innovation_covariance)?;
-        let report = GaussianReport::new(&gain, measurement.boxminus(&predicted_mean))?;
+        let innovation_covariance = moments.predicted_covariance + &measurement_noise;
+        let gain = Gain::from_cross_covariance(&moments.cross_covariance, innovation_covariance)?;
+        let report = GaussianReport::new(&gain, measurement.boxminus(&moments.predicted_mean))?;
 
         let mut updated = self.members.clone();
         match self.analysis {
@@ -585,6 +624,40 @@ where
         }
         self.members = updated;
         Ok(report)
+    }
+}
+
+impl<T, X, S, R, H> InflateObserved<H> for EnsembleKalmanFilter<X, S, R>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    S: AsRef<[X]> + AsMut<[X]> + Clone,
+    R: Rng,
+    H: GaussianMeasurement<X>,
+    DefaultAllocator: Allocator<X::Dim>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, X::Dim>
+        + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
+{
+    /// aᵢ ← aᵢ + (√α − 1) G M⁺ ζᵢ, which gives the members the inflated covariance exactly.
+    fn inflate_observed(&mut self, model: &H, factor: T) -> Result<(), FilterError> {
+        check_inflation(&factor)?;
+        let moments = self.predicted_moments(model)?;
+        let observed = ObservedDirections::new(&moments.predicted_covariance)?;
+        let whitened_cross = observed.whiten(moments.cross_covariance.transpose())?;
+        let growth = factor.sqrt() - T::one();
+        let mut inflated = self.members.clone();
+        for member in inflated.as_mut() {
+            let measurement_anomaly = model.observe(member).boxminus(&moments.predicted_mean);
+            let whitened = observed.whiten(measurement_anomaly)?;
+            let anomaly = member.boxminus(&moments.prior_mean) + whitened_cross.tr_mul(&whitened) * growth.clone();
+            let next = moments.prior_mean.boxplus(&anomaly);
+            check_state(&next)?;
+            *member = next;
+        }
+        self.members = inflated;
+        Ok(())
     }
 }
 

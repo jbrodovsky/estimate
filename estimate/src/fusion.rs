@@ -195,8 +195,9 @@ pub trait Models<F> {
     ///
     /// # Errors
     ///
-    /// Whatever the filter's `update` returns, including [`FilterError::Gated`]; the filter is
-    /// then unchanged.
+    /// Whatever the filter's `update` returns; the filter is then unchanged. An error during a
+    /// replay fails the whole late measurement, so do not return one for a measurement that a
+    /// [`Gate`](crate::gate::Gate) rejects: return `Ok(())`, and the replay carries on.
     ///
     /// # Examples
     ///
@@ -1953,6 +1954,7 @@ mod tests {
     use crate::FilterError;
     use crate::covariance::{Covariance, Dense};
     use crate::filter::{Estimate, Filter, Predict, Update};
+    use crate::gate::{Gate, GateRecovery};
     use crate::gaussian::{Ekf, Kf};
     use crate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement, MeasurementModel};
 
@@ -2214,6 +2216,128 @@ mod tests {
             Err(FilterError::Gated)
         );
         assert_eq!(rollback, before);
+    }
+
+    /// A filter and its gate in one value, so that a replay restores the count with the belief.
+    #[derive(Clone, Debug, PartialEq)]
+    struct GatedTracker {
+        filter: Kf<Vector2<f64>>,
+        gate: Gate<f64, nalgebra::U1>,
+        rejected: u32,
+    }
+
+    impl GatedTracker {
+        fn new(recovery: GateRecovery<f64>) -> Self {
+            let (mean, covariance) = prior();
+            Self {
+                filter: Kf::new(mean, covariance).unwrap(),
+                gate: Gate::new(0.99, recovery).unwrap(),
+                rejected: 0,
+            }
+        }
+    }
+
+    impl Filter for GatedTracker {
+        type State = Vector2<f64>;
+        type Belief = crate::gaussian::Gaussian<Vector2<f64>, Dense<f64, nalgebra::U2>>;
+        fn belief(&self) -> &Self::Belief {
+            self.filter.belief()
+        }
+    }
+
+    impl Estimate for GatedTracker {
+        fn estimate(&self) -> Result<Vector2<f64>, FilterError> {
+            self.filter.estimate()
+        }
+    }
+
+    impl Models<GatedTracker> for Tracking {
+        type Input = f64;
+        type Measurement = f64;
+        fn predict(&self, tracker: &mut GatedTracker, acceleration: &f64) -> Result<(), FilterError> {
+            tracker.filter.predict(&self.motion, &Vector1::new(*acceleration))
+        }
+        /// A rejection is `Ok`: the measurement was handled, and a replay carries on.
+        fn update(&self, tracker: &mut GatedTracker, position: &f64) -> Result<(), FilterError> {
+            let outcome = tracker
+                .gate
+                .update(&mut tracker.filter, &self.position, &Vector1::new(*position))?;
+            if !outcome.is_applied() {
+                tracker.rejected = tracker.rejected.saturating_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    impl PropagateEstimate<GatedTracker> for Tracking {
+        fn propagate(&self, state: &Vector2<f64>, acceleration: &f64) -> Result<Vector2<f64>, FilterError> {
+            Ok(self.motion.transition(state, &Vector1::new(*acceleration)))
+        }
+    }
+
+    fn recoveries() -> [GateRecovery<f64>; 4] {
+        let none = GateRecovery::none();
+        let inflating = none.with_inflation(1.5).unwrap();
+        [
+            none,
+            inflating,
+            none.with_forced_update(3).unwrap(),
+            inflating.with_forced_update(3).unwrap(),
+        ]
+    }
+
+    /// A late fix makes a stored fix, accepted when it came, fail its gate on replay. The late
+    /// fix is still fused, and the result is the in-order one: the belief and the gate's count.
+    #[test]
+    fn a_gate_that_rejects_during_replay_does_not_lose_the_late_measurement() {
+        for recovery in recoveries() {
+            let start = GatedTracker::new(recovery);
+            let mut late = Rollback::<_, _, u32, 16>::new(start.clone(), Tracking::new(), 0);
+            let mut on_time = Rollback::<_, _, u32, 16>::new(start, Tracking::new(), 0);
+            let fixes = [(1, -1.2), (2, 4.2), (3, 4.4), (4, 4.6)];
+            for (time, fix) in fixes {
+                late.predict(0.0, time).unwrap();
+                on_time.predict(0.0, time).unwrap();
+                on_time.update(fix, time).unwrap();
+                if time > 1 {
+                    late.update(fix, time).unwrap();
+                }
+            }
+            assert_eq!(late.filter().rejected, 0);
+            late.update(-1.2, 1).unwrap();
+            assert!(late.filter().rejected > 0, "the stored fix passed on replay");
+            assert_eq!(late.filter(), on_time.filter());
+
+            // The replayed count carries on: the next fix, on time in both, gets the same answer.
+            for rollback in [&mut late, &mut on_time] {
+                rollback.predict(0.0, 5).unwrap();
+                rollback.update(4.8, 5).unwrap();
+            }
+            assert_eq!(late.filter(), on_time.filter());
+        }
+    }
+
+    /// The same around a delayed horizon, whose filter sees every measurement in order.
+    #[test]
+    fn a_gate_works_inside_a_delayed_horizon() {
+        let fix = |time: u32| f64::from(time) + if time.is_multiple_of(4) { 30.0 } else { 0.1 };
+        for recovery in recoveries() {
+            let models = Tracking::new();
+            let mut plain = GatedTracker::new(recovery);
+            let mut delayed = DelayedHorizon::<_, _, u32, 2, 4>::new(plain.clone(), Tracking::new(), 0).unwrap();
+            for time in 1..=STEPS {
+                let report = delayed.step(acceleration(time), time).unwrap();
+                // A gated measurement has been handled, so it counts as fused.
+                assert_eq!(report.rejected, 0);
+                delayed.measure(fix(time), time).unwrap();
+            }
+            for time in 1..=delayed.delayed_time() {
+                Models::predict(&models, &mut plain, &acceleration(time)).unwrap();
+                Models::update(&models, &mut plain, &fix(time)).unwrap();
+            }
+            assert!(plain.rejected > 0);
+            assert_eq!(delayed.filter(), &plain);
+        }
     }
 
     #[test]

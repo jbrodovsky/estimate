@@ -39,9 +39,9 @@
 //! |---|---|
 //! | `AttitudeFilter` | a private trait naming what the example asks of a filter, so the rest is written once for the EKF and the UKF |
 //! | `Scenario`, `body_rate` | what makes one experiment's flights differ, and the true motion |
-//! | `Models` | the gyroscope, the two vector sensors and the gate, built as in `attitude` |
+//! | `Models` | the gyroscope and the two vector sensors, built as in `attitude` |
 //! | `simulate` | one flight: the truth and every sensor reading |
-//! | `surfaced`, `gated_update`, `epoch` | the predict/update recursion for one epoch of any filter |
+//! | `surfaced`, `epoch` | the predict/update recursion for one epoch of any filter |
 //! | `Metrics`, `RunLog` | one filter's scores over the runs, and over one run |
 //! | `track` | one filter through one flight: filter, score, log |
 //! | `Side::fly` | builds the three filters on one perturbation side and tracks each |
@@ -68,9 +68,10 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use estimate::FilterError;
-use estimate::consistency::{chi_squared_bounds, chi_squared_quantile, nees};
+use estimate::consistency::{chi_squared_bounds, nees};
 use estimate::covariance::{Covariance, Dense};
-use estimate::filter::{Filter, Predict, Update};
+use estimate::filter::{Filter, InflateObserved, Predict, Update};
+use estimate::gate::{Gate, GateOutcome, GateRecovery};
 use estimate::gaussian::{Ekf, Gaussian, GaussianReport, Ukf};
 use estimate::manifold::Manifold;
 use estimate::manifold::so3::{Left, Perturbation, Right, So3};
@@ -151,11 +152,12 @@ const STATE_DIMENSION: u32 = 3;
 /// The supertraits are the library's filter traits with this example's models filled in:
 /// `Predict<Gyroscope>` is "can predict with the gyroscope model", and each filter implements it
 /// for whatever capabilities it needs of that model (the EKF asks for `LinearizeProcess`, the UKF
-/// does not).
+/// does not). `InflateObserved` is what a `Gate` needs to recover; every Gaussian filter has it.
 trait AttitudeFilter<P: Perturbation>:
     Filter<State = So3<f64, P>, Belief = Gaussian<So3<f64, P>, Dense<f64, U3>>>
     + Predict<Gyroscope>
     + Update<VectorSensor, Report = GaussianReport<f64, U3>>
+    + InflateObserved<VectorSensor>
     + Clone
 {
 }
@@ -164,6 +166,7 @@ impl<P: Perturbation, F> AttitudeFilter<P> for F where
     F: Filter<State = So3<f64, P>, Belief = Gaussian<So3<f64, P>, Dense<f64, U3>>>
         + Predict<Gyroscope>
         + Update<VectorSensor, Report = GaussianReport<f64, U3>>
+        + InflateObserved<VectorSensor>
         + Clone
 {
 }
@@ -292,8 +295,6 @@ struct Models {
     accelerometer: VectorSensor,
     /// The magnetometer, measuring $\mathbf{m}_0$.
     magnetometer: VectorSensor,
-    /// The accelerometer gate: the NIS above which an update is rejected.
-    gate: f64,
 }
 
 impl Models {
@@ -301,9 +302,9 @@ impl Models {
     ///
     /// Nothing here says which filter will use them. The EKF and the UKF are handed these same
     /// models, and each calls the capabilities it needs.
-    fn new() -> Result<Self, FilterError> {
+    fn new() -> Self {
         let dip = DIP_DEGREES.to_radians();
-        Ok(Self {
+        Self {
             gyroscope: Gyroscope {
                 time_step: GYRO_STEP,
                 noise_density: GYRO_NOISE_DENSITY,
@@ -316,8 +317,7 @@ impl Models {
                 reference: Vector3::new(0.0, dip.cos(), -dip.sin()),
                 deviation: MAGNETOMETER_DEVIATION,
             },
-            gate: chi_squared_quantile(GATE_PROBABILITY, STATE_DIMENSION)?,
-        })
+        }
     }
 }
 
@@ -413,39 +413,19 @@ fn surfaced<R>(result: Result<R, FilterError>, failures: &mut u32) -> Result<Opt
 }
 // --8<-- [end:surfaced]
 
-/// Updates `filter` with `reading` only if the NIS is under `gate`.
-///
-/// `update` commits the posterior before it returns the report, so the update runs on a copy,
-/// which replaces the filter only if it passes.
-fn gated_update<P: Perturbation, F: AttitudeFilter<P>>(
-    filter: &mut F,
-    sensor: &VectorSensor,
-    reading: &Vector3<f64>,
-    gate: f64,
-    failures: &mut u32,
-) -> Result<Option<GaussianReport<f64, U3>>, FilterError> {
-    let mut candidate = filter.clone();
-    let Some(report) = surfaced(candidate.update(sensor, reading), failures)? else {
-        return Ok(None);
-    };
-    if report.nis() > gate {
-        return Ok(None);
-    }
-    *filter = candidate;
-    Ok(Some(report))
-}
-
 /// The accelerometer's and the magnetometer's reports from one epoch, if they were applied.
 type Reports = (Option<GaussianReport<f64, U3>>, Option<GaussianReport<f64, U3>>);
 
 // --8<-- [start:epoch]
 /// One epoch of any attitude filter: ten gyro predictions, the gated accelerometer update and the
 /// magnetometer update.
+///
+/// `gate` is `None` until the gate is armed, and every accelerometer update is then accepted.
 fn epoch<P: Perturbation, F: AttitudeFilter<P>>(
     filter: &mut F,
     readings: &Readings,
     models: &Models,
-    gate: f64,
+    gate: Option<&mut Gate<f64, U3>>,
     failures: &mut u32,
 ) -> Result<Reports, FilterError> {
     // Predict: once per gyro sample, with the reading as the process model's input. The EKF
@@ -455,7 +435,14 @@ fn epoch<P: Perturbation, F: AttitudeFilter<P>>(
         surfaced(filter.predict(&models.gyroscope, rate), failures)?;
     }
     // Update on gravity, unless the NIS says the reading is not gravity alone.
-    let accelerometer = gated_update(filter, &models.accelerometer, &readings.acceleration, gate, failures)?;
+    let (sensor, reading) = (&models.accelerometer, &readings.acceleration);
+    let outcome = match gate {
+        Some(gate) => gate.update(filter, sensor, reading),
+        None => filter.update(sensor, reading).map(GateOutcome::Accepted),
+    };
+    let accelerometer = surfaced(outcome, failures)?
+        .filter(GateOutcome::is_applied)
+        .map(GateOutcome::into_report);
     // Update on the field direction.
     let magnetometer = surfaced(filter.update(&models.magnetometer, &readings.field), failures)?;
     Ok((accelerometer, magnetometer))
@@ -669,20 +656,17 @@ fn track<P: Perturbation, F: AttitudeFilter<P>>(
     metrics: &mut Metrics,
 ) -> Result<Vec<So3<f64, Right>>, FilterError> {
     let mut log = RunLog::default();
+    // The gate has no recovery, as in the `attitude` example: this is the lockout to be measured.
+    let mut gate = Gate::new(GATE_PROBABILITY, GateRecovery::none())?;
     for (step, readings) in flight.iter().enumerate() {
-        // Until the gate is armed, every accelerometer update is accepted.
-        let gate = if readings.time >= GATE_ARMED_AFTER {
-            models.gate
-        } else {
-            f64::INFINITY
-        };
+        let armed = readings.time >= GATE_ARMED_AFTER;
         // Filter: one epoch of predictions and updates, timed.
         let failures = &mut metrics.mean_failures;
         let reports = metrics
             .estimate
-            .time(|| epoch(&mut filter, readings, models, gate, failures))?;
+            .time(|| epoch(&mut filter, readings, models, armed.then_some(&mut gate), failures))?;
         // Score: the posterior against the truth.
-        metrics.score(step, readings, filter.belief(), &reports, gate.is_finite(), &mut log)?;
+        metrics.score(step, readings, filter.belief(), &reports, armed, &mut log)?;
     }
     metrics.errors.push(log.errors);
     metrics.nees.push(log.nees);
@@ -1180,7 +1164,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 600,
         figure: false,
     })?;
-    let models = Models::new()?;
+    let models = Models::new();
     // One random stream for all three experiments, drawn in this order.
     let mut simulator = Simulator::new(options.seed);
     let runs = options.runs;

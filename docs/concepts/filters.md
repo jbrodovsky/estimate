@@ -28,13 +28,13 @@ filter that returns an error **leaves its belief unchanged**.
 | `NotPositiveDefinite` | a covariance (usually S = H P Hᵀ + R) failed its Cholesky factorization |
 | `NonFinite`           | a NaN or ±∞ in the state, covariance, weights or a model output     |
 | `Degenerate`          | every particle or histogram weight is zero or non-finite            |
-| `Gated`               | your own `fusion::Models` rejected the measurement; no filter returns it itself (see [Outliers](#outliers)) |
+| `Gated`               | your own code rejected the measurement; no filter returns it, and a `Gate` reports a rejection as a value (see [Outliers](#outliers)) |
 | `DimensionMismatch`   | an index or a buffer length is wrong, such as a histogram cell out of range; vector and matrix shapes are checked by the compiler |
 | `NotConverged`        | a mean on a manifold did not settle, usually because the points are spread too widely |
 | `OutsideHorizon`      | a late measurement is older than `Rollback`'s history                |
 | `UnalignedTime`       | a measurement's time is not one the filter stepped to                |
 | `BufferFull`          | `DelayedHorizon` has no free measurement slot                        |
-| `InvalidArgument`     | a call to `consistency` is wrong, such as a probability outside (0, 1) |
+| `InvalidArgument`     | a call to `consistency` or `gate` is wrong, such as a probability outside (0, 1) |
 
 The enum is `#[non_exhaustive]`, so match with a `_` arm.
 
@@ -77,20 +77,38 @@ more often than they say.
 
 ## Outliers
 
-Filters do not reject outliers for you. `update` commits the posterior before it returns the
-report, so to gate a measurement, update a copy and keep it only if the NIS is plausible:
+A filter believes every measurement you give it. To reject the implausible ones, put a `Gate`
+(unreleased: on `main`, not in 0.3.0) between the sensor and the filter, one per sensor:
 
 ```rust
 --8<-- "estimate/tests/filters_guide.rs:gate"
 ```
 
-For a consistent filter the NIS follows a $\chi^2$ distribution with as many degrees of freedom as
-the measurement has dimensions, and `chi_squared_quantile` gives the threshold for any share of good
-measurements to let through. Compute it once: it is a search over a series, not for every step.
-Be careful with a gate while the filter is still converging: one that is overconfident rejects the
-good readings that would correct it. The [attitude example](../examples/attitude.md) shows both
-sides. A particle filter can instead use a [heavy-tailed
-likelihood](models.md#when-the-noise-is-not-gaussian).
+The gate compares the NIS with the $\chi^2$ quantile for the measurement's dimension. It never looks
+at the state, so it works with any filter that reports a NIS (KF, EKF, UKF, EnKF) and any manifold.
+You choose the probability: a higher one loses fewer good readings and lets larger outliers in.
+
+**Choose a recovery.** A gate cannot tell a bad reading from a bad filter. A filter that is wrong and
+sure of itself rejects the readings that would correct it, and without recovery it may do so forever:
+
+| `GateRecovery` | On a rejection | Use it when |
+| --- | --- | --- |
+| `none()` | nothing changes | something else corrects the filter, or you reset it yourself |
+| `.with_inflation(factor)?` | the covariance grows, only in the directions the sensor observes | the usual choice; larger factors recover sooner and let outliers in sooner |
+| `.with_forced_update(n)?` | the `n`-th failure in a row is applied | you need a bound on how long a sensor is ignored |
+
+With recovery, a sensor that fails and stays wrong **is believed in the end**: from the NIS alone, that
+looks the same as a filter that is wrong. If that is worse than losing the sensor, use `none()` and
+watch `consecutive_rejections()`. Take care too while a filter is still converging, when it is often
+overconfident. The [attitude example](../examples/attitude.md) shows a gate that works and one that
+locks the filter out.
+
+Inside `Rollback` or `DelayedHorizon`, keep the filter and its gates in one struct and wrap that, so a
+replay restores the count of rejections too. Return `Ok(())` from `Models::update` on a rejection, or
+the replay stops there.
+
+A particle filter has no NIS; use a [heavy-tailed
+likelihood](models.md#when-the-noise-is-not-gaussian) instead.
 
 ## Time
 
