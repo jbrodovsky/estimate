@@ -110,6 +110,35 @@ the replay stops there.
 A particle filter has no NIS; use a [heavy-tailed
 likelihood](models.md#when-the-noise-is-not-gaussian) instead.
 
+## Is the filter healthy?
+
+A filter can be wrong without ever returning an error. The `health` module (unreleased: on `main`, not
+in 0.3.0) has a check for each way that shows. They only report; what to do is up to you.
+
+| Finding | From | Usual causes |
+| --- | --- | --- |
+| overconfident | `NisMonitor`: the average NIS over the last `W` updates is above its bounds | noise set too small, an unmodelled bias or motion, a failing sensor, a diverged estimate |
+| underconfident | `NisMonitor`: the average is below its bounds | noise set too large, or readings that were smoothed or repeated |
+| measurements persistently rejected | `Gate::consecutive_rejections` | a failed sensor, or a diverged filter: look at the other sensors |
+| too uncertain | `UncertaintyLimits`: a standard deviation is above your limit for that component | nothing observes that direction any more |
+| weights degenerate | `ParticleReport::effective_fraction` stays low | too few particles, too little process noise, or a very precise sensor |
+| filter failing | `FailureCounter`: errors in a row from `predict` or `update` | bad input or a broken model; the belief is stale |
+
+Use one `NisMonitor` per sensor, and give it the report of every reading, rejected ones included.
+Here, the level of a tank that has sprung a leak the model does not know about:
+
+```rust
+--8<-- "estimate/tests/filters_guide.rs:health"
+```
+
+Until its window is full a monitor is `Undecided`, which is not the same as healthy. The probability is
+the chance that a consistent filter passes one look at a full window. A monitor read after every update
+looks many times, so expect an occasional false alarm, and slightly more behind a tight gate. The
+checks count updates, not seconds: noticing that a sensor has gone silent takes your own clock.
+
+An overconfident filter can pass `UncertaintyLimits` and be far off, so use both checks. Inside
+`Rollback`, keep the monitors in the struct with the filter and its gates.
+
 ## Time
 
 The filter math is discrete-time; time enters only through a model's `Input`. Delayed and

@@ -591,10 +591,9 @@ impl<T: RealField, M: DimName> Gate<T, M> {
 mod tests {
     use nalgebra::allocator::Allocator;
     use nalgebra::{
-        DefaultAllocator, DimName, Matrix1, Matrix1x2, Matrix1x3, Matrix2, Matrix2x1, Matrix3, OVector, RealField,
-        SMatrix, U1, U2, U3, Vector1, Vector2, Vector3,
+        DefaultAllocator, Matrix1, Matrix1x2, Matrix1x3, Matrix2, Matrix2x1, Matrix3, RealField, SMatrix, U1, U2, U3,
+        Vector1, Vector2, Vector3,
     };
-    use rand_core::Rng;
     use rand_pcg::Pcg64Mcg;
 
     use super::{Gate, GateOutcome, GateRecovery};
@@ -603,82 +602,12 @@ mod tests {
     use crate::ensemble::{Analysis, EnsembleKalmanFilter};
     use crate::filter::{Estimate, Filter, InflateObserved, Predict, Update};
     use crate::gaussian::{Ekf, GaussianReport, Kf, Ukf};
+    use crate::manifold::Manifold;
     use crate::manifold::so2::So2;
-    use crate::manifold::so3::{Right, So3};
-    use crate::manifold::{Manifold, Tangent};
     use crate::model::{
-        GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearizeMeasurement, LinearizeProcess,
-        MeasurementModel, ProcessModel, StateMatrix, standard_normal,
+        GaussianMeasurement, LinearMeasurement, LinearizeMeasurement, MeasurementModel, standard_normal,
     };
-
-    type Attitude<T> = So3<T, Right>;
-
-    /// x ⊞ w with w ~ N(0, variance · I), on any manifold.
-    fn perturb<T, X, R>(state: &X, variance: &T, rng: &mut R) -> X
-    where
-        T: RealField,
-        X: Manifold<Scalar = T>,
-        R: Rng,
-        DefaultAllocator: Allocator<X::Dim>,
-    {
-        let deviation = variance.clone().sqrt();
-        let noise: Tangent<X> = OVector::<T, X::Dim>::from_fn(|_, _| standard_normal::<T, R>(rng) * deviation.clone());
-        state.boxplus(&noise)
-    }
-
-    /// A random walk with this variance per step, on any manifold.
-    struct Drift<T>(T);
-
-    impl<T: RealField, X: Manifold<Scalar = T>> ProcessModel<X> for Drift<T>
-    where
-        DefaultAllocator: Allocator<X::Dim>,
-    {
-        type Input = ();
-    }
-
-    impl<T: RealField, X: Manifold<Scalar = T>> GaussianProcess<X> for Drift<T>
-    where
-        DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
-    {
-        fn transition(&self, state: &X, _input: &()) -> X {
-            state.clone()
-        }
-        fn process_noise(&self, _state: &X, _input: &()) -> StateMatrix<X> {
-            StateMatrix::<X>::identity() * self.0.clone()
-        }
-    }
-
-    impl<T: RealField, X: Manifold<Scalar = T>> LinearizeProcess<X> for Drift<T> where
-        DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>
-    {
-    }
-
-    /// Observes the whole state with this variance: a measurement on the state's own manifold.
-    struct Whole<T>(T);
-
-    impl<T: RealField, X: Manifold<Scalar = T>> MeasurementModel<X> for Whole<T>
-    where
-        DefaultAllocator: Allocator<X::Dim>,
-    {
-        type Z = X;
-    }
-
-    impl<T: RealField, X: Manifold<Scalar = T>> GaussianMeasurement<X> for Whole<T>
-    where
-        DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
-    {
-        fn observe(&self, state: &X) -> X {
-            state.clone()
-        }
-        fn measurement_noise(&self, _state: &X) -> StateMatrix<X> {
-            StateMatrix::<X>::identity() * self.0.clone()
-        }
-    }
-
-    impl<T: RealField, X: Manifold<Scalar = T>> LinearizeMeasurement<X> for Whole<T> where
-        DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>
-    {
-    }
+    use crate::test_models::{Attitude, Drift, Pose, Whole, covariance, perturb, scalar};
 
     /// The direction of a fixed vector, in body axes: it says nothing about turns around it.
     struct Direction;
@@ -699,40 +628,6 @@ mod tests {
     }
 
     impl LinearizeMeasurement<Attitude<f64>> for Direction {}
-
-    /// A composite manifold: a heading and a position in the plane.
-    #[derive(Clone, Debug, PartialEq)]
-    struct Pose<T: RealField> {
-        heading: So2<T>,
-        position: Vector2<T>,
-    }
-
-    impl<T: RealField> Manifold for Pose<T> {
-        type Scalar = T;
-        type Dim = U3;
-        fn boxplus(&self, delta: &Vector3<T>) -> Self {
-            Self {
-                heading: self.heading.boxplus(&Vector1::new(delta.x.clone())),
-                position: self.position.boxplus(&Vector2::new(delta.y.clone(), delta.z.clone())),
-            }
-        }
-        fn boxminus(&self, base: &Self) -> Vector3<T> {
-            let turn = self.heading.boxminus(&base.heading);
-            let shift = self.position.boxminus(&base.position);
-            Vector3::new(turn.x.clone(), shift.x.clone(), shift.y.clone())
-        }
-    }
-
-    fn scalar<T: RealField>(value: f64) -> T {
-        nalgebra::convert(value)
-    }
-
-    fn covariance<T: RealField, N: DimName>(variance: f64) -> Dense<T, N>
-    where
-        DefaultAllocator: Allocator<N, N>,
-    {
-        Dense::new(nalgebra::OMatrix::<T, N, N>::identity() * scalar::<T>(variance)).unwrap()
-    }
 
     /// Runs a filter on data from its own model, and returns the fraction the gate rejected.
     ///
