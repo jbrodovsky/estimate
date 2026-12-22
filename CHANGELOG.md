@@ -14,7 +14,7 @@ minor version bump (0.x) may contain breaking changes.
   the crate's accent colour, in a look shared with its companion crates.
 - User guide: Getting started runs as pasted, prints the uncertainty, and gives `no_std` dependency
   lines that build (#92, #93). The filter pages' code is complete, compiled and tested (#96). The
-  Filter interface page explains how to gate outliers, which no filter does by itself (#94), and
+  Filter interface page explains how to gate outliers (#94, #106), and
   lists every `FilterError`. Unreleased API is marked (#95).
 - `estimate-examples/battery-monitor`: the battery example as firmware to deploy, on a
   Nucleo-F446RE with an INA226 sensor and Embassy. It reports once a second, carries on when the
@@ -29,11 +29,17 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `gate`: `Gate` rejects a measurement whose NIS is too large, for any filter that reports one, and
+  `GateRecovery` brings back a filter that has started to reject good readings, by covariance
+  inflation, a forced update or both (#106). `GateOutcome` keeps a rejected measurement's report.
+  Works inside `Rollback` and `DelayedHorizon`.
+- `filter::InflateObserved`: grows a filter's uncertainty only in the directions a measurement
+  observes. The KF/EKF, UKF and EnKF implement it.
 - `consistency`: the statistics that say whether a filter's errors match the uncertainty it reports
   (#105). `nees` and `projected_nees` for any manifold state, `chi_squared_quantile` and
   `chi_squared_bounds` in `f32` or `f64`, and `RunningMean`. All `no_std` and allocation-free.
-- `FilterError::InvalidArgument`, for a probability outside $(0, 1)$, or zero samples or degrees of
-  freedom.
+- `FilterError::InvalidArgument`, for a probability outside $(0, 1)$, zero samples or degrees of
+  freedom, or a recovery that is not valid.
 - User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,
   histogram, EnKF, RBPF, delayed measurements), each opening with the model, assumptions and
   predict/update equations before the implementation, and a guide to choosing a filter.

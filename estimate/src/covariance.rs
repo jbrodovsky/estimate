@@ -47,6 +47,7 @@ use nalgebra::allocator::Allocator;
 use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 use crate::FilterError;
+use crate::model::cholesky_with_null_pivots;
 
 /// A covariance representation: how a Gaussian filter stores and updates $P$.
 ///
@@ -780,6 +781,110 @@ where
         self.covariance = symmetrize(&updated);
         Ok(())
     }
+}
+
+/// The directions a measurement observes, from the covariance $M$ of its prediction.
+///
+/// $M$ may be singular, so its inverse is replaced by a whitening $W$ with $W^\top W = M^{+}$ on the
+/// range of $M$. The components are first scaled to unit variance, so that which directions count
+/// as unobserved does not depend on the measurement's units.
+pub(crate) struct ObservedDirections<T: RealField, M: DimName>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M>,
+{
+    deviations: OVector<T, M>,
+    /// The factor of the correlation matrix, with one on the diagonal of an unobserved direction.
+    factor: OMatrix<T, M, M>,
+}
+
+impl<T: RealField, M: DimName> ObservedDirections<T, M>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M>,
+{
+    /// Factors $M$. The only failure is a NaN or infinite entry.
+    pub(crate) fn new(predicted_covariance: &OMatrix<T, M, M>) -> Result<Self, FilterError> {
+        let deviations = predicted_covariance.diagonal().map(|variance| {
+            if variance > T::zero() {
+                variance.sqrt()
+            } else {
+                T::one()
+            }
+        });
+        let mut correlation = predicted_covariance.clone();
+        divide_rows(&mut correlation, &deviations);
+        correlation = correlation.transpose();
+        divide_rows(&mut correlation, &deviations);
+        // A singular M carries rounding error that is large next to its smallest pivots, more so
+        // when it comes from differences of sigma points, and can push one below zero. Such a
+        // direction is a combination of the others, so there is nothing to grow along it.
+        let mut factor = cholesky_with_null_pivots(&correlation, &T::default_epsilon().sqrt(), None)?;
+        for column in 0..M::DIM {
+            if let Some(pivot) = factor.get_mut((column, column))
+                && pivot.is_zero()
+            {
+                *pivot = T::one();
+            }
+        }
+        Ok(Self { deviations, factor })
+    }
+
+    /// $W A$, for an $A$ whose columns lie in the range of $M$.
+    pub(crate) fn whiten<K: DimName>(&self, mut columns: OMatrix<T, M, K>) -> Result<OMatrix<T, M, K>, FilterError>
+    where
+        DefaultAllocator: Allocator<M, K>,
+    {
+        divide_rows(&mut columns, &self.deviations);
+        if !self.factor.solve_lower_triangular_mut(&mut columns) {
+            return Err(FilterError::NotPositiveDefinite);
+        }
+        all_finite(columns)
+    }
+}
+
+/// Divides each row by its entry of `divisors`.
+fn divide_rows<T: RealField, M: DimName, K: DimName>(matrix: &mut OMatrix<T, M, K>, divisors: &OVector<T, M>)
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, K>,
+{
+    for mut column in matrix.column_iter_mut() {
+        column.component_div_assign(divisors);
+    }
+}
+
+/// An inflation factor must be finite and at least one.
+pub(crate) fn check_inflation<T: RealField>(factor: &T) -> Result<(), FilterError> {
+    if factor.is_finite() && *factor >= T::one() {
+        Ok(())
+    } else {
+        Err(FilterError::InvalidArgument)
+    }
+}
+
+/// Grows a covariance in the directions a measurement observes.
+///
+/// ```math
+/// P \leftarrow P + (\alpha - 1)\, G M^{+} G^\top
+/// ```
+///
+/// `cross_covariance` is $G^\top$, $m \times n$, and `predicted_covariance` is $M$, without the
+/// measurement noise. On error $P$ is unchanged.
+pub(crate) fn inflate_covariance<T, N, M, C>(
+    covariance: &mut C,
+    cross_covariance: OMatrix<T, M, N>,
+    predicted_covariance: &OMatrix<T, M, M>,
+    factor: T,
+) -> Result<(), FilterError>
+where
+    T: RealField,
+    N: DimName,
+    M: DimName,
+    C: Covariance<T, N>,
+    DefaultAllocator: Allocator<N, N> + Allocator<M> + Allocator<M, M> + Allocator<M, N>,
+{
+    check_inflation(&factor)?;
+    let whitened = ObservedDirections::new(predicted_covariance)?.whiten(cross_covariance)?;
+    let increase = whitened.tr_mul(&whitened) * (factor - T::one());
+    covariance.propagate(&OMatrix::<T, N, N>::identity(), &increase)
 }
 
 /// Passes a matrix through if every entry is finite.

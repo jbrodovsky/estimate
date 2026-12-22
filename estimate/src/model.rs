@@ -1348,6 +1348,31 @@ pub(crate) fn semidefinite_cholesky<T: RealField, N: DimName>(
 where
     DefaultAllocator: Allocator<N, N>,
 {
+    let largest = (0..N::DIM)
+        .filter_map(|index| matrix.get((index, index)))
+        .fold(T::zero(), |largest, entry| largest.max(entry.clone().abs()));
+    // 16 n ε max|Aᵢᵢ|: a few ulps of rounding per term of the pivot's sum.
+    let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
+    let tolerance = (0..N::DIM).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
+    cholesky_with_null_pivots(matrix, &tolerance, Some(&-tolerance.clone()))
+}
+
+/// The lower-triangular factor of a symmetric matrix, with a zero column for each pivot that is at
+/// most `null_below`.
+///
+/// # Errors
+///
+/// [`FilterError::NotPositiveDefinite`] for a pivot below `indefinite_below`; with `None` a
+/// negative pivot counts as null, for a matrix that is singular and carries rounding error.
+/// [`FilterError::NonFinite`] for a NaN or infinite entry.
+pub(crate) fn cholesky_with_null_pivots<T: RealField, N: DimName>(
+    matrix: &OMatrix<T, N, N>,
+    null_below: &T,
+    indefinite_below: Option<&T>,
+) -> Result<OMatrix<T, N, N>, FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
     check_finite(matrix.iter())?;
     let dim = N::DIM;
     // Every index below is in 0..n, so the error is never returned; it stands in for a panic.
@@ -1360,13 +1385,6 @@ where
                 found: row.max(column),
             })
     };
-    let mut largest = T::zero();
-    for index in 0..dim {
-        largest = largest.max(entry(matrix, index, index)?.abs());
-    }
-    // 16 n ε max|Aᵢᵢ|: a few ulps of rounding per term of the pivot's sum.
-    let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
-    let tolerance = (0..dim).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
     let mut factor = OMatrix::<T, N, N>::zeros();
     for column in 0..dim {
         let mut pivot = entry(matrix, column, column)?;
@@ -1374,10 +1392,10 @@ where
             let value = entry(&factor, column, inner)?;
             pivot -= value.clone() * value;
         }
-        if pivot < -tolerance.clone() {
+        if indefinite_below.is_some_and(|bound| pivot < *bound) {
             return Err(FilterError::NotPositiveDefinite);
         }
-        if pivot <= tolerance {
+        if pivot <= *null_below {
             continue;
         }
         let root = pivot.sqrt();

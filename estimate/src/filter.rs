@@ -16,6 +16,8 @@
 //!   [`UpdateReport`]
 //! - [`UpdateReport`] — exposes $\log p(z_k \mid z_{1:k-1})$, the one diagnostic every filter
 //!   family can compute
+//! - [`InflateObserved<H>`](InflateObserved) — growing the uncertainty in what `H` observes, for a
+//!   filter that has stopped listening to its measurements
 //! - [`Estimate`] — a point estimate $\hat x_k$ from any belief
 //!
 //! Both steps are generic over the model and dispatch statically. A filter's requirements live on
@@ -428,6 +430,89 @@ pub trait Update<H: MeasurementModel<Self::State>>: Filter {
     /// # Ok::<(), FilterError>(())
     /// ```
     fn update(&mut self, model: &H, measurement: &H::Z) -> Result<Self::Report, FilterError>;
+}
+
+/// Growing the uncertainty in the directions a measurement observes.
+///
+/// ```math
+/// P \leftarrow P + (\alpha - 1)\, G M^{+} G^\top, \qquad
+/// G = P_{xz}, \qquad M = S - R
+/// ```
+///
+/// $G$ is the covariance of the state with the predicted measurement, and $M$ the part of the
+/// innovation covariance that comes from the state. For the Kalman filter $G = P H^\top$ and
+/// $M = H P H^\top$. $M^{+}$ is a pseudo-inverse, because $M$ is singular when the measurement has
+/// more components than the state can move, such as the three components of a direction.
+///
+/// The predicted measurement variance grows by exactly $\alpha$, and the uncertainty that would
+/// remain if the measured quantity were known exactly does not change. Scaling all of $P$ instead
+/// would also make the filter less sure of what this measurement says nothing about.
+///
+/// A [`Gate`](crate::gate::Gate) uses this to recover from a wrong rejection. Every filter whose
+/// update reports a NIS implements it.
+///
+/// # Contract
+///
+/// On `Err`, the belief is unchanged.
+///
+/// # Examples
+///
+/// A sensor of the first of two uncorrelated states leaves the second alone:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::filter::{Filter, InflateObserved};
+/// use estimate::gaussian::Kf;
+/// use estimate::model::LinearMeasurement;
+/// use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Vector2};
+///
+/// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.25))?;
+/// let mut filter = Kf::new(Vector2::zeros(), Dense::new(Matrix2::identity())?)?;
+/// filter.inflate_observed(&sensor, 4.0)?;
+/// assert_eq!(filter.belief().covariance().dense(), Matrix2::new(4.0, 0.0, 0.0, 1.0));
+/// # Ok::<(), FilterError>(())
+/// ```
+pub trait InflateObserved<H: MeasurementModel<Self::State>>: Update<H> {
+    /// Grows the uncertainty in what a measurement observes, without a measurement.
+    ///
+    /// # Arguments
+    ///
+    /// * `model` - The measurement model whose directions grow.
+    /// * `factor` - The factor $\alpha \ge 1$ on the predicted measurement variance.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the belief is the wider one. Its mean is the same.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::InvalidArgument`] if the factor is below one or not finite, and otherwise
+    /// what the filter's `update` returns when it cannot predict the measurement. The belief is
+    /// then unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::filter::{Filter, InflateObserved};
+    /// use estimate::gaussian::Kf;
+    /// use estimate::model::LinearMeasurement;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let sensor = LinearMeasurement::new(Matrix1::new(2.0), Matrix1::new(1.0))?;
+    /// let mut filter = Kf::new(Vector1::new(5.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// filter.inflate_observed(&sensor, 3.0)?;
+    /// assert_eq!(filter.belief().covariance().dense(), Matrix1::new(3.0));
+    /// assert_eq!(filter.belief().mean(), &Vector1::new(5.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn inflate_observed(
+        &mut self,
+        model: &H,
+        factor: <Self::Report as UpdateReport>::Scalar,
+    ) -> Result<(), FilterError>;
 }
 
 /// What every filter reports after an update: the measurement log-likelihood.

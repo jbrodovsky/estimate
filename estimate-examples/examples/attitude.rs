@@ -26,9 +26,9 @@
 //! | Item | Role |
 //! |---|---|
 //! | `body_rate`, `in_burst` | the true motion and the unmodeled acceleration bursts |
-//! | `Models` | the gyroscope, the two vector sensors and the accelerometer gate, built once |
+//! | `Models` | the gyroscope and the two vector sensors, built once |
 //! | `at_prior` | a filter at the prior, on either side |
-//! | `gated_update` | an update that is kept only if its NIS passes the gate |
+//! | `accelerometer_gate` | the gate that rejects an accelerometer update whose NIS is too large |
 //! | `Ahrs` | one filter and its metrics: `Ahrs::step` is the predict/update recursion for one epoch, `Ahrs::score` compares the result with the truth |
 //! | `Experiment` | the three filters and the simulator: `Experiment::sense` simulates one epoch's readings, `Experiment::fly` is one Monte Carlo run |
 //! | `main`, `report` | runs every flight, prints the results, draws the figures and checks them |
@@ -48,9 +48,10 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use estimate::FilterError;
-use estimate::consistency::{chi_squared_bounds, chi_squared_quantile};
+use estimate::consistency::chi_squared_bounds;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
+use estimate::gate::{Gate, GateOutcome, GateRecovery};
 use estimate::gaussian::{Ekf, GaussianReport};
 use estimate::manifold::Manifold;
 use estimate::manifold::so3::{Left, Perturbation, Right, So3};
@@ -169,13 +170,11 @@ struct Models {
     accelerometer: VectorSensor,
     /// The magnetometer, measuring $\mathbf{m}_0$.
     magnetometer: VectorSensor,
-    /// The accelerometer gate: the NIS above which an update is rejected.
-    gate: f64,
 }
 
 impl Models {
     /// The scenario's models.
-    fn new() -> Result<Self, FilterError> {
+    fn new() -> Self {
         // --8<-- [start:models]
         // The process model. Its parameters are the gyro's sample period and noise density; the
         // gyro's readings arrive later, as the input to each `predict`.
@@ -196,36 +195,21 @@ impl Models {
             deviation: MAGNETOMETER_DEVIATION,
         };
         // --8<-- [end:models]
-        Ok(Self {
+        Self {
             gyroscope,
             accelerometer,
             magnetometer,
-            gate: chi_squared_quantile(GATE_PROBABILITY, STATE_DIMENSION)?,
-        })
+        }
     }
 }
 
 // --8<-- [start:gate]
-/// Updates `filter` with `reading` only if the NIS is under `gate`.
+/// The accelerometer gate: it rejects a reading that is not gravity alone.
 ///
-/// `update` commits the posterior before it returns the report, so the update runs on a copy,
-/// which replaces the filter only if it passes.
-fn gated_update<P: Perturbation>(
-    filter: &mut Ekf<So3<f64, P>>,
-    sensor: &VectorSensor,
-    reading: &Vector3<f64>,
-    gate: f64,
-) -> Result<Option<GaussianReport<f64, U3>>, FilterError>
-where
-    VectorSensor: LinearizeMeasurement<So3<f64, P>, Z = Vector3<f64>>,
-{
-    let mut candidate = filter.clone();
-    let report = candidate.update(sensor, reading)?;
-    if report.nis() > gate {
-        return Ok(None);
-    }
-    *filter = candidate;
-    Ok(Some(report))
+/// It has no recovery. The bursts are short, and the magnetometer and the gyro carry the attitude
+/// through them, so there is no need to let a burst in to get back.
+fn accelerometer_gate() -> Result<Gate<f64, U3>, FilterError> {
+    Gate::new(GATE_PROBABILITY, GateRecovery::none())
 }
 // --8<-- [end:gate]
 
@@ -247,6 +231,8 @@ type Reports = (Option<GaussianReport<f64, U3>>, Option<GaussianReport<f64, U3>>
 struct Ahrs<P: Perturbation> {
     /// The filter.
     filter: Ekf<So3<f64, P>>,
+    /// The accelerometer's gate.
+    gate: Gate<f64, U3>,
     /// The magnetometer is used until this time, in seconds.
     magnetometer_until: f64,
     /// NEES.
@@ -291,6 +277,7 @@ where
     fn new(prior: &Matrix3<f64>, magnetometer_until: f64, options: &Options) -> Result<Self, FilterError> {
         Ok(Self {
             filter: at_prior(prior)?,
+            gate: accelerometer_gate()?,
             magnetometer_until,
             estimate: MonteCarlo::new(options.runs, options.steps),
             accelerometer: MonteCarlo::new(options.runs, options.steps),
@@ -307,6 +294,7 @@ where
     /// Restarts the filter at the prior for the next run. The metrics carry on.
     fn reset(&mut self, prior: &Matrix3<f64>) -> Result<(), FilterError> {
         self.filter = at_prior(prior)?;
+        self.gate.reset();
         self.previous_error = None;
         Ok(())
     }
@@ -314,22 +302,22 @@ where
     // --8<-- [start:epoch]
     /// One epoch of the estimation loop: ten gyro predictions, then the two vector updates.
     fn step(&mut self, readings: &Readings, models: &Models) -> Result<Reports, FilterError> {
-        // Until the gate is armed, every accelerometer update is accepted.
-        let gate = if readings.time >= GATE_ARMED_AFTER {
-            models.gate
-        } else {
-            f64::INFINITY
-        };
         let use_magnetometer = readings.time < self.magnetometer_until;
-        let filter = &mut self.filter;
+        let (filter, gate) = (&mut self.filter, &mut self.gate);
         self.estimate.time(|| {
             // Predict: once per gyro sample. The reading is the process model's input, so the
             // gyro never appears as a measurement.
             for rate in &readings.rates {
                 filter.predict(&models.gyroscope, rate)?;
             }
-            // Update on gravity, unless the NIS says the reading is not gravity alone.
-            let accelerometer = gated_update(filter, &models.accelerometer, &readings.acceleration, gate)?;
+            // Update on gravity. Once the gate is armed, it rejects a reading whose NIS says it is
+            // not gravity alone.
+            let outcome = if readings.time >= GATE_ARMED_AFTER {
+                gate.update(filter, &models.accelerometer, &readings.acceleration)?
+            } else {
+                GateOutcome::Accepted(filter.update(&models.accelerometer, &readings.acceleration)?)
+            };
+            let accelerometer = outcome.is_applied().then(|| outcome.into_report());
             // Update on the field direction: the same model type, another reference vector.
             let magnetometer = if use_magnetometer {
                 Some(filter.update(&models.magnetometer, &readings.field)?)
@@ -557,7 +545,7 @@ impl Experiment {
         let axis_deviation = INITIAL_ERROR_DEGREES.to_radians() / f64::from(STATE_DIMENSION).sqrt();
         let prior = Matrix3::identity() * axis_deviation.powi(2);
         Ok(Self {
-            models: Models::new()?,
+            models: Models::new(),
             prior,
             steps: options.steps,
             simulator: Simulator::new(options.seed),

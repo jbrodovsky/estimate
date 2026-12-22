@@ -75,6 +75,10 @@ pub enum FilterError {
     /// mass is zero.
     Degenerate,
     /// The measurement failed the validation gate and was rejected.
+    ///
+    /// For a caller's own [`Models`](crate::fusion::Models) or filter. A [`Gate`](crate::gate::Gate)
+    /// does not return it: it reports a rejection as a value,
+    /// [`GateOutcome::Rejected`](crate::gate::GateOutcome::Rejected), which keeps the statistic.
     Gated,
     /// An index or a buffer length does not match the expected size.
     ///
@@ -112,7 +116,8 @@ pub enum FilterError {
     /// An argument is outside the values the function is defined for.
     ///
     /// Raised by [`consistency`](crate::consistency) for a probability outside $(0, 1)$, or zero
-    /// samples or degrees of freedom. The fault is in the call, not in the filter.
+    /// samples or degrees of freedom, and by [`gate`](crate::gate) for a bad probability or
+    /// recovery. The fault is in the call, not in the filter.
     InvalidArgument,
 }
 

@@ -20,8 +20,9 @@ This page records the decisions that shape the code.
    since 2026-12-08.
 7. **Domain:** not registered yet. Until it is, the crate's `homepage` is the GitHub Pages site.
 8. **Errors:** one non-generic `FilterError` (`Copy`, `Eq`, `#[non_exhaustive]`, payloads only
-   `usize`), so signatures stay `Result<_, FilterError>`. `Gated` carries no test statistic;
-   callers who need it gate themselves using the `UpdateReport`. New variants (UKF mean not
+   `usize`), so signatures stay `Result<_, FilterError>`. `Gated` carries no test statistic
+   and is for callers' own code: `gate::Gate` reports a rejection as a value, `GateOutcome`, which
+   does carry it (decision 32). New variants (UKF mean not
    converging, measurement older than the rollback horizon) land with the issue that returns them.
 8. **`Manifold` signature:** `boxplus(&self, δ) -> Self` and `boxminus(&self, base) -> Tangent<Self>`,
    with `y.boxminus(&x)` reading y ⊟ x. Both are infallible: a tangent vector's
@@ -258,6 +259,26 @@ This page records the decisions that shape the code.
     arguments return the new `FilterError::InvalidArgument`. Rejected: a `Probability` type, whose
     constructor would need the same error and which would not cover a zero count. Monte Carlo
     bookkeeping, timing and CSV stay in `estimate-examples`.
+32. **Measurement gate (#106):** `gate::Gate<T, M>` is a separate object, one per measurement stream,
+    that updates a clone and keeps it if the NIS is under the $\chi^2_m$ quantile. It reads only the
+    `GaussianReport`, so one implementation serves every filter with a NIS, and a wrong dimension or a
+    particle filter does not compile. The probability and the recovery have no defaults.
+    - **Recovery** is the caller's: covariance inflation, a forced $n$-th failure, both or neither.
+      Inflation is $P \leftarrow P + (\alpha - 1)\, G M^{+} G^\top$, behind the capability
+      `filter::InflateObserved<H>: Update<H>`, which the KF/EKF, UKF and EnKF implement. $G$ and $M$ are
+      recomputed from the model, not from $S - R$, which cancels when $R$ dominates. $M$ is singular for
+      a measurement with redundant components (a direction), hence the pseudo-inverse; it is scaled to
+      unit diagonal first, so units do not decide which directions count as null, and a pivot that
+      rounding makes negative is null, not an error. The increase is applied with
+      `Covariance::propagate`, so the covariance trait did not grow. The KF reads `dense()` to form $G$,
+      an exception to decision 10 on the rare path only. The EnKF moves its members instead,
+      $a_i \leftarrow a_i + (\sqrt{\alpha} - 1)\, G M^{+} \zeta_i$, which gives the same covariance.
+    - **Replay:** the count of failures belongs to the snapshot, so the caller wraps one struct with the
+      filter and its gates in `Rollback`. A rejection is `Ok(())` from `Models::update`, so a replay
+      carries on past it and no late measurement is lost. `fusion` needed no change; an `Err`, `Gated`
+      included, still fails the late measurement.
+    - Rejected: a threshold inside each filter (one cannot suit every sensor), and a wrapper that is
+      itself a `Filter` (it would tie one gate to one filter and hide the outcome).
 
 ## Constraints
 

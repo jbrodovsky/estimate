@@ -40,7 +40,8 @@ Both wrappers live in `fusion` and work around any filter.
 
 - **`fusion::Models<F>`** describes how to replay: an `Input` type, a `Measurement` type (usually an
   enum over your sensors), and `predict` / `update` methods that call the inner filter. Replay stays
-  static dispatch.
+  static dispatch. With a [gate](../concepts/filters.md#outliers), make `F` a struct that holds the
+  filter and its gates, and return `Ok(())` when a gate rejects.
 - **Time** is your own type (`PartialOrd + Copy`: integer ticks, `f64` seconds). A late
   measurement must be stamped with a time the filter actually stepped to; the wrapper does not split
   a predict interval.

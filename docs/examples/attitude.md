@@ -147,7 +147,7 @@ How the model above maps onto the crate.
 | $\operatorname{Exp}$ / $\operatorname{Log}$ | `So3::from_rotation_vector` and `rotation_vector`; `boxplus` and `boxminus` apply them on the chosen side |
 | Gyro propagation, $Q$ | `estimate_examples::attitude::Gyroscope`: `ProcessModel` (`Input` = the measured body rate) and `GaussianProcess` once for any `P: Perturbation`, and `LinearizeProcess` once per side with the analytic $F$ |
 | Accelerometer, magnetometer | `estimate_examples::attitude::VectorSensor`, one type with the reference vector as a field: `GaussianMeasurement` with `Z = Vector3<f64>` for any side, and `LinearizeMeasurement` per side with the analytic $H$ |
-| Gating on NIS | `update` commits the posterior before it returns its `GaussianReport`, so the update runs on a clone, which replaces the filter only if `report.nis()` is under the gate |
+| Gating on NIS | `gate::Gate<f64, U3>` (unreleased: on `main`, not in 0.3.0), with `GateRecovery::none()` |
 | Covariance reset | `with_covariance_reset(true)`, on `KalmanFilter` or `UnscentedKalmanFilter` (the latter unreleased: on `main`, not in 0.3.0), applies $P \leftarrow G P G^\top$ after each update |
 | Filter | `gaussian::Ekf<So3<f64, Right>>` and `gaussian::Ekf<So3<f64, Left>>`; for the comparison, `gaussian::Ukf<So3<f64, P>>` on either side |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md) |
@@ -256,9 +256,8 @@ with a different side:
 The accelerometer update is gated. The normalized innovation squared (NIS), $y^\top S^{-1} y$,
 says how surprising a reading is given what the filter expected. For a consistent filter and a
 3-vector reading it follows $\chi^2_3$, so a NIS above the 99.9% quantile marks a reading the
-model does not explain, here a burst of linear acceleration. `update` commits the posterior
-before it returns its report, so the gate runs the update on a clone and keeps it only if it
-passes:
+model does not explain, here a burst of linear acceleration. The library's `Gate` makes that
+comparison and leaves the filter alone when a reading fails:
 
 ```rust
 --8<-- "estimate-examples/examples/attitude.rs:gate"
@@ -456,7 +455,8 @@ Each filter is one line, from the same prior:
 **One loop for two filter types.** Everything else is written once, against a private trait that
 names what the example needs of a filter. Its supertraits are the library's filter traits with
 this example's models filled in: `Filter` with a Gaussian belief on $SO(3)$, `Predict<Gyroscope>`,
-`Update<VectorSensor>` with a Gaussian report, and `Clone` for the gate. The blanket impl gives
+`Update<VectorSensor>` with a Gaussian report, and `InflateObserved<VectorSensor>` and `Clone` for
+the gate. The blanket impl gives
 the trait to every type that meets them, so the EKF and the UKF both have it:
 
 ```rust
@@ -619,7 +619,8 @@ accelerometer update has a NIS far above the gate. In the runs that did not conv
 rejected 99.9% of the accelerometer updates once armed, outside the bursts, against 0.1% to 0.2%
 in the runs that did, about the 0.1% a $\chi^2_3(0.999)$ gate rejects from a consistent filter.
 The magnetometer is not gated, but it cannot see rotation about the field direction, so the error
-that is left stays.
+that is left stays. The gate here has no recovery, so that the lockout can be measured;
+`GateRecovery::with_inflation` is the library's way out of it.
 
 Overconfidence is therefore what decides convergence here, and the UKF with the reset converges
 most often from 70° to 130° because it is the least overconfident. The #25 results above already

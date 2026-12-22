@@ -33,8 +33,8 @@ use nalgebra::allocator::Allocator;
 use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 use crate::FilterError;
-use crate::covariance::{Covariance, Dense, Gain};
-use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
+use crate::covariance::{Covariance, Dense, Gain, inflate_covariance};
+use crate::filter::{Estimate, Filter, InflateObserved, Predict, Update, UpdateReport};
 use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
 use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, central_difference};
 
@@ -593,6 +593,32 @@ where
     }
 }
 
+impl<X, C, H> InflateObserved<H> for KalmanFilter<X, C>
+where
+    X: Manifold,
+    C: Covariance<X::Scalar, X::Dim>,
+    H: GaussianMeasurement<X> + LinearizeMeasurement<X>,
+    DefaultAllocator: Allocator<X::Dim>
+        + Allocator<X::Dim, X::Dim>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, X::Dim>
+        + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
+{
+    /// $G = P H^\top$, $M = H P H^\top$.
+    fn inflate_observed(&mut self, model: &H, factor: X::Scalar) -> Result<(), FilterError> {
+        let observation_jacobian = model.observation_jacobian(&self.belief.mean)?;
+        let cross_covariance = &observation_jacobian * self.belief.covariance.dense();
+        let predicted_covariance = &cross_covariance * observation_jacobian.transpose();
+        inflate_covariance(
+            &mut self.belief.covariance,
+            cross_covariance,
+            &predicted_covariance,
+            factor,
+        )
+    }
+}
+
 /// The scaling of the unscented transform: how far sigma points spread, and their weights.
 ///
 /// ```math
@@ -845,6 +871,31 @@ where
             covariance.ger(weights.other.clone(), &deviation, &deviation, T::one());
         }
         covariance
+    }
+
+    /// $P_{xz} = \sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{Y}_i \boxminus \bar y)^\top$, for
+    /// the sigma points $x \boxplus \pm L_i$ that `root` gave.
+    fn cross_covariance(
+        &self,
+        root: &OMatrix<T, N, N>,
+        mean: &Y,
+        weights: &UnscentedWeights<T>,
+    ) -> OMatrix<T, N, Y::Dim>
+    where
+        DefaultAllocator: Allocator<N, N> + Allocator<N> + Allocator<N, Y::Dim>,
+    {
+        // 𝒳_{±i} ⊟ x = ±Lᵢ and 𝒳₀ ⊟ x = 0.
+        let mut cross_covariance = OMatrix::<T, N, Y::Dim>::zeros();
+        for ((step, plus), minus) in root
+            .column_iter()
+            .zip(self.plus.column_iter())
+            .zip(self.minus.column_iter())
+        {
+            let forward = self.center.boxplus(&plus.into_owned()).boxminus(mean);
+            let backward = self.center.boxplus(&minus.into_owned()).boxminus(mean);
+            cross_covariance.ger(weights.other.clone(), &step, &(forward - backward), T::one());
+        }
+        cross_covariance
     }
 }
 
@@ -1250,24 +1301,7 @@ where
         let measurement_noise = model.measurement_noise(prior);
         let innovation_covariance = image.covariance(&predicted_measurement, &weights) + measurement_noise;
 
-        // P_xz = Σ wᵢᶜ (𝒳ᵢ ⊟ x⁻)(𝒵ᵢ ⊟ ẑ)ᵀ, with 𝒳_{±i} ⊟ x⁻ = ±Lᵢ and 𝒳₀ ⊟ x⁻ = 0.
-        let mut cross_covariance = OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros();
-        for ((step, plus), minus) in root
-            .column_iter()
-            .zip(image.plus.column_iter())
-            .zip(image.minus.column_iter())
-        {
-            let forward = image
-                .center
-                .boxplus(&plus.into_owned())
-                .boxminus(&predicted_measurement);
-            let backward = image
-                .center
-                .boxplus(&minus.into_owned())
-                .boxminus(&predicted_measurement);
-            cross_covariance.ger(weights.other.clone(), &step, &(forward - backward), T::one());
-        }
-
+        let cross_covariance = image.cross_covariance(&root, &predicted_measurement, &weights);
         let gain = Gain::from_cross_covariance(&cross_covariance, innovation_covariance)?;
         let innovation = measurement.boxminus(&predicted_measurement);
         let report = GaussianReport::new(&gain, innovation)?;
@@ -1286,6 +1320,35 @@ where
             covariance,
         };
         Ok(report)
+    }
+}
+
+impl<T, X, C, H> InflateObserved<H> for UnscentedKalmanFilter<X, C>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    H: GaussianMeasurement<X>,
+    DefaultAllocator: Allocator<X::Dim>
+        + Allocator<X::Dim, X::Dim>
+        + Allocator<<H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>
+        + Allocator<<H::Z as Manifold>::Dim, X::Dim>
+        + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
+{
+    /// $G$ and $M$ from the sigma points, as in the update.
+    fn inflate_observed(&mut self, model: &H, factor: T) -> Result<(), FilterError> {
+        let (root, weights) = self.sigma_spread()?;
+        let image = SigmaImage::new(&self.belief.mean, &root, |sigma_point: &X| model.observe(sigma_point))?;
+        let predicted_measurement = image.mean(&weights, &self.mean_options)?;
+        let predicted_covariance = image.covariance(&predicted_measurement, &weights);
+        let cross_covariance = image.cross_covariance(&root, &predicted_measurement, &weights);
+        inflate_covariance(
+            &mut self.belief.covariance,
+            cross_covariance.transpose(),
+            &predicted_covariance,
+            factor,
+        )
     }
 }
 
