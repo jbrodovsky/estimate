@@ -6,10 +6,12 @@
 //! # Examples
 //!
 //! ```
-//! use estimate_examples::harness::chi_squared_bounds;
+//! use estimate_examples::harness::MonteCarlo;
 //!
-//! // 50 runs of a 2-state filter: the average NEES should lie in about [1.48, 2.59].
-//! let (lower, upper) = chi_squared_bounds(50, 2);
+//! // One step of 50 runs of a 2-state filter: the average NEES should lie in about [1.48, 2.59].
+//! let mut metrics = MonteCarlo::new(50, 1);
+//! metrics.record_nis(0, 2.0, 2);
+//! let (lower, upper) = metrics.summary("example").nis.bounds;
 //! assert!(lower < 2.0 && 2.0 < upper);
 //! ```
 
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, nees};
 use estimate::gaussian::GaussianReport;
 use estimate::manifold::{Manifold, Tangent};
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel, StateMatrix};
@@ -507,212 +510,6 @@ impl Simulator {
     }
 }
 
-/// The normalized estimation error squared of one estimate.
-///
-/// ```math
-/// e = x \boxminus \hat x, \qquad \text{NEES} = e^\top P^{-1} e
-/// ```
-///
-/// # Arguments
-///
-/// * `estimate` - The estimate $\hat x$.
-/// * `covariance` - Its covariance $P$, in the tangent space at $\hat x$.
-/// * `truth` - The true state $x$.
-///
-/// # Returns
-///
-/// The NEES, $\chi^2_n$-distributed for a consistent filter.
-///
-/// # Errors
-///
-/// [`FilterError::NotPositiveDefinite`] if $P$ cannot be Cholesky-factored, and
-/// [`FilterError::DimensionMismatch`] if $P$ is not $n \times n$.
-///
-/// # Examples
-///
-/// ```
-/// use estimate::nalgebra::{Matrix2, Vector2};
-/// use estimate_examples::nees;
-///
-/// let value = nees(&Vector2::new(1.0, 0.0), &(Matrix2::identity() * 4.0), &Vector2::zeros())?;
-/// assert_eq!(value, 0.25);
-/// # Ok::<(), estimate::FilterError>(())
-/// ```
-pub fn nees<X>(estimate: &X, covariance: &StateMatrix<X>, truth: &X) -> Result<f64, FilterError>
-where
-    X: Manifold<Scalar = f64>,
-    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
-{
-    // In the tangent space at the estimate, where P lives.
-    let error = truth.boxminus(estimate);
-    let dimension = error.nrows();
-    if covariance.shape() != (dimension, dimension) {
-        return Err(FilterError::DimensionMismatch {
-            expected: dimension,
-            found: covariance.nrows(),
-        });
-    }
-    let factor = Cholesky::new(covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
-    Ok(error.dot(&factor.solve(&error)))
-}
-
-/// Two-sided 95% $\chi^2$ bounds on an average of $N$ samples.
-///
-/// Each sample is $\chi^2$ with `dof` degrees of freedom, so the average is
-/// $\chi^2_{k} / N$ with $k = N \cdot \text{dof}$. The quantiles are exact to about $10^{-9}$, found by
-/// bisection on the regularized lower incomplete gamma function, so the bounds hold for any $k$,
-/// including a single run of a scalar filter:
-///
-/// ```math
-/// P\!\left(\tfrac{k}{2}, \tfrac{\chi^2_k(p)}{2}\right) = p, \qquad p \in \{0.025,\ 0.975\}
-/// ```
-///
-/// # Arguments
-///
-/// * `samples` - The number of samples $N$ averaged (at least 1).
-/// * `dof` - Degrees of freedom of each sample: $n$ for NEES, $m$ for NIS (at least 1).
-///
-/// # Returns
-///
-/// `(lower, upper)` for the average.
-///
-/// # Examples
-///
-/// ```
-/// use estimate_examples::chi_squared_bounds;
-///
-/// // 50 runs of a 2-state filter: the average NEES should lie in about [1.48, 2.59].
-/// let (lower, upper) = chi_squared_bounds(50, 2);
-/// assert!((lower - 1.484).abs() < 0.001 && (upper - 2.591).abs() < 0.001);
-/// // One run, one degree of freedom: chi-squared(1) quantiles 0.00098 and 5.02.
-/// let (lower, upper) = chi_squared_bounds(1, 1);
-/// assert!(lower > 0.0 && (lower - 0.000_982).abs() < 1e-6 && (upper - 5.0239).abs() < 1e-3);
-/// ```
-pub fn chi_squared_bounds(samples: u32, dof: u32) -> (f64, f64) {
-    let runs = f64::from(samples.max(1));
-    let total_dof = runs * f64::from(dof.max(1));
-    (
-        chi_squared_quantile(0.025, total_dof) / runs,
-        chi_squared_quantile(0.975, total_dof) / runs,
-    )
-}
-
-/// The $p$-quantile of $\chi^2_k$: the value a $\chi^2_k$ sample stays below with probability $p$.
-///
-/// Found by bisection on the CDF, exact to about $10^{-9}$:
-///
-/// ```math
-/// P\!\left(\tfrac{k}{2}, \tfrac{\chi^2_k(p)}{2}\right) = p
-/// ```
-///
-/// Use it for one-sided checks, such as the fraction of NEES samples above $\chi^2_n(0.99)$, which
-/// is 1% for a consistent filter.
-///
-/// # Arguments
-///
-/// * `probability` - The probability $p$, in $(0, 1)$.
-/// * `dof` - The degrees of freedom $k$ (positive).
-///
-/// # Returns
-///
-/// $\chi^2_k(p)$.
-///
-/// # Examples
-///
-/// ```
-/// use estimate_examples::chi_squared_quantile;
-///
-/// // 99% of chi-squared(4) samples are below 13.277.
-/// assert!((chi_squared_quantile(0.99, 4.0) - 13.2767).abs() < 1e-3);
-/// ```
-pub fn chi_squared_quantile(probability: f64, dof: f64) -> f64 {
-    let shape = 0.5 * dof;
-    let cdf = |value: f64| regularized_lower_gamma(shape, 0.5 * value);
-    let mut low = 0.0;
-    // The mean plus 40 standard deviations is far beyond any 97.5% quantile.
-    let mut high = 40.0f64.mul_add((2.0 * dof).sqrt(), dof) + 10.0;
-    for _ in 0..200 {
-        let middle = f64::midpoint(low, high);
-        if cdf(middle) < probability {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    f64::midpoint(low, high)
-}
-
-/// $\ln \Gamma(x)$ for $x > 0$ (Lanczos, about 15 digits).
-fn ln_gamma(value: f64) -> f64 {
-    const COEFFICIENTS: [f64; 6] = [
-        76.180_091_729_471_46,
-        -86.505_320_329_416_77,
-        24.014_098_240_830_91,
-        -1.231_739_572_450_155,
-        0.001_208_650_973_866_179,
-        -0.000_005_395_239_384_953,
-    ];
-    let shifted = value + 5.5;
-    let correction = (value + 0.5).mul_add(-shifted.ln(), shifted);
-    let mut denominator = value;
-    let series = COEFFICIENTS.iter().fold(1.000_000_000_190_015, |sum, coefficient| {
-        denominator += 1.0;
-        sum + coefficient / denominator
-    });
-    -correction + (2.506_628_274_631_000_5 * series / value).ln()
-}
-
-/// The regularized lower incomplete gamma function $P(a, x)$: a series below $x = a + 1$, a
-/// continued fraction (modified Lentz) above it.
-fn regularized_lower_gamma(shape: f64, value: f64) -> f64 {
-    const TOLERANCE: f64 = 1e-15;
-    const TINY: f64 = 1e-300;
-    if value <= 0.0 {
-        return 0.0;
-    }
-    let prefactor = (shape.mul_add(value.ln(), -value) - ln_gamma(shape)).exp();
-    if value < shape + 1.0 {
-        let mut term = 1.0 / shape;
-        let mut sum = term;
-        let mut denominator = shape;
-        for _ in 0..1000 {
-            denominator += 1.0;
-            term *= value / denominator;
-            sum += term;
-            if term.abs() < sum.abs() * TOLERANCE {
-                break;
-            }
-        }
-        sum * prefactor
-    } else {
-        let mut offset = value + 1.0 - shape;
-        let mut lentz_c = 1.0 / TINY;
-        let mut lentz_d = 1.0 / offset;
-        let mut fraction = lentz_d;
-        let mut index = 0.0;
-        for _ in 0..1000 {
-            index += 1.0;
-            let numerator = -index * (index - shape);
-            offset += 2.0;
-            lentz_d = numerator.mul_add(lentz_d, offset);
-            if lentz_d.abs() < TINY {
-                lentz_d = TINY;
-            }
-            lentz_c = offset + numerator / lentz_c;
-            if lentz_c.abs() < TINY {
-                lentz_c = TINY;
-            }
-            lentz_d = 1.0 / lentz_d;
-            let step = lentz_d * lentz_c;
-            fraction *= step;
-            if (step - 1.0).abs() < TOLERANCE {
-                break;
-            }
-        }
-        1.0 - prefactor * fraction
-    }
-}
-
 /// One consistency statistic (NEES or NIS) over $N$ runs and $K$ steps.
 ///
 /// # Examples
@@ -742,7 +539,8 @@ pub struct Consistency {
 impl Consistency {
     /// Builds the statistic from per-step sums over runs.
     fn from_sums(sums: &[(f64, u32)], runs: u32, dof: u32) -> Self {
-        let bounds = chi_squared_bounds(runs, dof);
+        // Nothing was recorded if there are no runs or no degrees of freedom, so nothing has bounds.
+        let bounds = chi_squared_bounds(runs, dof, 0.95).unwrap_or((f64::NAN, f64::NAN));
         let (mut total, mut count, mut inside, mut checked) = (0.0, 0.0, 0.0, 0_u32);
         for &(sum, samples) in sums {
             total += sum;
@@ -1341,17 +1139,7 @@ fn output_directory() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonteCarlo, Options, chi_squared_bounds, chi_squared_quantile};
-    use crate::{Simulator, nees};
-
-    /// Bounds against tabulated $\chi^2$ quantiles.
-    #[test]
-    fn chi_squared_bounds_match_tables() {
-        // χ²_100(0.025) = 74.222, χ²_100(0.975) = 129.561.
-        let (lower, upper) = chi_squared_bounds(1, 100);
-        assert!((lower - 74.222).abs() < 0.05, "{lower}");
-        assert!((upper - 129.561).abs() < 0.05, "{upper}");
-    }
+    use super::{MonteCarlo, Options, Simulator};
 
     #[test]
     fn options_parse() {
@@ -1389,26 +1177,6 @@ mod tests {
         assert_eq!(summary.nees.steps_checked, 0);
     }
 
-    /// Quantiles against tabulated values, including small k, where the Wilson–Hilferty
-    /// approximation (used before) gave a negative lower bound.
-    #[test]
-    fn chi_squared_quantiles_match_tables() {
-        for (probability, dof, expected) in [
-            (0.025, 1.0, 0.000_982_069),
-            (0.975, 1.0, 5.023_886),
-            (0.025, 2.0, 0.050_635_6),
-            (0.975, 3.0, 9.348_404),
-            (0.025, 100.0, 74.221_93),
-            (0.975, 100.0, 129.561_2),
-        ] {
-            let quantile = chi_squared_quantile(probability, dof);
-            assert!(
-                (quantile - expected).abs() < 1e-5 * expected.max(1.0),
-                "{probability} {dof}: {quantile}"
-            );
-        }
-    }
-
     /// Semi-definite noise keeps its zero-variance directions noise-free, and positive-definite
     /// noise is used exactly (no jitter).
     #[test]
@@ -1431,17 +1199,5 @@ mod tests {
             .sum::<f64>()
             / 200.0;
         assert!(spread < 1e-15, "{spread}");
-    }
-
-    /// NEES takes the error in the tangent space at the estimate.
-    #[test]
-    fn nees_error_is_based_at_the_estimate() {
-        use estimate::manifold::so2::So2;
-        use nalgebra::Matrix1;
-        let estimate = So2::from_radians(3.0);
-        let truth = So2::from_radians(-3.0);
-        let value = nees(&estimate, &Matrix1::new(1.0), &truth).unwrap();
-        let expected = (2.0 * core::f64::consts::PI - 6.0).powi(2);
-        assert!((value - expected).abs() < 1e-12);
     }
 }

@@ -11,6 +11,7 @@
 //! - [`model`] — what the problem is: capability traits
 //! - [`covariance`] — covariance representations for Gaussian filters
 //! - [`filter`] — how inference is done: belief, predict, update
+//! - [`consistency`] — whether a filter's errors match the uncertainty it reports
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
 //! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
@@ -72,6 +73,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod consistency;
 pub mod covariance;
 pub mod discrete;
 pub mod ensemble;

@@ -90,7 +90,4 @@ pub mod navigation;
 pub mod tracking;
 
 #[cfg(feature = "std")]
-pub use harness::{
-    Consistency, Csv, MonteCarlo, Options, Record, Simulator, Summary, Trajectory, chi_squared_bounds,
-    chi_squared_quantile, nees,
-};
+pub use harness::{Consistency, Csv, MonteCarlo, Options, Record, Simulator, Summary, Trajectory};

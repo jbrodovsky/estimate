@@ -52,10 +52,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use estimate::FilterError;
+use estimate::consistency::chi_squared_bounds;
 use estimate::model::{GaussianProcess, LinearProcess};
 use estimate_examples::battery::{Cell, Estimate, Sample, Sensors, SocEstimator, process};
 use estimate_examples::figure::{Color, Figure};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
+use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix2, U1, U2, Vector1, Vector2};
 
 /// The true initial state of charge.
@@ -466,7 +467,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for run in 0..options.runs {
         drive(run, &models, options.steps, &mut simulator, &mut results)?;
     }
-    report(&results, options.runs);
+    report(&results, options.runs)?;
     if options.figure {
         for path in figures(&results, options.runs)? {
             println!("figure: {}", path.display());
@@ -477,7 +478,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Prints the harness summary, then the settled statistics.
-fn report(results: &Results, runs: u32) {
+fn report(results: &Results, runs: u32) -> Result<(), FilterError> {
     println!("{}", Summary::HEADER);
     let ScoreSet {
         double,
@@ -490,8 +491,8 @@ fn report(results: &Results, runs: u32) {
     }
     println!("after {SETTLED_AFTER} s:");
     for (name, scores) in estimators {
-        let (nees, nees_inside) = settled(&scores.metrics.nees_per_step(), runs, STATE_DIMENSION);
-        let (nis, nis_inside) = settled(&scores.metrics.nis_per_step(), runs, 1);
+        let (nees, nees_inside) = settled(&scores.metrics.nees_per_step(), runs, STATE_DIMENSION)?;
+        let (nis, nis_inside) = settled(&scores.metrics.nis_per_step(), runs, 1)?;
         println!(
             "  {name:<16} NEES {nees:6.3} ({:4.1}% in), NIS {nis:.3} ({:.1}% in), SoC RMSE {:.3}%, largest {:.3}%",
             100.0 * nees_inside,
@@ -514,12 +515,13 @@ fn report(results: &Results, runs: u32) {
         "f32 and f64 SoC estimates differ by at most {:.2e} ({:.2e} after {SETTLED_AFTER} s)",
         results.precision.0, results.precision.1,
     );
+    Ok(())
 }
 
 /// A statistic after the filter settled: the mean of its run averages from `SETTLED_AFTER` on, and
 /// the fraction of those steps inside its 95% bounds for `runs` runs and `dof` degrees of freedom.
-fn settled(per_step: &[f64], runs: u32, dof: u32) -> (f64, f64) {
-    let (lower, upper) = chi_squared_bounds(runs, dof);
+fn settled(per_step: &[f64], runs: u32, dof: u32) -> Result<(f64, f64), FilterError> {
+    let (lower, upper) = chi_squared_bounds(runs, dof, 0.95)?;
     let averages: Vec<f64> = per_step
         .iter()
         .zip(0_u32..)
@@ -532,7 +534,7 @@ fn settled(per_step: &[f64], runs: u32, dof: u32) -> (f64, f64) {
         .filter(|average| (lower..=upper).contains(*average))
         .count();
     let inside = f64::from(u32::try_from(inside).unwrap_or(u32::MAX));
-    (averages.iter().sum::<f64>() / count, inside / count)
+    Ok((averages.iter().sum::<f64>() / count, inside / count))
 }
 
 /// The figures: run 0's SoC against the truth and coulomb counting, its SoC error with the
@@ -578,7 +580,7 @@ fn figures(results: &Results, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>>
             settled_rows().map(|row| (minutes(row), 100.0 * (row.estimate.soc - row.truth.x))),
         )
         .save("battery_error")?;
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let nees = results.scores.double.metrics.nees_per_step();
     let unallowed_nees = results.scores.unallowed.metrics.nees_per_step();
     let nees = Figure::new("time (min)", "log₁₀ NEES, averaged over runs")
@@ -625,19 +627,19 @@ fn record(run_zero: &[Row]) -> Result<PathBuf, Box<dyn Error>> {
 /// Fails if the filter is inconsistent after settling, a run never converges, or single precision
 /// costs more than `PRECISION_TOLERANCE`.
 fn check(results: &Results, runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     for (name, metrics) in [
         ("f64", &results.scores.double.metrics),
         ("f32", &results.scores.single.metrics),
     ] {
-        let (nees, _) = settled(&metrics.nees_per_step(), runs, STATE_DIMENSION);
+        let (nees, _) = settled(&metrics.nees_per_step(), runs, STATE_DIMENSION)?;
         if !(lower..=upper).contains(&nees) {
             return Err(format!(
                 "EKF {name} mean NEES after {SETTLED_AFTER} s {nees:.3} outside [{lower:.3}, {upper:.3}]"
             )
             .into());
         }
-        let (_, nis_inside) = settled(&metrics.nis_per_step(), runs, 1);
+        let (_, nis_inside) = settled(&metrics.nis_per_step(), runs, 1)?;
         if nis_inside < MINIMUM_FRACTION_INSIDE {
             return Err(format!(
                 "EKF {name} NIS after {SETTLED_AFTER} s inside its bounds on {:.1}% of steps, below {:.0}%",

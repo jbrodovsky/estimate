@@ -29,6 +29,11 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `consistency`: the statistics that say whether a filter's errors match the uncertainty it reports
+  (#105). `nees` and `projected_nees` for any manifold state, `chi_squared_quantile` and
+  `chi_squared_bounds` in `f32` or `f64`, and `RunningMean`. All `no_std` and allocation-free.
+- `FilterError::InvalidArgument`, for a probability outside $(0, 1)$, or zero samples or degrees of
+  freedom.
 - User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,
   histogram, EnKF, RBPF, delayed measurements), each opening with the model, assumptions and
   predict/update equations before the implementation, and a guide to choosing a filter.
@@ -102,6 +107,8 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Changed
 
+- `estimate-examples` uses `estimate::consistency`; its own `nees`, `chi_squared_bounds` and
+  `chi_squared_quantile` are gone. The examples' output is unchanged.
 - **Breaking:** the crate is `#![no_std]` unconditionally and has no Cargo features (#102). Float
   math comes from `libm`, or from the platform when another crate in the build enables nalgebra's
   `std`. Migrate: drop `default-features` and `features` from the `estimate` dependency.

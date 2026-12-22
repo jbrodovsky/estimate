@@ -44,15 +44,14 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, chi_squared_quantile, nees};
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport, Ukf};
 use estimate::model::LinearMeasurement;
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::tracking::{ConstantVelocity, Radar, RangeBearing, position_sensor};
-use estimate_examples::{
-    Csv, MonteCarlo, Options, Record, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees,
-};
+use estimate_examples::{Csv, MonteCarlo, Options, Record, Simulator, Summary};
 use nalgebra::{Matrix4, U2, U4, Vector2, Vector4};
 
 /// Seconds between steps, $\Delta t$.
@@ -330,15 +329,15 @@ struct Scores {
 
 impl Scores {
     /// Empty scores for `runs` runs of `steps` steps.
-    fn new(runs: u32, steps: u32) -> Self {
+    fn new(runs: u32, steps: u32) -> Result<Self, FilterError> {
         let (figure_bin_width, figure_bins) = FIGURE_BINS;
-        Self {
+        Ok(Self {
             extended: MonteCarlo::new(runs, steps),
             unscented: MonteCarlo::new(runs, steps),
             range_table: RangeTable::new(RANGE_BINS.to_vec()),
             range_figure: RangeTable::new((1..=figure_bins).map(|bin| figure_bin_width * f64::from(bin)).collect()),
-            threshold: chi_squared_quantile(0.99, f64::from(STATE_DIMENSION)),
-        }
+            threshold: chi_squared_quantile(0.99, STATE_DIMENSION)?,
+        })
     }
 
     /// Scores both posteriors against the truth at one step, and returns the step's record.
@@ -431,7 +430,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let time_steps = vec![TIME_STEP; usize::try_from(options.steps)?];
 
     let mut simulator = Simulator::new(options.seed);
-    let mut scores = Scores::new(options.runs, options.steps);
+    let mut scores = Scores::new(options.runs, options.steps)?;
     let mut run_zero = Vec::new();
     for run in 0..options.runs {
         let steps = track_target(run, &models, &time_steps, &mut simulator, &mut scores)?;
@@ -519,7 +518,7 @@ fn figures(
     range_figure: &RangeTable,
     runs: u32,
 ) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let times: Vec<f64> = run_zero.iter().map(|step| step.time).collect();
     let log_average = |metrics: &MonteCarlo| -> Vec<(f64, f64)> {
         times

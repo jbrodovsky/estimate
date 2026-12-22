@@ -68,6 +68,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, chi_squared_quantile, nees};
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, Gaussian, GaussianReport, Ukf};
@@ -76,7 +77,7 @@ use estimate::manifold::so3::{Left, Perturbation, Right, So3};
 use estimate::model::GaussianProcess;
 use estimate_examples::attitude::{Gyroscope, VectorSensor};
 use estimate_examples::figure::{Color, Corner, Figure};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees};
+use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix3, U3, Vector3};
 
 /// Gyro samples per accelerometer and magnetometer epoch: 100 Hz against 10 Hz.
@@ -300,9 +301,9 @@ impl Models {
     ///
     /// Nothing here says which filter will use them. The EKF and the UKF are handed these same
     /// models, and each calls the capabilities it needs.
-    fn new() -> Self {
+    fn new() -> Result<Self, FilterError> {
         let dip = DIP_DEGREES.to_radians();
-        Self {
+        Ok(Self {
             gyroscope: Gyroscope {
                 time_step: GYRO_STEP,
                 noise_density: GYRO_NOISE_DENSITY,
@@ -315,8 +316,8 @@ impl Models {
                 reference: Vector3::new(0.0, dip.cos(), -dip.sin()),
                 deviation: MAGNETOMETER_DEVIATION,
             },
-            gate: chi_squared_quantile(GATE_PROBABILITY, f64::from(STATE_DIMENSION)),
-        }
+            gate: chi_squared_quantile(GATE_PROBABILITY, STATE_DIMENSION)?,
+        })
     }
 }
 
@@ -568,8 +569,8 @@ impl Metrics {
 
     /// The run-averaged NEES over the epochs whose time lies in `window`: its mean, and the
     /// fraction of those epochs inside the 95% bounds for `runs` runs.
-    fn nees(&self, window: &Range<f64>, runs: u32) -> (f64, f64) {
-        let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    fn nees(&self, window: &Range<f64>, runs: u32) -> Result<(f64, f64), FilterError> {
+        let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95)?;
         let averages: Vec<f64> = self
             .estimate
             .nees_per_step()
@@ -584,7 +585,7 @@ impl Metrics {
             .filter(|average| (lower..=upper).contains(*average))
             .count();
         let inside = f64::from(u32::try_from(inside).unwrap_or(u32::MAX));
-        (averages.iter().sum::<f64>() / count, inside / count)
+        Ok((averages.iter().sum::<f64>() / count, inside / count))
     }
 
     /// The mean wall-clock time per epoch, in microseconds.
@@ -909,14 +910,14 @@ struct SweepCell {
 
 impl SweepCell {
     /// The cell for `metrics`.
-    fn new(metrics: &Metrics, runs: u32) -> Self {
+    fn new(metrics: &Metrics, runs: u32) -> Result<Self, FilterError> {
         let (converged, median_time) = metrics.convergence();
-        Self {
+        Ok(Self {
             converged,
             median_time,
-            early_nees: metrics.nees(&(0.0..SETTLED_AFTER), runs).0,
+            early_nees: metrics.nees(&(0.0..SETTLED_AFTER), runs)?.0,
             settled_nees: metrics.settled().0,
-        }
+        })
     }
 }
 
@@ -949,9 +950,18 @@ fn sweep(
             (false, None),
         )?;
         *mean_failures = mean_failures.saturating_add(bank.mean_failures());
+        let Side {
+            extended,
+            unscented,
+            reset,
+        } = &bank.right;
         rows.push(SweepRow {
             initial_error,
-            cells: bank.right.named().map(|(_, metrics)| SweepCell::new(metrics, runs)),
+            cells: [
+                SweepCell::new(extended, runs)?,
+                SweepCell::new(unscented, runs)?,
+                SweepCell::new(reset, runs)?,
+            ],
             nees_per_step: bank.right.named().map(|(_, metrics)| metrics.estimate.nees_per_step()),
         });
     }
@@ -1050,7 +1060,8 @@ fn rate_sweep(
             let bank = run(&scenario, sizes, models, simulator, (false, None))?;
             *mean_failures = mean_failures.saturating_add(bank.mean_failures());
             let filters = [&bank.right.extended, &bank.right.unscented];
-            *slot = filters.map(|metrics| metrics.nees(&tumble, runs));
+            let [extended, unscented] = filters;
+            *slot = [extended.nees(&tumble, runs)?, unscented.nees(&tumble, runs)?];
             if nutating {
                 nutating_error = filters.map(|metrics| metrics.rms_error(&tumble));
             }
@@ -1068,7 +1079,7 @@ fn rate_sweep(
 
 /// Prints the rate sweep and writes it to `rates.csv`.
 fn print_rates(rows: &[RateRow], runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let (start, duration) = TUMBLE;
     println!(
         "tumble rate sweep, right perturbation, from {RATE_ERROR_DEGREES}°; NEES run-averaged over the tumble ({start} \
@@ -1169,7 +1180,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 600,
         figure: false,
     })?;
-    let models = Models::new();
+    let models = Models::new()?;
     // One random stream for all three experiments, drawn in this order.
     let mut simulator = Simulator::new(options.seed);
     let runs = options.runs;
@@ -1223,7 +1234,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// runs within `CONVERGED_DEGREES` over time, the sweep's converged runs, and the rate sweep's NEES
 /// during the tumble.
 fn figures(stress: &Bank, rows: &[SweepRow], rates: &[RateRow], runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let names = stress.right.named().map(|(name, _)| name);
     let colors = [Color::Orange, Color::Green, Color::Blue];
     let percent = |count: usize| 100.0 * f64::from(u32::try_from(count).unwrap_or(u32::MAX)) / f64::from(runs);
@@ -1335,7 +1346,7 @@ fn check(
 /// Fails if a filter does not converge in every run from 10° or is inconsistent once settled, or if
 /// the UKF with the reset converges in fewer runs than the EKF at any initial error.
 fn check_sweep(rows: &[SweepRow], runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let runs_count = usize::try_from(runs)?;
     if let Some(smallest) = rows.first() {
         for cell in smallest.cells {
@@ -1365,7 +1376,7 @@ fn check_sweep(rows: &[SweepRow], runs: u32) -> Result<(), Box<dyn Error>> {
 /// Fails if a filter's NEES leaves its bounds during a fixed-axis tumble, or if in a nutating tumble
 /// the EKF's NEES never leaves them or the UKF's leaves at a different rate.
 fn check_rates(rates: &[RateRow], runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let inside = |nees: f64| (lower..=upper).contains(&nees);
     for row in rates {
         for (name, (nees, _)) in ["EKF", "UKF"].into_iter().zip(row.fixed) {

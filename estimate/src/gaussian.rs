@@ -56,13 +56,14 @@ use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, L
 ///
 /// ```
 /// use estimate::FilterError;
+/// use estimate::consistency::chi_squared_quantile;
 /// use estimate::covariance::{Covariance, Dense};
 /// use estimate::gaussian::GaussianReport;
 /// use estimate::nalgebra::{Matrix1, Vector1};
 ///
 /// let gain = Dense::new(Matrix1::new(0.5))?.gain(&Matrix1::new(1.0), &Matrix1::new(0.5))?;
 /// let outlier = GaussianReport::new(&gain, Vector1::new(10.0))?;
-/// assert!(outlier.nis() > 6.63);
+/// assert!(outlier.nis() > chi_squared_quantile(0.99, 1)?);
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]

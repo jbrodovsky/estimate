@@ -352,6 +352,35 @@ fn rollback() {
     assert!((rollback_page().unwrap() - 1.1 * 1.1 / 1.6).abs() < 1e-12);
 }
 
+fn consistency_section() -> Result<bool, FilterError> {
+    // --8<-- [start:consistency]
+    use estimate::consistency::{RunningMean, chi_squared_bounds};
+    use estimate::covariance::Dense;
+    use estimate::filter::Update;
+    use estimate::gaussian::Kf;
+    use estimate::model::LinearMeasurement;
+    use nalgebra::{Matrix1, Vector1};
+
+    // The model claims a noise variance of 0.01, but the readings scatter by about 0.5.
+    let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.01))?;
+    let mut filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    let mut average = RunningMean::new();
+    for reading in [0.6, -0.4, 0.5, -0.7, 0.3, 0.1, -0.5, 0.4] {
+        average.update(filter.update(&sensor, &Vector1::new(reading))?.nis())?;
+    }
+
+    // Where the average of this many one-dimensional samples lies 95% of the time.
+    let (_, upper) = chi_squared_bounds(average.count(), 1, 0.95)?;
+    let overconfident = average.mean().is_some_and(|nis| nis > upper);
+    // --8<-- [end:consistency]
+    Ok(overconfident)
+}
+
+#[test]
+fn consistency() {
+    assert!(consistency_section().unwrap());
+}
+
 fn outliers_section() -> Result<(f64, Vec<f64>), FilterError> {
     use estimate::covariance::Dense;
     use estimate::filter::{Filter, Update};
@@ -362,20 +391,21 @@ fn outliers_section() -> Result<(f64, Vec<f64>), FilterError> {
     let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
     let mut filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
     let mut rejected = Vec::new();
-    for reading in [0.4, 50.0, 0.2] {
-        // --8<-- [start:gate]
-        // 99% of good one-dimensional readings have a NIS below this.
-        const GATE: f64 = 6.63;
+    // --8<-- [start:gate]
+    // Once, at setup: 99% of good one-dimensional readings have a NIS below this.
+    let gate = estimate::consistency::chi_squared_quantile(0.99, 1)?;
 
+    // Then for each reading:
+    for reading in [0.4, 50.0, 0.2] {
         let mut candidate = filter.clone();
         let report = candidate.update(&sensor, &Vector1::new(reading))?;
-        if report.nis() <= GATE {
+        if report.nis() <= gate {
             filter = candidate;
         } else {
             rejected.push(reading);
         }
-        // --8<-- [end:gate]
     }
+    // --8<-- [end:gate]
     Ok((filter.belief().mean().x, rejected))
 }
 

@@ -50,6 +50,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
+use estimate::consistency::chi_squared_bounds;
 use estimate::ensemble::{Analysis, EnsembleKalmanFilter};
 use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use estimate::model::GaussianMeasurement;
@@ -59,7 +60,7 @@ use estimate_examples::epidemic::{
     positive_compartments, reproduction_interval, weighted_quantiles,
 };
 use estimate_examples::figure::{Color, Figure};
-use estimate_examples::{Csv, MonteCarlo, Options, Summary, chi_squared_bounds};
+use estimate_examples::{Csv, MonteCarlo, Options, Summary};
 use nalgebra::{Vector1, Vector6};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -759,7 +760,7 @@ fn figures(experiment: &Experiment) -> Result<Vec<PathBuf>, Box<dyn Error>> {
 /// Fails if an ensemble filter's $\mathcal{R}_t$ or forecast intervals cover the truth too rarely,
 /// or its mean NEES over the assimilated days leaves its bounds.
 fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95)?;
     for (name, score) in NAMES.iter().zip(&experiment.filters).take(2) {
         let coverage = score.reproduction_coverage();
         if coverage.is_nan() || coverage < MINIMUM_COVERAGE {

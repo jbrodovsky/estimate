@@ -109,6 +109,11 @@ pub enum FilterError {
     /// Raised by [`DelayedHorizon::measure`](crate::fusion::DelayedHorizon::measure) when all
     /// its measurement slots hold measurements the delayed filter has not reached yet.
     BufferFull,
+    /// An argument is outside the values the function is defined for.
+    ///
+    /// Raised by [`consistency`](crate::consistency) for a probability outside $(0, 1)$, or zero
+    /// samples or degrees of freedom. The fault is in the call, not in the filter.
+    InvalidArgument,
 }
 
 impl core::fmt::Display for FilterError {
@@ -125,6 +130,7 @@ impl core::fmt::Display for FilterError {
             Self::OutsideHorizon => write!(f, "time is older than the stored history"),
             Self::UnalignedTime => write!(f, "time does not match a step the filter took"),
             Self::BufferFull => write!(f, "buffer is full"),
+            Self::InvalidArgument => write!(f, "argument is outside its valid range"),
         }
     }
 }
@@ -146,7 +152,7 @@ mod tests {
     use core::error::Error;
     use std::string::ToString;
 
-    const ALL: [FilterError; 9] = [
+    const ALL: [FilterError; 10] = [
         FilterError::NotPositiveDefinite,
         FilterError::NonFinite,
         FilterError::Degenerate,
@@ -156,6 +162,7 @@ mod tests {
         FilterError::OutsideHorizon,
         FilterError::UnalignedTime,
         FilterError::BufferFull,
+        FilterError::InvalidArgument,
     ];
 
     #[test]
@@ -181,6 +188,10 @@ mod tests {
             "time does not match a step the filter took"
         );
         assert_eq!(FilterError::BufferFull.to_string(), "buffer is full");
+        assert_eq!(
+            FilterError::InvalidArgument.to_string(),
+            "argument is outside its valid range"
+        );
     }
 
     #[test]
