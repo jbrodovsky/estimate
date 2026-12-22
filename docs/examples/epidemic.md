@@ -570,7 +570,7 @@ All four strategies start from the same particles, random number generator inclu
 
 Each day, the oracle gets the day's reports in order of delay. Rollback predicts to the present,
 then takes the day's reports as one batch, each stamped with its onset day. `update_batch`
-(unreleased: on `main`, not in 0.3.0) rolls the filter back to the oldest of those days and
+rolls the filter back to the oldest of those days and
 replays the steps since once, applying each report at its onset day:
 
 ```rust

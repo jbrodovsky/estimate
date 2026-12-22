@@ -151,6 +151,22 @@ after 1.0. The same workflow checks crates.io weekly and opens an issue when suc
 release is out. While nalgebra is itself 0.x, a 1.0 of `estimate` would need a major release for
 every nalgebra update.
 
+## Releasing
+
+The [`Publish`](.github/workflows/publish.yml) workflow uploads `estimate` to crates.io. Nothing is
+published from a desktop.
+
+1. In a pull request, set the new version in `Cargo.toml` and `CITATION.cff`, run `cargo check` so
+   that `Cargo.lock` follows, and move the `## [Unreleased]` entries in `CHANGELOG.md` under
+   `## [x.y.z] - date`. Release `estimate` before any crate that needs the new version, such as `orientate`.
+2. Merge it, and wait for CI on `main`. To check the package first, run the `Publish` workflow by
+   hand from the Actions tab; that never uploads.
+3. Create a GitHub release with the new tag `vx.y.z` on `main`, or push the tag.
+4. The workflow runs CI and a dry run, and checks that the tag, the manifest and the changelog agree.
+   Then it waits: approve the `release` environment in the workflow run, and it publishes.
+
+A version on crates.io can be yanked but never replaced, so fix a bad release with a new one.
+
 ## Code of conduct
 
 Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

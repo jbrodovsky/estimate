@@ -1,0 +1,73 @@
+name: Publish
+
+# Publishes `estimate` to crates.io when a `v*` tag is pushed. Creating a release on GitHub with a new
+# tag pushes the tag, so that works too. Run by hand, it checks the package and uploads nothing.
+#
+# crates.io trusts this file by name, this repository and the `release` environment (Trusted
+# Publishing), so no API token is stored. Renaming the file or the environment breaks publishing
+# until the crate's settings on crates.io are changed to match. See "Releasing" in CONTRIBUTING.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# No `concurrency` group here: ci.yml has one named after the calling workflow, so the same name
+# would make this run cancel itself.
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    name: package (dry run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - name: Check that the tag, the manifest and the changelog agree
+        if: github.event_name == 'push'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "estimate") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
+            exit 1
+          fi
+          if ! grep -qF "## [$version] - " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no dated section for $version."
+            exit 1
+          fi
+      # `--workspace` skips every crate with `publish = false`. Unlike a build, this fails on a git
+      # dependency, which crates.io does not accept.
+      - run: cargo publish --workspace --dry-run --locked
+
+  publish:
+    name: publish to crates.io
+    needs: [ci, package]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Its required reviewer is what makes publishing a person's decision.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # Exchanged for a short-lived crates.io token.
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --workspace --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

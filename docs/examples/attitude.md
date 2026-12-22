@@ -147,8 +147,8 @@ How the model above maps onto the crate.
 | $\operatorname{Exp}$ / $\operatorname{Log}$ | `So3::from_rotation_vector` and `rotation_vector`; `boxplus` and `boxminus` apply them on the chosen side |
 | Gyro propagation, $Q$ | `estimate_examples::attitude::Gyroscope`: `ProcessModel` (`Input` = the measured body rate) and `GaussianProcess` once for any `P: Perturbation`, and `LinearizeProcess` once per side with the analytic $F$ |
 | Accelerometer, magnetometer | `estimate_examples::attitude::VectorSensor`, one type with the reference vector as a field: `GaussianMeasurement` with `Z = Vector3<f64>` for any side, and `LinearizeMeasurement` per side with the analytic $H$ |
-| Gating on NIS | `gate::Gate<f64, U3>` (unreleased: on `main`, not in 0.3.0), with `GateRecovery::none()` |
-| Covariance reset | `with_covariance_reset(true)`, on `KalmanFilter` or `UnscentedKalmanFilter` (the latter unreleased: on `main`, not in 0.3.0), applies $P \leftarrow G P G^\top$ after each update |
+| Gating on NIS | `gate::Gate<f64, U3>` with `GateRecovery::none()` |
+| Covariance reset | `with_covariance_reset(true)`, on `KalmanFilter` or `UnscentedKalmanFilter`, applies $P \leftarrow G P G^\top$ after each update |
 | Filter | `gaussian::Ekf<So3<f64, Right>>` and `gaussian::Ekf<So3<f64, Left>>`; for the comparison, `gaussian::Ukf<So3<f64, P>>` on either side |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md) |
 
@@ -388,8 +388,8 @@ is simulated once, and three filters run on it:
 - **EKF**: the filter above, with its covariance reset on;
 - **UKF**: `gaussian::Ukf` with the default scaling ($\alpha = 1$, $\beta = 2$, $\kappa = 0$, so
   the sigma points sit $\sqrt{3}$ standard deviations out);
-- **UKF+reset**: the same UKF with its covariance reset on, `with_covariance_reset(true)`
-  (unreleased: on `main`, not in 0.3.0), the reset the EKF applies after each update. The
+- **UKF+reset**: the same UKF with its covariance reset on, `with_covariance_reset(true)`,
+  the reset the EKF applies after each update. The
   [next section](#why-the-reset-decides-it) explains why it is there.
 
 ```sh

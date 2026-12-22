@@ -8,24 +8,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
-### Documentation
+## [0.4.1] - 2026-12-22
 
-- Brand pass: a logo, a README banner (light and dark) with badges, and a user guide restyled in
-  the crate's accent colour, in a look shared with its companion crates.
-- User guide: Getting started runs as pasted, prints the uncertainty, and gives `no_std` dependency
-  lines that build (#92, #93). The filter pages' code is complete, compiled and tested (#96). The
-  Filter interface page explains how to gate outliers (#94, #106), and
-  lists every `FilterError`. Unreleased API is marked (#95).
-- `estimate-examples/battery-monitor`: the battery example as firmware to deploy, on a
-  Nucleo-F446RE with an INA226 sensor and Embassy. It reports once a second, carries on when the
-  sensor does not answer, and restarts if it hangs. The battery page covers wiring and flashing.
-  `just renode` and a CI job run the firmware image on an emulated board and sensor.
-- `battery::SocEstimator::coast` in `estimate-examples`: a step without a reading, which widens the
-  belief by how well the current is known.
-- `just doctor` lists the developer tools you have and what the missing ones are for.
-- `just serve` serves the user guide locally.
-- The user guide's pages are wide enough for 120-column code (#101).
-- The crate's `homepage` is the user guide on GitHub Pages; `www.estimate.rs` never resolved (#97).
+Tools to tell whether a filter is working: a measurement gate, consistency statistics and health
+checks. Nothing breaks: code written for 0.4.0 compiles unchanged.
 
 ### Added
 
@@ -44,6 +30,37 @@ minor version bump (0.x) may contain breaking changes.
   `chi_squared_bounds` in `f32` or `f64`, and `RunningMean`. All `no_std` and allocation-free.
 - `FilterError::InvalidArgument`, for a probability outside $(0, 1)$, zero samples or degrees of
   freedom, or a recovery that is not valid.
+
+### Changed
+
+- `estimate-examples` uses `estimate::consistency`; its own `nees`, `chi_squared_bounds` and
+  `chi_squared_quantile` are gone. The examples' output is unchanged.
+- The user guide's Filter interface page covers the gate, the statistics and the health checks.
+- Releases are published to crates.io by a GitHub Actions workflow (#113).
+
+## [0.4.0] - 2026-12-21
+
+### Documentation
+
+- Brand pass: a logo, a README banner (light and dark) with badges, and a user guide restyled in
+  the crate's accent colour, in a look shared with its companion crates.
+- User guide: Getting started runs as pasted, prints the uncertainty, and gives `no_std` dependency
+  lines that build (#92, #93). The filter pages' code is complete, compiled and tested (#96). The
+  Filter interface page explains how to gate outliers, which no filter does by itself (#94), and
+  lists every `FilterError`.
+- `estimate-examples/battery-monitor`: the battery example as firmware to deploy, on a
+  Nucleo-F446RE with an INA226 sensor and Embassy. It reports once a second, carries on when the
+  sensor does not answer, and restarts if it hangs. The battery page covers wiring and flashing.
+  `just renode` and a CI job run the firmware image on an emulated board and sensor.
+- `battery::SocEstimator::coast` in `estimate-examples`: a step without a reading, which widens the
+  belief by how well the current is known.
+- `just doctor` lists the developer tools you have and what the missing ones are for.
+- `just serve` serves the user guide locally.
+- The user guide's pages are wide enough for 120-column code (#101).
+- The crate's `homepage` is the user guide on GitHub Pages; `www.estimate.rs` never resolved (#97).
+
+### Added
+
 - User guide: one page per filter (KF/EKF/ESKF, UKF, information filter, particle filter,
   histogram, EnKF, RBPF, delayed measurements), each opening with the model, assumptions and
   predict/update equations before the implementation, and a guide to choosing a filter.
@@ -117,8 +134,6 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Changed
 
-- `estimate-examples` uses `estimate::consistency`; its own `nees`, `chi_squared_bounds` and
-  `chi_squared_quantile` are gone. The examples' output is unchanged.
 - **Breaking:** the crate is `#![no_std]` unconditionally and has no Cargo features (#102). Float
   math comes from `libm`, or from the platform when another crate in the build enables nalgebra's
   `std`. Migrate: drop `default-features` and `features` from the `estimate` dependency.
@@ -322,7 +337,9 @@ minor version bump (0.x) may contain breaking changes.
 - `arithmetic_side_effects` now allows float scalars (`T`), `nalgebra::Matrix` and
   `nalgebra::Unit` (clippy.toml), so equations stay readable; it still checks integer arithmetic.
 
-[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/jbrodovsky/estimate/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/jbrodovsky/estimate/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jbrodovsky/estimate/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jbrodovsky/estimate/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jbrodovsky/estimate/releases/tag/v0.1.0

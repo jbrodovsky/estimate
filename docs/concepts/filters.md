@@ -52,7 +52,7 @@ innovation $y$, its covariance $S$ and the NIS, $y^\top S^{-1} y$.
 ## Is the filter consistent?
 
 A consistent filter's errors are as large as its covariance says. The `consistency` module
-(unreleased: on `main`, not in 0.3.0) measures that with two statistics:
+measures that with two statistics:
 
 - **NIS**, $y^\top S^{-1} y$: from every Gaussian update's report. It needs no truth, so it works on
   real data. It is $\chi^2_m$-distributed, where $m$ is the measurement's dimension.
@@ -78,7 +78,7 @@ more often than they say.
 ## Outliers
 
 A filter believes every measurement you give it. To reject the implausible ones, put a `Gate`
-(unreleased: on `main`, not in 0.3.0) between the sensor and the filter, one per sensor:
+between the sensor and the filter, one per sensor:
 
 ```rust
 --8<-- "estimate/tests/filters_guide.rs:gate"
@@ -112,8 +112,8 @@ likelihood](models.md#when-the-noise-is-not-gaussian) instead.
 
 ## Is the filter healthy?
 
-A filter can be wrong without ever returning an error. The `health` module (unreleased: on `main`, not
-in 0.3.0) has a check for each way that shows. They only report; what to do is up to you.
+A filter can be wrong without ever returning an error. The `health` module
+has a check for each way that shows. They only report; what to do is up to you.
 
 | Finding | From | Usual causes |
 | --- | --- | --- |
@@ -147,7 +147,7 @@ out-of-sequence measurements are handled by wrappers in `fusion` that work aroun
 - **Rollback** (`fusion::Rollback`): a fixed-capacity history of (time, step), with a filter
   snapshot before each predict. On a late measurement, restore the snapshot before it, update,
   and replay every later predict and update; `update_batch` does that once for several late
-  measurements (unreleased: on `main`, not in 0.3.0). Exact and general. You describe how to replay once, by implementing
+  measurements. Exact and general. You describe how to replay once, by implementing
   `fusion::Models` for your filter, with an `Input` type and a `Measurement` type (usually an
   enum over your sensors). Time is your own type (integer ticks or `f64` seconds), and a late
   measurement must carry a time the filter actually stepped to.
