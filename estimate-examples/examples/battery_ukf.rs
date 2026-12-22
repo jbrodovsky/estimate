@@ -49,11 +49,12 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::chi_squared_bounds;
 use estimate::gaussian::{Ekf, Ukf};
 use estimate::model::{GaussianProcess, LinearProcess};
 use estimate_examples::battery::{Cell, Estimate, Sensors, SocEstimator, process};
 use estimate_examples::figure::{Color, Corner, Figure};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
+use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix2, U1, U2, Vector1, Vector2};
 
 /// The true initial state of charge, at rest in the flat part of the OCV curve.
@@ -464,7 +465,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for run in 0..options.runs {
         drive(run, &models, options.steps, &mut simulator, &mut results)?;
     }
-    report(&results, options.runs);
+    report(&results, options.runs)?;
     if options.figure {
         for path in figures(&results, options.runs)? {
             println!("figure: {}", path.display());
@@ -500,8 +501,8 @@ impl Window {
 
 /// A statistic over a window of steps: the mean of its run averages there, and the fraction of
 /// those steps inside its 95% bounds for `runs` runs and `dof` degrees of freedom.
-fn windowed(per_step: &[f64], window: Window, runs: u32, dof: u32) -> (f64, f64) {
-    let (lower, upper) = chi_squared_bounds(runs, dof);
+fn windowed(per_step: &[f64], window: Window, runs: u32, dof: u32) -> Result<(f64, f64), FilterError> {
+    let (lower, upper) = chi_squared_bounds(runs, dof, 0.95)?;
     let averages: Vec<f64> = per_step
         .iter()
         .zip(0_u32..)
@@ -514,11 +515,11 @@ fn windowed(per_step: &[f64], window: Window, runs: u32, dof: u32) -> (f64, f64)
         .filter(|average| (lower..=upper).contains(*average))
         .count();
     let inside = f64::from(u32::try_from(inside).unwrap_or(u32::MAX));
-    (averages.iter().sum::<f64>() / count, inside / count)
+    Ok((averages.iter().sum::<f64>() / count, inside / count))
 }
 
 /// Prints the harness summary, then NEES, NIS and error by window, and convergence.
-fn report(results: &Results, runs: u32) {
+fn report(results: &Results, runs: u32) -> Result<(), FilterError> {
     println!("{}", Summary::HEADER);
     let ScoreSet {
         extended,
@@ -543,13 +544,13 @@ fn report(results: &Results, runs: u32) {
             Window::Converging,
             runs,
             STATE_DIMENSION,
-        );
+        )?;
         println!("  {name:<8} NEES {nees:8.3} ({:5.1}% in)", 100.0 * nees_inside);
     }
     println!("after {SETTLED_AFTER} s:");
     for (name, scores) in estimators {
-        let (nees, nees_inside) = windowed(&scores.metrics.nees_per_step(), Window::Settled, runs, STATE_DIMENSION);
-        let (nis, nis_inside) = windowed(&scores.metrics.nis_per_step(), Window::Settled, runs, 1);
+        let (nees, nees_inside) = windowed(&scores.metrics.nees_per_step(), Window::Settled, runs, STATE_DIMENSION)?;
+        let (nis, nis_inside) = windowed(&scores.metrics.nis_per_step(), Window::Settled, runs, 1)?;
         println!(
             "  {name:<8} NEES {nees:8.3} ({:5.1}% in), NIS {nis:.3} ({:.1}% in), SoC RMSE {:.3}%, largest {:.3}%",
             100.0 * nees_inside,
@@ -563,7 +564,7 @@ fn report(results: &Results, runs: u32) {
         Window::Consistent,
         runs,
         STATE_DIMENSION,
-    );
+    )?;
     if nees.is_nan() {
         println!("EKF after {EKF_CONSISTENT_AFTER} s: none, the run is shorter");
     } else {
@@ -584,6 +585,7 @@ fn report(results: &Results, runs: u32) {
         "f32 and f64 UKF SoC estimates differ by at most {:.2e}",
         results.precision
     );
+    Ok(())
 }
 
 /// The figures: run 0's SoC, its first minutes' SoC error with each filter's $\pm 3\sigma$
@@ -711,7 +713,7 @@ fn consistency_figures(results: &Results, runs: u32) -> Result<(PathBuf, PathBuf
         )
         .legend(Corner::UpperRight)
         .save("battery_ukf_error")?;
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let first_minutes = || run_zero.iter().filter(|row| row.time <= 10.0 * SETTLED_AFTER);
     let log_nees = |scores: &Scores| -> Vec<(f64, f64)> {
         first_minutes()
@@ -736,7 +738,7 @@ fn consistency_figures(results: &Results, runs: u32) -> Result<(PathBuf, PathBuf
 /// after settling, a run never converges, or single precision costs more than
 /// `PRECISION_TOLERANCE`.
 fn check(results: &Results, runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let ScoreSet {
         extended,
         unscented,
@@ -749,12 +751,12 @@ fn check(results: &Results, runs: u32) -> Result<(), Box<dyn Error>> {
     ];
     let duration = results.run_zero.last().map_or(0.0, |row| row.time);
     for (name, scores, window) in judged {
-        let (nees, _) = windowed(&scores.metrics.nees_per_step(), window, runs, STATE_DIMENSION);
+        let (nees, _) = windowed(&scores.metrics.nees_per_step(), window, runs, STATE_DIMENSION)?;
         let long_enough = !matches!(window, Window::Consistent) || duration >= EKF_CONSISTENT_AFTER;
         if long_enough && !(lower..=upper).contains(&nees) {
             return Err(format!("{name} mean NEES ({window:?}) {nees:.3} outside [{lower:.3}, {upper:.3}]").into());
         }
-        let (_, nis_inside) = windowed(&scores.metrics.nis_per_step(), Window::Settled, runs, 1);
+        let (_, nis_inside) = windowed(&scores.metrics.nis_per_step(), Window::Settled, runs, 1)?;
         if nis_inside < MINIMUM_FRACTION_INSIDE {
             return Err(format!(
                 "{name} NIS after {SETTLED_AFTER} s inside its bounds on {:.1}% of steps, below {:.0}%",

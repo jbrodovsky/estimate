@@ -48,6 +48,7 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, chi_squared_quantile};
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport};
@@ -56,7 +57,7 @@ use estimate::manifold::so3::{Left, Perturbation, Right, So3};
 use estimate::model::{GaussianProcess, LinearizeMeasurement, LinearizeProcess};
 use estimate_examples::attitude::{Gyroscope, VectorSensor};
 use estimate_examples::figure::{Color, Figure};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds, chi_squared_quantile};
+use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix3, U3, Vector3};
 
 /// Gyro samples per accelerometer and magnetometer epoch: 100 Hz against 10 Hz.
@@ -174,7 +175,7 @@ struct Models {
 
 impl Models {
     /// The scenario's models.
-    fn new() -> Self {
+    fn new() -> Result<Self, FilterError> {
         // --8<-- [start:models]
         // The process model. Its parameters are the gyro's sample period and noise density; the
         // gyro's readings arrive later, as the input to each `predict`.
@@ -195,12 +196,12 @@ impl Models {
             deviation: MAGNETOMETER_DEVIATION,
         };
         // --8<-- [end:models]
-        Self {
+        Ok(Self {
             gyroscope,
             accelerometer,
             magnetometer,
-            gate: chi_squared_quantile(GATE_PROBABILITY, f64::from(STATE_DIMENSION)),
-        }
+            gate: chi_squared_quantile(GATE_PROBABILITY, STATE_DIMENSION)?,
+        })
     }
 }
 
@@ -416,7 +417,7 @@ where
     }
 
     /// Prints the harness rows, then the attitude error and the accelerometer gating.
-    fn print(&self, name: &str, runs: u32) {
+    fn print(&self, name: &str, runs: u32) -> Result<(), FilterError> {
         println!("{}", self.estimate.summary(name));
         println!("{}", self.accelerometer.summary("  accelerometer"));
         if self.magnetometer_until.is_finite() {
@@ -424,14 +425,14 @@ where
         } else {
             println!("{}", self.magnetometer.summary("  magnetometer"));
         }
-        let (nees, nees_inside) = settled(&self.estimate.nees_per_step(), runs, STATE_DIMENSION);
-        let (accelerometer, accelerometer_inside) = settled(&self.accelerometer.nis_per_step(), runs, 3);
+        let (nees, nees_inside) = settled(&self.estimate.nees_per_step(), runs, STATE_DIMENSION)?;
+        let (accelerometer, accelerometer_inside) = settled(&self.accelerometer.nis_per_step(), runs, 3)?;
         print!(
             "  after {SETTLED_AFTER} s: NEES {nees:.3} ({:.1}% in), accelerometer NIS {accelerometer:.3} ({:.1}% in)",
             100.0 * nees_inside,
             100.0 * accelerometer_inside
         );
-        let (magnetometer, magnetometer_inside) = settled(&self.magnetometer.nis_per_step(), runs, 3);
+        let (magnetometer, magnetometer_inside) = settled(&self.magnetometer.nis_per_step(), runs, 3)?;
         if magnetometer.is_nan() {
             println!();
         } else {
@@ -454,6 +455,7 @@ where
             "  accelerometer gate: rejected {burst} of {bursts} burst epochs, {false_alarms} of {quiet} others ({:.2}%)",
             100.0 * f64::from(false_alarms) / f64::from(quiet),
         );
+        Ok(())
     }
 }
 
@@ -466,8 +468,8 @@ fn epoch_duration() -> f64 {
 /// the fraction of those steps inside its 95% bounds for `runs` runs and `dof` degrees of freedom.
 ///
 /// Steps without a sample from every run (NaN) are skipped.
-fn settled(per_step: &[f64], runs: u32, dof: u32) -> (f64, f64) {
-    let (lower, upper) = chi_squared_bounds(runs, dof);
+fn settled(per_step: &[f64], runs: u32, dof: u32) -> Result<(f64, f64), FilterError> {
+    let (lower, upper) = chi_squared_bounds(runs, dof, 0.95)?;
     let averages: Vec<f64> = per_step
         .iter()
         .zip(1_u32..)
@@ -480,7 +482,7 @@ fn settled(per_step: &[f64], runs: u32, dof: u32) -> (f64, f64) {
         .filter(|average| (lower..=upper).contains(*average))
         .count();
     let inside = f64::from(u32::try_from(inside).unwrap_or(u32::MAX));
-    (averages.iter().sum::<f64>() / count, inside / count)
+    Ok((averages.iter().sum::<f64>() / count, inside / count))
 }
 
 /// Run 0, epoch by epoch, for the figures. Angles are in degrees.
@@ -555,7 +557,7 @@ impl Experiment {
         let axis_deviation = INITIAL_ERROR_DEGREES.to_radians() / f64::from(STATE_DIMENSION).sqrt();
         let prior = Matrix3::identity() * axis_deviation.powi(2);
         Ok(Self {
-            models: Models::new(),
+            models: Models::new()?,
             prior,
             steps: options.steps,
             simulator: Simulator::new(options.seed),
@@ -722,7 +724,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         experiment.fly(run)?;
     }
 
-    report(&experiment, options.runs);
+    report(&experiment, options.runs)?;
     if options.figure {
         for path in figures(&experiment.run_zero, &experiment.right, options.runs)? {
             println!("figure: {}", path.display());
@@ -732,11 +734,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Prints each filter's results, how far the two sides differ, and run 0's yaw deviation.
-fn report(experiment: &Experiment, runs: u32) {
+fn report(experiment: &Experiment, runs: u32) -> Result<(), FilterError> {
     println!("{}", Summary::HEADER);
-    experiment.right.print("EKF So3<Right>", runs);
-    experiment.left.print("EKF So3<Left>", runs);
-    experiment.without_magnetometer.print("  no magnetometer", runs);
+    experiment.right.print("EKF So3<Right>", runs)?;
+    experiment.left.print("EKF So3<Left>", runs)?;
+    experiment.without_magnetometer.print("  no magnetometer", runs)?;
     println!(
         "right and left estimates differ by at most {:.2e}°; the filter's quaternion was opposite the truth's on {} epochs",
         experiment.sides_differ, experiment.opposite_epochs,
@@ -757,13 +759,14 @@ fn report(experiment: &Experiment, runs: u32) {
             last.deviations.0,
         );
     }
+    Ok(())
 }
 
 /// The figures: the right filter's run-averaged NEES against its 95% bounds, on a log scale, run 0's attitude
 /// error through $\boxminus$ and read naively from the quaternions, and run 0's yaw and tilt
 /// deviations with and without the magnetometer.
 fn figures(run_zero: &[Epoch], right: &Ahrs<Right>, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let times: Vec<f64> = run_zero.iter().map(|epoch| epoch.time).collect();
     // The convergence from the prior spans two orders of magnitude, so the NEES is drawn as
     // log₁₀ NEES: 0.48 is 3, the expected value.
@@ -839,7 +842,7 @@ fn figures(run_zero: &[Epoch], right: &Ahrs<Right>, runs: u32) -> Result<Vec<Pat
 /// the filter's time constant, so the NEES check is on its mean; the white NIS keeps the per-step
 /// check. Checks of a part of the scenario apply only when the run reaches it.
 fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let filters: [(&str, &MonteCarlo); 3] = [
         ("right EKF", &experiment.right.estimate),
         ("left EKF", &experiment.left.estimate),
@@ -849,7 +852,7 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
         ),
     ];
     for (name, metrics) in filters {
-        let (nees, _) = settled(&metrics.nees_per_step(), runs, STATE_DIMENSION);
+        let (nees, _) = settled(&metrics.nees_per_step(), runs, STATE_DIMENSION)?;
         // A NaN mean (nothing was recorded) fails too.
         if !(lower..=upper).contains(&nees) {
             return Err(
@@ -862,7 +865,7 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
         ("magnetometer", &experiment.right.magnetometer),
     ];
     for (name, metrics) in sensors {
-        let (_, fraction) = settled(&metrics.nis_per_step(), runs, 3);
+        let (_, fraction) = settled(&metrics.nis_per_step(), runs, 3)?;
         if fraction.is_nan() || fraction < MINIMUM_FRACTION_INSIDE {
             return Err(format!(
                 "{name} NIS after {SETTLED_AFTER} s inside its bounds on {:.1}% of steps, below {:.0}%",

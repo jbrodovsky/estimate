@@ -45,13 +45,14 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::chi_squared_bounds;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport, Ukf};
 use estimate::manifold::Manifold;
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Landmark, Odometry, Pose, RangeBearing, Unicycle, Weave};
-use estimate_examples::{Consistency, Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
+use estimate_examples::{Consistency, Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix3, U2, Vector2, Vector3};
 
 /// Odometry steps per landmark epoch: 100 Hz against 10 Hz.
@@ -539,7 +540,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// and run 0's track through the landmark field.
 fn figures(scores: &Scores, landmarks: &[Landmark], runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let run_zero = &scores.run_zero;
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95_f64)?;
     let times: Vec<f64> = run_zero.iter().map(|epoch| epoch.time).collect();
     // On a log scale: the EKF's first epochs are thousands of times too confident.
     let log_nees = |metrics: &Metrics| -> Vec<(f64, f64)> {

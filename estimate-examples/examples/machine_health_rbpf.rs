@@ -49,6 +49,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::chi_squared_bounds;
 use estimate::covariance::Dense;
 use estimate::discrete::{HistogramArray, HistogramFilter};
 use estimate::filter::{Predict, Update};
@@ -60,7 +61,7 @@ use estimate_examples::machine_health::{
     AlarmSweep, Calibration, Degradation, FAULTY, HEALTHY, MODE_COUNT, Maintenance, SwitchingTrend, TrendSensor,
     VibrationLevels, WORN,
 };
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
+use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix2, Vector1, Vector2};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -783,7 +784,7 @@ fn figures(
         .line("histogram, threshold swept", Color::Orange, curve(discrete))
         .dots("histogram thresholds", Color::Orange, curve(discrete))
         .save("machine_health_rbpf_tradeoff")?;
-    let (lower, upper) = chi_squared_bounds(runs, TREND_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, TREND_DIMENSION, 0.95_f64)?;
     let times: Vec<f64> = run_zero.iter().map(|step| step.time).collect();
     // On a log scale: fault onsets give spikes of 50 to 100 that would flatten the rest.
     let nees = Figure::new("time (h)", "log10 trend NEES, averaged over runs")

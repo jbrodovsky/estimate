@@ -41,15 +41,14 @@ use std::f64::consts::PI;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, chi_squared_quantile, nees};
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{GaussianReport, Kf};
 use estimate::model::{GaussianMeasurement, LinearMeasurement};
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::tracking::{ConstantVelocity, Radar, RangeBearing, position_sensor};
-use estimate_examples::{
-    Csv, MonteCarlo, Options, Record, Simulator, Summary, chi_squared_bounds, chi_squared_quantile, nees,
-};
+use estimate_examples::{Csv, MonteCarlo, Options, Record, Simulator, Summary};
 use nalgebra::{Matrix4, U2, U4, Vector2, Vector4};
 
 /// Seconds between steps, $\Delta t$.
@@ -287,14 +286,14 @@ struct Scores {
 
 impl Scores {
     /// Empty scores for `runs` runs of `steps` steps.
-    fn new(runs: u32, steps: u32) -> Self {
-        Self {
+    fn new(runs: u32, steps: u32) -> Result<Self, FilterError> {
+        Ok(Self {
             kf: MonteCarlo::new(runs, steps),
             ekf: MonteCarlo::new(runs, steps),
             range_bins: [RangeBin::default(); RANGE_BINS.len()],
-            threshold: chi_squared_quantile(0.99, f64::from(STATE_DIMENSION)),
+            threshold: chi_squared_quantile(0.99, STATE_DIMENSION)?,
             largest_near_cut: 0.0,
-        }
+        })
     }
 
     /// Scores both posteriors against the truth at one step, and returns the step's record.
@@ -385,7 +384,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let time_steps = vec![TIME_STEP; usize::try_from(options.steps)?];
 
     let mut simulator = Simulator::new(options.seed);
-    let mut scores = Scores::new(options.runs, options.steps);
+    let mut scores = Scores::new(options.runs, options.steps)?;
     let mut run_zero = Vec::new();
     for run in 0..options.runs {
         let steps = track_target(run, &models, &time_steps, &mut simulator, &mut scores)?;
@@ -466,7 +465,7 @@ fn figures(
     ekf_metrics: &MonteCarlo,
     runs: u32,
 ) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95)?;
     let times: Vec<f64> = run_zero.iter().map(|step| step.time).collect();
     let average =
         |metrics: &MonteCarlo| -> Vec<(f64, f64)> { times.iter().copied().zip(metrics.nees_per_step()).collect() };

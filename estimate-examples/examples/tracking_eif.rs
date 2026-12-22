@@ -47,13 +47,14 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, nees};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Information, InformationContribution, InformationFilter};
 use estimate::manifold::Manifold;
 use estimate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement};
 use estimate_examples::figure::{Color, Corner, Figure};
 use estimate_examples::tracking::{Radar, RangeBearing, constant_velocity};
-use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
+use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix2, Matrix4, SVector, U0, U2, U4, Vector2, Vector4};
 
 /// Seconds between scans, $\Delta t$.
@@ -122,11 +123,7 @@ impl Scan {
     fn row(&self, information: &Matrix4<f64>) -> Result<[f64; 15], FilterError> {
         let guess = self.guess.unwrap_or_else(|| Vector2::repeat(f64::NAN));
         let (mean, (position_deviation, velocity_deviation), nees) = match &self.posterior {
-            Some((mean, covariance)) => (
-                *mean,
-                deviations(covariance),
-                estimate_examples::nees(mean, covariance, &self.truth)?,
-            ),
+            Some((mean, covariance)) => (*mean, deviations(covariance), nees(mean, covariance, &self.truth)?),
             None => (Vector4::repeat(f64::NAN), (f64::NAN, f64::NAN), f64::NAN),
         };
         Ok([
@@ -677,7 +674,7 @@ fn figures(
         )
         .legend(Corner::LowerRight)
         .save("tracking_eif_geometry")?;
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95)?;
     let averaged: Vec<(f64, f64)> = run_zero
         .iter()
         .map(|scan| scan.time)

@@ -47,6 +47,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::chi_squared_bounds;
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
 use estimate::gaussian::{Ekf, GaussianReport};
@@ -57,7 +58,7 @@ use estimate::model::{
 };
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Compass, Gnss, Odometry, Pose, Unicycle, Weave};
-use estimate_examples::{Consistency, Csv, MonteCarlo, Options, Simulator, Summary, chi_squared_bounds};
+use estimate_examples::{Consistency, Csv, MonteCarlo, Options, Simulator, Summary};
 use nalgebra::{Matrix1, Matrix1x3, Matrix2, Matrix2x3, Matrix3, U1, U2, Vector1, Vector2, Vector3};
 
 /// Odometry steps per GNSS and compass epoch: 100 Hz against 10 Hz.
@@ -619,7 +620,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// The figures: the manifold EKF's run-averaged NEES against its 95% bounds, run 0's heading
 /// errors, and run 0's headings around the naive EKF's first compass spike.
 fn figures(run_zero: &[Epoch], manifold: &Metrics, runs: u32) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95)?;
     let times: Vec<f64> = run_zero.iter().map(|epoch| epoch.time).collect();
     let nees = Figure::new("time (s)", "NEES, averaged over runs")
         .band(

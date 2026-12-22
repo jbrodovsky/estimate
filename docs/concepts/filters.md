@@ -34,6 +34,7 @@ filter that returns an error **leaves its belief unchanged**.
 | `OutsideHorizon`      | a late measurement is older than `Rollback`'s history                |
 | `UnalignedTime`       | a measurement's time is not one the filter stepped to                |
 | `BufferFull`          | `DelayedHorizon` has no free measurement slot                        |
+| `InvalidArgument`     | a call to `consistency` is wrong, such as a probability outside (0, 1) |
 
 The enum is `#[non_exhaustive]`, so match with a `_` arm.
 
@@ -48,6 +49,32 @@ $$
 which is what you need for tuning noise and comparing models. Gaussian filters also report the
 innovation $y$, its covariance $S$ and the NIS, $y^\top S^{-1} y$.
 
+## Is the filter consistent?
+
+A consistent filter's errors are as large as its covariance says. The `consistency` module
+(unreleased: on `main`, not in 0.3.0) measures that with two statistics:
+
+- **NIS**, $y^\top S^{-1} y$: from every Gaussian update's report. It needs no truth, so it works on
+  real data. It is $\chi^2_m$-distributed, where $m$ is the measurement's dimension.
+- **NEES**, $e^\top P^{-1} e$ with $e = x \boxminus \hat x$: `nees(&estimate, &covariance, &truth)`,
+  for simulations. It is $\chi^2_n$-distributed, where $n$ is the state's dimension.
+  `projected_nees` takes a matrix that picks out part of the state, and has as many degrees of
+  freedom as that matrix has rows.
+
+Average many samples and compare the average with its bounds:
+
+```rust
+--8<-- "estimate/tests/filters_guide.rs:consistency"
+```
+
+An average above the bounds means the filter is overconfident: its noise or its covariance is too
+small. One below them means that it is underconfident.
+
+The bounds assume independent samples. That holds for the NIS over the steps of a run, and for the
+NEES at one step over many runs. It does **not** hold for the NEES averaged over the steps of one run:
+the error at one step carries over to the next, so even a consistent filter falls outside the bounds
+more often than they say.
+
 ## Outliers
 
 Filters do not reject outliers for you. `update` commits the posterior before it returns the
@@ -58,7 +85,8 @@ report, so to gate a measurement, update a copy and keep it only if the NIS is p
 ```
 
 For a consistent filter the NIS follows a $\chi^2$ distribution with as many degrees of freedom as
-the measurement has dimensions. Its 99% points are 6.63, 9.21 and 11.34 for one, two and three.
+the measurement has dimensions, and `chi_squared_quantile` gives the threshold for any share of good
+measurements to let through. Compute it once: it is a search over a series, not for every step.
 Be careful with a gate while the filter is still converging: one that is overconfident rejects the
 good readings that would correct it. The [attitude example](../examples/attitude.md) shows both
 sides. A particle filter can instead use a [heavy-tailed

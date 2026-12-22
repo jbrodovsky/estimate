@@ -249,6 +249,15 @@ This page records the decisions that shape the code.
     several dimensions is generic over `N` (`estimate_examples::lorenz96`). The cost is
     in large states: nalgebra uses its blocked matrix product only for `Dyn` sizes, and an
     $n \times n$ matrix now needs stack. Python bindings will have to compile a set of dimensions.
+31. **Consistency statistics (#105):** the `consistency` module has `nees`, `projected_nees`,
+    `chi_squared_quantile`, `chi_squared_bounds` and `RunningMean`. The state is reached only through
+    `Manifold`, and part of a state is the caller's matrix $J$, never a named block. Quantiles are a
+    bisection over the incomplete gamma series in the caller's scalar, for setup only. Degrees of
+    freedom are whole numbers, so $\Gamma$ is an exact product for small $k$; from $k = 20$ Stirling's
+    series is used in a form without large cancelling terms, which keeps `f32` to $10^{-4}$. Bad
+    arguments return the new `FilterError::InvalidArgument`. Rejected: a `Probability` type, whose
+    constructor would need the same error and which would not cover a zero count. Monte Carlo
+    bookkeeping, timing and CSV stay in `estimate-examples`.
 
 ## Constraints
 

@@ -49,6 +49,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 use estimate::FilterError;
+use estimate::consistency::{chi_squared_bounds, nees};
 use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update, UpdateReport};
 use estimate::gaussian::{GaussianReport, Ukf};
@@ -59,7 +60,7 @@ use estimate_examples::epidemic::{
     log_space_belief, positive_compartments, reproduction_interval, to_sir, weighted_quantiles,
 };
 use estimate_examples::figure::{Color, Figure};
-use estimate_examples::{Csv, MonteCarlo, Options, Summary, chi_squared_bounds, nees};
+use estimate_examples::{Csv, MonteCarlo, Options, Summary};
 use nalgebra::{U1, Vector1, Vector5, Vector6};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -823,7 +824,7 @@ fn check(experiment: &Experiment, runs: u32) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION);
+    let (lower, upper) = chi_squared_bounds(runs, STATE_DIMENSION, 0.95)?;
     let nees = experiment.particle_metrics.summary("PF").nees.mean;
     if !(lower..=upper).contains(&nees) {
         return Err(format!("PF mean NEES {nees:.3} outside [{lower:.3}, {upper:.3}]").into());
