@@ -205,6 +205,7 @@ pub enum Resampling {
 pub struct ParticleReport<T> {
     pub(crate) log_likelihood: T,
     pub(crate) effective_sample_size: T,
+    pub(crate) effective_fraction: T,
     pub(crate) resampled: bool,
 }
 
@@ -238,6 +239,41 @@ impl<T: RealField> ParticleReport<T> {
     /// ```
     pub fn effective_sample_size(&self) -> T {
         self.effective_sample_size.clone()
+    }
+
+    /// The effective sample size as a fraction of the number of particles.
+    ///
+    /// ```math
+    /// N_{\text{eff}} / N
+    /// ```
+    ///
+    /// One low value is ordinary: resampling is there to repair it. Low values at every update mean
+    /// that a few particles carry the whole estimate. Read it here and not from the filter, whose
+    /// weights are equal again after resampling.
+    ///
+    /// # Returns
+    ///
+    /// $N_{\text{eff}} / N \in [1/N, 1]$, after weighting and before any resampling.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::filter::Update;
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::particle::{Particle, ParticleFilter};
+    /// # use nalgebra::{Matrix1, Vector1};
+    /// # use rand_pcg::Pcg64Mcg;
+    /// let particles = [-9.0, -8.0, 8.0, 9.0].map(|position| Particle::new(Vector1::new(position)));
+    /// let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(0))?;
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0))?;
+    /// // The measurement rules out two of the four particles.
+    /// let report = filter.update(&sensor, &Vector1::new(8.5))?;
+    /// assert!((report.effective_fraction() - 0.5_f64).abs() < 1e-9);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn effective_fraction(&self) -> T {
+        self.effective_fraction.clone()
     }
 
     /// Whether this update resampled the particles.
@@ -688,13 +724,14 @@ where
         let log_likelihood = normalize(weighted.as_mut())?;
         let effective_sample_size = effective_sample_size(weighted.as_ref());
         let count = count_as_scalar::<T>(weighted.as_ref().len())?;
-        let resampled = effective_sample_size < self.resample_threshold.clone() * count;
+        let resampled = effective_sample_size < self.resample_threshold.clone() * count.clone();
         if resampled {
             weighted = resample(&weighted, self.resampling, &mut self.rng)?;
         }
         self.particles = weighted;
         Ok(ParticleReport {
             log_likelihood,
+            effective_fraction: effective_sample_size.clone() / count,
             effective_sample_size,
             resampled,
         })

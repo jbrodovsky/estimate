@@ -14,6 +14,7 @@
 //! - [`consistency`] — whether a filter's errors match the uncertainty it reports
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
 //! - [`gate`] — rejecting outliers, and recovering from a wrong rejection
+//! - [`health`] — noticing that a filter has gone wrong without returning an error
 //! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
 //!
@@ -83,10 +84,13 @@ pub mod filter;
 pub mod fusion;
 pub mod gate;
 pub mod gaussian;
+pub mod health;
 pub mod manifold;
 pub mod model;
 pub mod particle;
 pub mod rao_blackwell;
+#[cfg(test)]
+pub mod test_models;
 
 /// Re-export of the linear algebra crate that appears in this crate's public API.
 pub use nalgebra;

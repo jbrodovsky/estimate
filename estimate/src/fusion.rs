@@ -1956,6 +1956,7 @@ mod tests {
     use crate::filter::{Estimate, Filter, Predict, Update};
     use crate::gate::{Gate, GateRecovery};
     use crate::gaussian::{Ekf, Kf};
+    use crate::health::NisMonitor;
     use crate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement, MeasurementModel};
 
     /// Distance to a beacon at (0, 1) in (position, velocity) space: nonlinear in position.
@@ -2218,11 +2219,12 @@ mod tests {
         assert_eq!(rollback, before);
     }
 
-    /// A filter and its gate in one value, so that a replay restores the count with the belief.
+    /// A filter, its gate and its monitor in one value, so that a replay restores them together.
     #[derive(Clone, Debug, PartialEq)]
     struct GatedTracker {
         filter: Kf<Vector2<f64>>,
         gate: Gate<f64, nalgebra::U1>,
+        monitor: NisMonitor<f64, nalgebra::U1, 3>,
         rejected: u32,
     }
 
@@ -2232,6 +2234,7 @@ mod tests {
             Self {
                 filter: Kf::new(mean, covariance).unwrap(),
                 gate: Gate::new(0.99, recovery).unwrap(),
+                monitor: NisMonitor::new(0.99).unwrap(),
                 rejected: 0,
             }
         }
@@ -2262,6 +2265,7 @@ mod tests {
             let outcome = tracker
                 .gate
                 .update(&mut tracker.filter, &self.position, &Vector1::new(*position))?;
+            tracker.monitor.update(outcome.report());
             if !outcome.is_applied() {
                 tracker.rejected = tracker.rejected.saturating_add(1);
             }

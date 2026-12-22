@@ -381,6 +381,51 @@ fn consistency() {
     assert!(consistency_section().unwrap());
 }
 
+fn health_section() -> Result<(Option<u32>, bool), FilterError> {
+    // --8<-- [start:health]
+    use estimate::covariance::{Covariance, Dense};
+    use estimate::filter::{Filter, Predict, Update};
+    use estimate::gaussian::Kf;
+    use estimate::health::{Consistency, NisMonitor, UncertaintyLimits};
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, U1, Vector1};
+
+    // The level in metres. The input is the metered net inflow, in metres per step.
+    let tank = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(1.0), Matrix1::new(1e-6))?;
+    let gauge = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(4e-4))?; // (2 cm)²
+    let mut filter = Kf::new(Vector1::new(2.0), Dense::new(Matrix1::new(1e-4))?)?;
+
+    // The last 20 readings, with one false alarm in a thousand windows; and usable to 10 cm.
+    let mut monitor = NisMonitor::<f64, U1, 20>::new(0.999)?;
+    let limits = UncertaintyLimits::<Vector1<f64>>::new(Vector1::new(0.1))?;
+
+    let mut leak_noticed = None;
+    let mut too_uncertain = false;
+    for step in 0..100_u32 {
+        // The leak starts at step 40 and takes 1 cm per step, which the meter does not see.
+        let level = 2.0 - 0.01 * f64::from(step.saturating_sub(40));
+        let noise = if step.is_multiple_of(2) { 0.02 } else { -0.02 };
+        filter.predict(&tank, &Vector1::new(0.0))?;
+        let report = filter.update(&gauge, &Vector1::new(level + noise))?;
+
+        let overconfident = monitor.update(&report) == Consistency::Overconfident;
+        if overconfident && leak_noticed.is_none() {
+            leak_noticed = Some(step);
+        }
+        // The filter never becomes unsure of the level, so this check alone would miss the leak.
+        too_uncertain |= limits.exceeded(&filter.belief().covariance().dense()).is_some();
+    }
+    // --8<-- [end:health]
+    Ok((leak_noticed, too_uncertain))
+}
+
+#[test]
+fn health() {
+    let (noticed, too_uncertain) = health_section().unwrap();
+    assert!(!too_uncertain);
+    assert!(noticed.is_some_and(|step| (45..70).contains(&step)), "{noticed:?}");
+}
+
 fn outliers_section() -> Result<(f64, Vec<(f64, f64)>), FilterError> {
     // --8<-- [start:gate]
     use estimate::covariance::Dense;

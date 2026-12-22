@@ -29,6 +29,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `health`: checks for a filter that has gone wrong without returning an error (#107). `NisMonitor`
+  judges one stream by its average NIS over a sliding window, `UncertaintyLimits` compares each
+  standard deviation with the caller's limit, and `FailureCounter` counts errors in a row.
+- `particle::ParticleReport::effective_fraction`: $N_{\text{eff}} / N$ before resampling.
 - `gate`: `Gate` rejects a measurement whose NIS is too large, for any filter that reports one, and
   `GateRecovery` brings back a filter that has started to reject good readings, by covariance
   inflation, a forced update or both (#106). `GateOutcome` keeps a rejected measurement's report.

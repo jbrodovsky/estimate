@@ -1056,13 +1056,14 @@ where
         let log_likelihood = normalize(weighted.as_mut())?;
         let effective_sample_size = effective_sample_size(weighted.as_ref());
         let count = count_as_scalar::<T>(weighted.as_ref().len())?;
-        let resampled = effective_sample_size < self.resample_threshold.clone() * count;
+        let resampled = effective_sample_size < self.resample_threshold.clone() * count.clone();
         if resampled {
             weighted = resample(&weighted, self.resampling, &mut self.rng)?;
         }
         self.particles = weighted;
         Ok(ParticleReport {
             log_likelihood,
+            effective_fraction: effective_sample_size.clone() / count,
             effective_sample_size,
             resampled,
         })

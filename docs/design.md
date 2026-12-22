@@ -279,6 +279,17 @@ This page records the decisions that shape the code.
       included, still fails the late measurement.
     - Rejected: a threshold inside each filter (one cannot suit every sensor), and a wrapper that is
       itself a `Filter` (it would tie one gate to one filter and hide the outcome).
+33. **Health checks (#107):** `health` has independent pieces: `NisMonitor<T, M, W>` (one per stream),
+    `UncertaintyLimits<X>` (one standard deviation per tangent component, no default) and
+    `FailureCounter`. The gate counts its own rejections, and `ParticleReport` gained
+    `effective_fraction`, because after resampling the filter's own $N_{\text{eff}}$ is $N$ again.
+    - **No combined summary:** combining needs to know what losing each sensor means, which only the
+      application does.
+    - **A sliding window,** not an exponentially weighted mean: its $\chi^2_{W m}$ bounds are exact, and
+      `W` scalars per stream are cheap. The sum is recomputed at each update, so a huge NIS leaves no
+      rounding error behind when it drops out.
+    - The checks only observe, count updates and not time, and say `Undecided` until the window is full.
+      The condition number of $P$ was rejected, since it depends on units.
 
 ## Constraints
 
