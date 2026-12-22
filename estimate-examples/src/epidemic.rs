@@ -114,10 +114,6 @@ impl<const N: usize> Manifold for Positive<N> {
     type Scalar = f64;
     type Dim = Const<N>;
 
-    fn tangent_dim(&self) -> usize {
-        N
-    }
-
     /// $x \boxplus \delta = x \odot e^{\delta}$.
     fn boxplus(&self, delta: &SVector<f64, N>) -> Self {
         Self {

@@ -1,8 +1,7 @@
 //! Models for Lorenz-96 data assimilation: a chaotic ring of $n$ variables, half of them observed.
 //!
-//! The state is $x \in \mathbb{R}^n$ with $n$ chosen at run time (`DVector<f64>`, nalgebra's `Dyn`
-//! dimension), so the same models run at $n = 20$ or $n = 160$. The models are shared by the
-//! Lorenz-96 examples: the EKF and UKF baselines (#35) and the EnKF with $N < n$ members (#38).
+//! The state is $x \in \mathbb{R}^n$ as an `SVector<f64, N>`, and the models are generic over `N`, so
+//! the same code runs at $n = 20$ or $n = 160$. The models are shared by the Lorenz-96 examples: the EKF and UKF baselines (#35) and the EnKF with $N < n$ members (#38).
 //!
 //! | Item | What it is |
 //! |---|---|
@@ -27,11 +26,11 @@
 //! use estimate_examples::lorenz96::{Climatology, EveryOther, Lorenz96, TangentLinear};
 //!
 //! let model = Lorenz96::standard(0.0);
-//! let sensor = EveryOther { deviation: 1.0 };
+//! let sensor = EveryOther::<20> { deviation: 1.0 };
 //! let mut simulator = Simulator::new(1);
-//! let climatology = Climatology::new(&model, 40, 1, &mut simulator)?;
-//! let truth = climatology.starts.first().cloned().ok_or(FilterError::Degenerate)?;
-//! let mut filter = Ekf::new(climatology.mean.clone(), Dense::new(climatology.covariance.clone())?)?;
+//! let climatology = Climatology::<40>::new(&model, 1, &mut simulator)?;
+//! let truth = climatology.starts.first().copied().ok_or(FilterError::Degenerate)?;
+//! let mut filter = Ekf::new(climatology.mean, Dense::new(climatology.covariance)?)?;
 //!
 //! let truth = model.flow(&truth);
 //! let measurement = simulator.measure(&sensor, &truth)?;
@@ -47,7 +46,7 @@ use estimate::model::{
     GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, MeasurementModel, ProcessModel,
     SampleProcess,
 };
-use nalgebra::{DMatrix, DVector, SMatrix, SVector};
+use nalgebra::{SMatrix, SVector};
 use rand::Rng;
 
 use crate::Simulator;
@@ -62,45 +61,46 @@ const CYCLES_BETWEEN_STARTS: u32 = 100;
 /// $n$ in the thousands.
 const MINIMUM_CLIMATOLOGY_CYCLES: u32 = 2000;
 
-/// One variable and its neighbours on the ring: $x_{i-2}$, $x_{i-1}$, $x_i$ and $x_{i+1}$.
+/// Every variable beside its neighbours on the ring: entry $i$ holds $x_{i-2}$, $x_{i-1}$, $x_i$
+/// and $x_{i+1}$.
 #[derive(Clone, Copy, Debug)]
-struct Stencil {
+struct Stencil<const N: usize> {
     /// $x_{i-2}$.
-    second_previous: f64,
+    second_previous: SVector<f64, N>,
     /// $x_{i-1}$.
-    previous: f64,
+    previous: SVector<f64, N>,
     /// $x_i$.
-    current: f64,
+    current: SVector<f64, N>,
     /// $x_{i+1}$.
-    next: f64,
+    next: SVector<f64, N>,
 }
 
-/// Each variable of a ring with its neighbours, indices taken cyclically.
-///
-/// The ring is unrolled once, $(x_{n-2}, x_{n-1}, x_0, \dots, x_{n-1}, x_0)$, so window $i$ of
-/// four is $(x_{i-2}, x_{i-1}, x_i, x_{i+1})$. For fewer than three variables the neighbours wrap
-/// onto the variable itself.
-fn stencils(values: &[f64]) -> Vec<Stencil> {
-    let count = values.len();
-    let unrolled: Vec<f64> = values
-        .iter()
-        .cycle()
-        .skip(count.saturating_mul(2).saturating_sub(2))
-        .take(count.saturating_add(3))
-        .copied()
-        .collect();
-    unrolled
-        .windows(4)
-        .filter_map(|window| match *window {
-            [second_previous, previous, current, next] => Some(Stencil {
-                second_previous,
-                previous,
-                current,
-                next,
-            }),
-            _ => None,
-        })
-        .collect()
+impl<const N: usize> Stencil<N> {
+    /// The ring and three rotated copies of it, so indices wrap around.
+    ///
+    /// For fewer than three variables the neighbours wrap onto the variable itself.
+    fn new(ring: &SVector<f64, N>) -> Self {
+        // The rotations panic past the ring's length, which only fewer than two variables reach.
+        let places = |shift: usize| shift.checked_rem(N).unwrap_or(0);
+        let mut stencil = Self {
+            second_previous: *ring,
+            previous: *ring,
+            current: *ring,
+            next: *ring,
+        };
+        stencil.second_previous.as_mut_slice().rotate_right(places(2));
+        stencil.previous.as_mut_slice().rotate_right(places(1));
+        stencil.next.as_mut_slice().rotate_left(places(1));
+        stencil
+    }
+
+    /// $J(x) \delta$, with this the stencil of $x$; see [`Lorenz96::tangent_linear`].
+    fn tangent_linear(&self, perturbation: &SVector<f64, N>) -> SVector<f64, N> {
+        let delta = Self::new(perturbation);
+        self.previous.component_mul(&(delta.next - delta.second_previous))
+            + (self.next - self.second_previous).component_mul(&delta.previous)
+            - delta.current
+    }
 }
 
 /// The Lorenz-96 process: the flow map over one observation interval, with additive model error.
@@ -112,7 +112,7 @@ fn stencils(values: &[f64]) -> Vec<Stencil> {
 ///
 /// with cyclic indices. $\Phi_{\Delta t}$ is `substeps` classical Runge–Kutta (RK4) steps of
 /// $h$ = `time_step`, so $\Delta t = $ `substeps` $\cdot h$. The dimension $n$ is the state's, so
-/// one model serves every $n$.
+/// one model serves every $n$: the traits are implemented for every `SVector<f64, N>`.
 ///
 /// [`LinearizeProcess`] keeps its default here: $F$ by central differences, $2n$ extra flow
 /// evaluations. [`TangentLinear`] is the same process with the analytic $F$.
@@ -122,12 +122,12 @@ fn stencils(values: &[f64]) -> Vec<Stencil> {
 /// ```
 /// use estimate::model::GaussianProcess;
 /// use estimate_examples::lorenz96::Lorenz96;
-/// use nalgebra::DVector;
+/// use nalgebra::SVector;
 ///
 /// let model = Lorenz96::standard(0.0);
 /// // x_i = F for every i is a fixed point.
-/// let still = DVector::from_element(40, 8.0);
-/// assert!((model.transition(&still, &()) - &still).amax() < 1e-12);
+/// let still = SVector::<f64, 40>::repeat(8.0);
+/// assert!((model.transition(&still, &()) - still).amax() < 1e-12);
 /// ```
 // --8<-- [start:model]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,20 +199,20 @@ impl Lorenz96 {
     ///
     /// # Arguments
     ///
-    /// * `state` - The state $x$, any length; indices wrap around.
+    /// * `state` - The state $x$; indices wrap around.
     ///
     /// # Returns
     ///
-    /// $\dot x$, the same length as $x$.
+    /// $\dot x$.
     ///
     /// # Examples
     ///
     /// ```
     /// use estimate_examples::lorenz96::Lorenz96;
-    /// use nalgebra::DVector;
+    /// use nalgebra::SVector;
     ///
     /// let model = Lorenz96::standard(0.0);
-    /// let mut state = DVector::from_element(5, 8.0);
+    /// let mut state = SVector::<f64, 5>::repeat(8.0);
     /// state[0] = 9.0;
     /// let rate = model.derivative(&state);
     /// // ẋ₀ = (x₁ − x₃) x₄ − x₀ + F = (8 − 8)·8 − 9 + 8.
@@ -220,13 +220,9 @@ impl Lorenz96 {
     /// // ẋ₁ = (x₂ − x₄) x₀ − x₁ + F = 0; ẋ₂ = (x₃ − x₀) x₁ − x₂ + F = −8.
     /// assert_eq!((rate[1], rate[2]), (0.0, -8.0));
     /// ```
-    pub fn derivative(&self, state: &DVector<f64>) -> DVector<f64> {
-        DVector::from_vec(
-            stencils(state.as_slice())
-                .iter()
-                .map(|x| (x.next - x.second_previous) * x.previous - x.current + self.forcing)
-                .collect(),
-        )
+    pub fn derivative<const N: usize>(&self, state: &SVector<f64, N>) -> SVector<f64, N> {
+        let x = Stencil::new(state);
+        ((x.next - x.second_previous).component_mul(&x.previous) - x.current).add_scalar(self.forcing)
     }
     // --8<-- [end:derivative]
 
@@ -242,7 +238,7 @@ impl Lorenz96 {
     /// # Arguments
     ///
     /// * `state` - The state $x$ the derivative is linearized at.
-    /// * `perturbation` - The perturbation $\delta$, the same length as $x$.
+    /// * `perturbation` - The perturbation $\delta$.
     ///
     /// # Returns
     ///
@@ -252,19 +248,21 @@ impl Lorenz96 {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Lorenz96;
-    /// use nalgebra::DVector;
+    /// use nalgebra::SVector;
     ///
     /// let model = Lorenz96::standard(0.0);
-    /// let state = DVector::from_fn(6, |index, _| index as f64);
-    /// let perturbation = DVector::from_fn(6, |index, _| if index == 2 { 1e-6 } else { 0.0 });
+    /// let state = SVector::<f64, 6>::from_fn(|index, _| index as f64);
+    /// let perturbation = SVector::<f64, 6>::from_fn(|index, _| if index == 2 { 1e-6 } else { 0.0 });
     /// // J δ matches the change in ẋ to first order.
-    /// let change = model.derivative(&(&state + &perturbation)) - model.derivative(&state);
+    /// let change = model.derivative(&(state + perturbation)) - model.derivative(&state);
     /// assert!((model.tangent_linear(&state, &perturbation) - change).amax() < 1e-12);
     /// ```
-    pub fn tangent_linear(&self, state: &DVector<f64>, perturbation: &DVector<f64>) -> DVector<f64> {
-        let mut product = Vec::with_capacity(state.len());
-        apply_tangent_linear(&coefficients(state), perturbation.as_slice(), &mut product);
-        DVector::from_vec(product)
+    pub fn tangent_linear<const N: usize>(
+        &self,
+        state: &SVector<f64, N>,
+        perturbation: &SVector<f64, N>,
+    ) -> SVector<f64, N> {
+        Stencil::new(state).tangent_linear(perturbation)
     }
 
     /// The flow map $\Phi_{\Delta t}$: `substeps` RK4 steps of $h$.
@@ -289,23 +287,23 @@ impl Lorenz96 {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Lorenz96;
-    /// use nalgebra::DVector;
+    /// use nalgebra::SVector;
     ///
     /// let coarse = Lorenz96::standard(0.0);
     /// let fine = Lorenz96 { time_step: 0.001, substeps: 50, ..coarse };
-    /// let state = DVector::from_fn(40, |index, _| 8.0 + if index == 0 { 0.5 } else { 0.0 });
+    /// let state = SVector::<f64, 40>::from_fn(|index, _| 8.0 + if index == 0 { 0.5 } else { 0.0 });
     /// // RK4 at h = 0.01 is accurate to well below the observation noise.
     /// assert!((coarse.flow(&state) - fine.flow(&state)).amax() < 1e-6);
     /// ```
     // --8<-- [start:flow]
-    pub fn flow(&self, state: &DVector<f64>) -> DVector<f64> {
+    pub fn flow<const N: usize>(&self, state: &SVector<f64, N>) -> SVector<f64, N> {
         let step = self.time_step;
-        let mut state = state.clone();
+        let mut state = *state;
         for _ in 0..self.substeps {
             let first = self.derivative(&state);
-            let second = self.derivative(&(&state + &first * (step / 2.0)));
-            let third = self.derivative(&(&state + &second * (step / 2.0)));
-            let fourth = self.derivative(&(&state + &third * step));
+            let second = self.derivative(&(state + first * (step / 2.0)));
+            let third = self.derivative(&(state + second * (step / 2.0)));
+            let fourth = self.derivative(&(state + third * step));
             state += (first + second * 2.0 + third * 2.0 + fourth) * (step / 6.0);
         }
         state
@@ -342,30 +340,30 @@ impl Lorenz96 {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Lorenz96;
-    /// use nalgebra::DVector;
+    /// use nalgebra::SVector;
     ///
     /// let model = Lorenz96::standard(0.0);
-    /// let state = DVector::from_fn(40, |index, _| 8.0 + (index as f64).sin());
+    /// let state = SVector::<f64, 40>::from_fn(|index, _| 8.0 + (index as f64).sin());
     /// let (next, jacobian) = model.flow_and_jacobian(&state);
     /// assert_eq!(next, model.flow(&state));
     /// assert_eq!(jacobian.shape(), (40, 40));
     /// ```
-    pub fn flow_and_jacobian(&self, state: &DVector<f64>) -> (DVector<f64>, DMatrix<f64>) {
+    pub fn flow_and_jacobian<const N: usize>(&self, state: &SVector<f64, N>) -> (SVector<f64, N>, SMatrix<f64, N, N>) {
         let step = self.time_step;
-        let mut state = state.clone();
-        let mut jacobian = DMatrix::identity(state.len(), state.len());
+        let mut state = *state;
+        let mut jacobian = SMatrix::<f64, N, N>::identity();
         for _ in 0..self.substeps {
             let first = self.derivative(&state);
             let first_tangent = tangent_linear_columns(&state, &jacobian);
-            let second_state = &state + &first * (step / 2.0);
+            let second_state = state + first * (step / 2.0);
             let second = self.derivative(&second_state);
-            let second_tangent = tangent_linear_columns(&second_state, &(&jacobian + &first_tangent * (step / 2.0)));
-            let third_state = &state + &second * (step / 2.0);
+            let second_tangent = tangent_linear_columns(&second_state, &(jacobian + first_tangent * (step / 2.0)));
+            let third_state = state + second * (step / 2.0);
             let third = self.derivative(&third_state);
-            let third_tangent = tangent_linear_columns(&third_state, &(&jacobian + &second_tangent * (step / 2.0)));
-            let fourth_state = &state + &third * step;
+            let third_tangent = tangent_linear_columns(&third_state, &(jacobian + second_tangent * (step / 2.0)));
+            let fourth_state = state + third * step;
             let fourth = self.derivative(&fourth_state);
-            let fourth_tangent = tangent_linear_columns(&fourth_state, &(&jacobian + &third_tangent * step));
+            let fourth_tangent = tangent_linear_columns(&fourth_state, &(jacobian + third_tangent * step));
             state += (first + second * 2.0 + third * 2.0 + fourth) * (step / 6.0);
             jacobian += (first_tangent + second_tangent * 2.0 + third_tangent * 2.0 + fourth_tangent) * (step / 6.0);
         }
@@ -374,85 +372,31 @@ impl Lorenz96 {
 }
 
 /// $J(x) M$, the tangent-linear model applied to each column of $M$.
-fn tangent_linear_columns(state: &DVector<f64>, tangents: &DMatrix<f64>) -> DMatrix<f64> {
-    let coefficients = coefficients(state);
-    let mut entries = Vec::with_capacity(tangents.len());
-    // Column-major storage: each chunk of n entries is one column of M.
-    for column in tangents.as_slice().chunks(state.len().max(1)) {
-        apply_tangent_linear(&coefficients, column, &mut entries);
+fn tangent_linear_columns<const N: usize>(
+    state: &SVector<f64, N>,
+    tangents: &SMatrix<f64, N, N>,
+) -> SMatrix<f64, N, N> {
+    let stencil = Stencil::new(state);
+    let mut product = SMatrix::<f64, N, N>::zeros();
+    for (mut column, tangent) in product.column_iter_mut().zip(tangents.column_iter()) {
+        column.copy_from(&stencil.tangent_linear(&tangent.into_owned()));
     }
-    DMatrix::from_vec(tangents.nrows(), tangents.ncols(), entries)
-}
-
-/// The non-constant entries of each row of $J(x)$: $x_{i-1}$ and $x_{i+1} - x_{i-2}$.
-fn coefficients(state: &DVector<f64>) -> Vec<(f64, f64)> {
-    stencils(state.as_slice())
-        .iter()
-        .map(|x| (x.previous, x.next - x.second_previous))
-        .collect()
-}
-
-/// Appends $J \delta$ to `product`, with $J$ given by its [`coefficients`]:
-/// $(J \delta)_i = x_{i-1} (\delta_{i+1} - \delta_{i-2}) + (x_{i+1} - x_{i-2})\, \delta_{i-1} - \delta_i$.
-fn apply_tangent_linear(coefficients: &[(f64, f64)], perturbation: &[f64], product: &mut Vec<f64>) {
-    product.extend(
-        coefficients
-            .iter()
-            .zip(&stencils(perturbation))
-            .map(|(&(previous, difference), delta)| {
-                previous * (delta.next - delta.second_previous) + difference * delta.previous - delta.current
-            }),
-    );
+    product
 }
 
 // --8<-- [start:process]
-// Layer 1, what the model is: a process on a state whose length is set at run time. The
+// Layer 1, what the model is: a process on a state of any dimension N, fixed at compile time. The
 // observation interval is fixed and nothing drives the system, so there is no input.
-impl ProcessModel<DVector<f64>> for Lorenz96 {
+impl<const N: usize> ProcessModel<SVector<f64, N>> for Lorenz96 {
     type Input = ();
 }
 
 // Layer 2, what it can compute: the mean f(x) and the covariance Q. The EKF and the UKF call
 // both in `predict`; the UKF calls `transition` once per sigma point.
-impl GaussianProcess<DVector<f64>> for Lorenz96 {
-    /// $f(x) = \Phi_{\Delta t}(x)$.
-    fn transition(&self, state: &DVector<f64>, _input: &()) -> DVector<f64> {
-        self.flow(state)
-    }
-
-    /// $Q = q I_n$.
-    fn process_noise(&self, state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
-        DMatrix::identity(state.len(), state.len()) * self.model_error
-    }
-}
-
-// What the EKF also needs: the Jacobian F. The impl is empty, so `transition_jacobian` keeps
-// its default: central differences of `transition`, 2n extra flow evaluations per predict.
-impl LinearizeProcess<DVector<f64>> for Lorenz96 {}
-// --8<-- [end:process]
-
-// The same model on a fixed-size state, for any dimension N known at compile time. The state is
-// a stack-allocated `SVector<f64, N>`, nothing is allocated, and a state of the wrong length
-// does not compile. This is the "Fixed size" tab on the Lorenz-96 page; the examples run the
-// dynamic impls above, because their dimension is a command-line option.
-// --8<-- [start:process_fixed]
-impl<const N: usize> ProcessModel<SVector<f64, N>> for Lorenz96 {
-    type Input = ();
-}
-
 impl<const N: usize> GaussianProcess<SVector<f64, N>> for Lorenz96 {
-    /// $f(x) = \Phi_{\Delta t}(x)$: the same RK4 substeps, on stack vectors.
+    /// $f(x) = \Phi_{\Delta t}(x)$.
     fn transition(&self, state: &SVector<f64, N>, _input: &()) -> SVector<f64, N> {
-        let step = self.time_step;
-        let mut state = *state;
-        for _ in 0..self.substeps {
-            let first = self.fixed_derivative(&state);
-            let second = self.fixed_derivative(&(state + first * (step / 2.0)));
-            let third = self.fixed_derivative(&(state + second * (step / 2.0)));
-            let fourth = self.fixed_derivative(&(state + third * step));
-            state += (first + second * 2.0 + third * 2.0 + fourth) * (step / 6.0);
-        }
-        state
+        self.flow(state)
     }
 
     /// $Q = q I_n$. The size comes from the type, not from the state.
@@ -461,24 +405,10 @@ impl<const N: usize> GaussianProcess<SVector<f64, N>> for Lorenz96 {
     }
 }
 
+// What the EKF also needs: the Jacobian F. The impl is empty, so `transition_jacobian` keeps
+// its default: central differences of `transition`, 2n extra flow evaluations per predict.
 impl<const N: usize> LinearizeProcess<SVector<f64, N>> for Lorenz96 {}
-
-impl Lorenz96 {
-    /// $\dot x_i = (x_{i+1} - x_{i-2})\, x_{i-1} - x_i + F$ on a fixed-size state.
-    fn fixed_derivative<const N: usize>(&self, state: &SVector<f64, N>) -> SVector<f64, N> {
-        // The ring, started `shift` places on: `ring(1)` yields x_{i+1} where `ring(0)` yields x_i.
-        let ring = |shift: usize| state.iter().copied().cycle().skip(shift);
-        let rates = ring(N.saturating_sub(2))
-            .zip(ring(N.saturating_sub(1)))
-            .zip(ring(0))
-            .zip(ring(1))
-            .map(|(((second_previous, previous), current), next)| {
-                (next - second_previous) * previous - current + self.forcing
-            });
-        SVector::from_iterator(rates)
-    }
-}
-// --8<-- [end:process_fixed]
+// --8<-- [end:process]
 
 /// The Lorenz-96 process with the analytic Jacobian.
 ///
@@ -492,10 +422,10 @@ impl Lorenz96 {
 /// use estimate::FilterError;
 /// use estimate::model::LinearizeProcess;
 /// use estimate_examples::lorenz96::{Lorenz96, TangentLinear};
-/// use nalgebra::DVector;
+/// use nalgebra::SVector;
 ///
 /// let model = Lorenz96::standard(0.0);
-/// let state = DVector::from_fn(40, |index, _| 8.0 + (index as f64).cos());
+/// let state = SVector::<f64, 40>::from_fn(|index, _| 8.0 + (index as f64).cos());
 /// let analytic = TangentLinear(model).transition_jacobian(&state, &())?;
 /// let finite_differences = model.transition_jacobian(&state, &())?;
 /// assert!((analytic - finite_differences).amax() < 1e-6);
@@ -506,28 +436,28 @@ impl Lorenz96 {
 pub struct TangentLinear(pub Lorenz96);
 
 // Layer 1: the same state and input as the model it wraps.
-impl ProcessModel<DVector<f64>> for TangentLinear {
+impl<const N: usize> ProcessModel<SVector<f64, N>> for TangentLinear {
     type Input = ();
 }
 
 // Layer 2: the same f and Q, passed straight through.
-impl GaussianProcess<DVector<f64>> for TangentLinear {
+impl<const N: usize> GaussianProcess<SVector<f64, N>> for TangentLinear {
     /// $f(x) = \Phi_{\Delta t}(x)$, from the wrapped model.
-    fn transition(&self, state: &DVector<f64>, input: &()) -> DVector<f64> {
+    fn transition(&self, state: &SVector<f64, N>, input: &()) -> SVector<f64, N> {
         self.0.transition(state, input)
     }
 
     /// $Q = q I_n$, from the wrapped model.
-    fn process_noise(&self, state: &DVector<f64>, input: &()) -> DMatrix<f64> {
+    fn process_noise(&self, state: &SVector<f64, N>, input: &()) -> SMatrix<f64, N, N> {
         self.0.process_noise(state, input)
     }
 }
 
 // The one capability that differs: the EKF's `predict` gets the analytic Jacobian. A model
 // may return an error here, and the filter passes it on.
-impl LinearizeProcess<DVector<f64>> for TangentLinear {
+impl<const N: usize> LinearizeProcess<SVector<f64, N>> for TangentLinear {
     /// $F = M = \partial \Phi_{\Delta t} / \partial x$, integrated alongside the state.
-    fn transition_jacobian(&self, state: &DVector<f64>, _input: &()) -> Result<DMatrix<f64>, FilterError> {
+    fn transition_jacobian(&self, state: &SVector<f64, N>, _input: &()) -> Result<SMatrix<f64, N, N>, FilterError> {
         let (_, jacobian) = self.0.flow_and_jacobian(state);
         if jacobian.iter().all(|entry| entry.is_finite()) {
             Ok(jacobian)
@@ -555,11 +485,11 @@ impl LinearizeProcess<DVector<f64>> for TangentLinear {
 /// use estimate::FilterError;
 /// use estimate::model::SampleProcess;
 /// use estimate_examples::lorenz96::{Lorenz96, Sampled};
-/// use nalgebra::DVector;
+/// use nalgebra::SVector;
 /// use rand::SeedableRng;
 /// use rand::rngs::StdRng;
 ///
-/// let state = DVector::from_fn(40, |index, _| 8.0 + (index as f64).sin());
+/// let state = SVector::<f64, 40>::from_fn(|index, _| 8.0 + (index as f64).sin());
 /// let mut rng = StdRng::seed_from_u64(1);
 /// // With q = 0 a draw is the flow map itself.
 /// let perfect = Sampled(Lorenz96::standard(0.0)).sample(&state, &(), &mut rng)?;
@@ -571,21 +501,21 @@ impl LinearizeProcess<DVector<f64>> for TangentLinear {
 pub struct Sampled(pub Lorenz96);
 
 // Layer 1: the same state and input as the model it wraps.
-impl ProcessModel<DVector<f64>> for Sampled {
+impl<const N: usize> ProcessModel<SVector<f64, N>> for Sampled {
     type Input = ();
 }
 
 // Layer 2: one random draw of the next state, written directly. The EnKF calls `sample` once
 // per member in `predict`, with its own generator. `Sampled` has no `GaussianProcess` impl; if
 // it had one, the library's blanket `SampleProcess` would conflict with this one.
-impl SampleProcess<DVector<f64>> for Sampled {
+impl<const N: usize> SampleProcess<SVector<f64, N>> for Sampled {
     /// A draw $x' = \Phi_{\Delta t}(x) + \sqrt{q}\, \xi$.
     fn sample<R: rand::Rng + ?Sized>(
         &self,
-        state: &DVector<f64>,
+        state: &SVector<f64, N>,
         _input: &(),
         rng: &mut R,
-    ) -> Result<DVector<f64>, FilterError> {
+    ) -> Result<SVector<f64, N>, FilterError> {
         let mut next = self.0.flow(state);
         if self.0.model_error > 0.0 {
             let deviation = self.0.model_error.sqrt();
@@ -625,54 +555,69 @@ fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
 /// filter, which evaluates $h$ on every member once per observed component. The EKF's
 /// [`LinearizeMeasurement`] gets the exact $H$.
 ///
+/// `M` is the measurement dimension $m$. Stable Rust cannot compute it from the state's `N` in a
+/// type, so it is written out, and an `M` other than $\lceil n / 2 \rceil$ does not compile.
+///
 /// # Examples
 ///
 /// ```
 /// use estimate::FilterError;
 /// use estimate::model::{GaussianMeasurement, LinearizeMeasurement};
 /// use estimate_examples::lorenz96::EveryOther;
-/// use nalgebra::DVector;
+/// use nalgebra::{SVector, Vector3};
 ///
-/// let sensor = EveryOther { deviation: 1.0 };
-/// let state = DVector::from_vec(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
-/// assert_eq!(sensor.observe(&state), DVector::from_vec(vec![0.0, 2.0, 4.0]));
-/// assert_eq!(sensor.observation_jacobian(&state)? * &state, sensor.observe(&state));
+/// // M = 3 observed components of an N = 6 state.
+/// let sensor = EveryOther::<3> { deviation: 1.0 };
+/// let state = SVector::<f64, 6>::from_fn(|index, _| index as f64);
+/// assert_eq!(sensor.observe(&state), Vector3::new(0.0, 2.0, 4.0));
+/// assert_eq!(sensor.observation_jacobian(&state)? * state, sensor.observe(&state));
 /// # Ok::<(), FilterError>(())
 /// ```
 // --8<-- [start:every_other]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EveryOther {
+pub struct EveryOther<const M: usize> {
     /// The observation noise $\sigma_o$.
     pub deviation: f64,
 }
 
-// Layer 1, what the model is: a measurement of a run-time-sized state, itself a vector whose
-// length (half the state's) is set at run time.
-impl MeasurementModel<DVector<f64>> for EveryOther {
-    type Z = DVector<f64>;
+impl<const M: usize> EveryOther<M> {
+    /// Fails the build unless `M` is half the state dimension `N`, rounded up.
+    const fn assert_observes<const N: usize>() {
+        const {
+            assert!(
+                M == N.div_ceil(2),
+                "EveryOther<M> observes M = ceil(N / 2) of N variables"
+            );
+        }
+    }
+}
+
+// Layer 1, what the model is: a measurement of an N-dimensional state, itself an M-vector.
+impl<const N: usize, const M: usize> MeasurementModel<SVector<f64, N>> for EveryOther<M> {
+    type Z = SVector<f64, M>;
 }
 
 // Layer 2, what it can compute: the mean h(x) and the covariance R. Every filter here calls
 // both in `update`: the EKF, the UKF and the EnKF.
-impl GaussianMeasurement<DVector<f64>> for EveryOther {
+impl<const N: usize, const M: usize> GaussianMeasurement<SVector<f64, N>> for EveryOther<M> {
     /// $h(x) = (x_0, x_2, x_4, \dots)$.
-    fn observe(&self, state: &DVector<f64>) -> DVector<f64> {
-        DVector::from_vec(state.iter().step_by(2).copied().collect())
+    fn observe(&self, state: &SVector<f64, N>) -> SVector<f64, M> {
+        Self::assert_observes::<N>();
+        SVector::from_iterator(state.iter().step_by(2).copied())
     }
 
     /// $R = \sigma_o^2 I_m$.
-    fn measurement_noise(&self, state: &DVector<f64>) -> DMatrix<f64> {
-        let observed = state.len().div_ceil(2);
-        DMatrix::identity(observed, observed) * self.deviation.powi(2)
+    fn measurement_noise(&self, _state: &SVector<f64, N>) -> SMatrix<f64, M, M> {
+        SMatrix::identity() * self.deviation.powi(2)
     }
 }
 
 // What the EKF also needs: the Jacobian H, here exact and constant.
-impl LinearizeMeasurement<DVector<f64>> for EveryOther {
+impl<const N: usize, const M: usize> LinearizeMeasurement<SVector<f64, N>> for EveryOther<M> {
     /// $H$: row $j$ is $e_{2j}^\top$ (0-based).
-    fn observation_jacobian(&self, state: &DVector<f64>) -> Result<DMatrix<f64>, FilterError> {
-        let dimension = state.len();
-        Ok(DMatrix::from_fn(dimension.div_ceil(2), dimension, |row, column| {
+    fn observation_jacobian(&self, _state: &SVector<f64, N>) -> Result<SMatrix<f64, M, N>, FilterError> {
+        Self::assert_observes::<N>();
+        Ok(SMatrix::from_fn(|row, column| {
             if column.checked_sub(row) == Some(row) { 1.0 } else { 0.0 }
         }))
     }
@@ -715,7 +660,7 @@ pub const fn is_observed(index: usize) -> bool {
 /// use estimate_examples::Simulator;
 /// use estimate_examples::lorenz96::{Climatology, Lorenz96};
 ///
-/// let climatology = Climatology::new(&Lorenz96::standard(0.0), 40, 3, &mut Simulator::new(5))?;
+/// let climatology = Climatology::<40>::new(&Lorenz96::standard(0.0), 3, &mut Simulator::new(5))?;
 /// assert_eq!(climatology.starts.len(), 3);
 /// // At F = 8 each variable has mean about 2.3 and standard deviation about 3.6.
 /// assert!((climatology.mean.mean() - 2.3).abs() < 0.3);
@@ -723,16 +668,16 @@ pub const fn is_observed(index: usize) -> bool {
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq)]
-pub struct Climatology {
+pub struct Climatology<const N: usize> {
     /// One initial truth per run, each 100 cycles after the last.
-    pub starts: Vec<DVector<f64>>,
+    pub starts: Vec<SVector<f64, N>>,
     /// The time-averaged state.
-    pub mean: DVector<f64>,
+    pub mean: SVector<f64, N>,
     /// The time-averaged covariance about the mean, $n \times n$.
-    pub covariance: DMatrix<f64>,
+    pub covariance: SMatrix<f64, N, N>,
 }
 
-impl Climatology {
+impl<const N: usize> Climatology<N> {
     /// Runs the model freely, keeping initial truths and averaging the climatology.
     ///
     /// The free run uses the flow map without model error.
@@ -740,7 +685,6 @@ impl Climatology {
     /// # Arguments
     ///
     /// * `model` - The process; only its flow map is used.
-    /// * `dimension` - The state dimension $n$.
     /// * `runs` - How many initial truths to keep.
     /// * `simulator` - The random stream for the free run's random start.
     ///
@@ -760,14 +704,14 @@ impl Climatology {
     /// use estimate_examples::Simulator;
     /// use estimate_examples::lorenz96::{Climatology, Lorenz96};
     ///
-    /// let climatology = Climatology::new(&Lorenz96::standard(0.0), 20, 2, &mut Simulator::new(5))?;
+    /// let climatology = Climatology::<20>::new(&Lorenz96::standard(0.0), 2, &mut Simulator::new(5))?;
     /// assert_eq!(climatology.covariance.shape(), (20, 20));
     /// let blown_up = Lorenz96 { time_step: 2.0, ..Lorenz96::standard(0.0) };
-    /// assert_eq!(Climatology::new(&blown_up, 20, 2, &mut Simulator::new(5)), Err(FilterError::NonFinite));
+    /// assert_eq!(Climatology::<20>::new(&blown_up, 2, &mut Simulator::new(5)), Err(FilterError::NonFinite));
     /// # Ok::<(), FilterError>(())
     /// ```
-    pub fn new(model: &Lorenz96, dimension: usize, runs: u32, simulator: &mut Simulator) -> Result<Self, FilterError> {
-        let mut state = DVector::from_fn(dimension, |_, _| model.forcing + simulator.standard_normal());
+    pub fn new(model: &Lorenz96, runs: u32, simulator: &mut Simulator) -> Result<Self, FilterError> {
+        let mut state = SVector::<f64, N>::from_fn(|_, _| model.forcing + simulator.standard_normal());
         for _ in 0..SPIN_UP_CYCLES {
             state = model.flow(&state);
         }
@@ -775,18 +719,18 @@ impl Climatology {
             .saturating_mul(CYCLES_BETWEEN_STARTS)
             .max(MINIMUM_CLIMATOLOGY_CYCLES);
         let mut starts = Vec::new();
-        let mut sum = DVector::zeros(dimension);
-        let mut sum_of_products = DMatrix::zeros(dimension, dimension);
+        let mut sum = SVector::<f64, N>::zeros();
+        let mut sum_of_products = SMatrix::<f64, N, N>::zeros();
         for cycle in 1..=cycles {
             state = model.flow(&state);
             if !state.iter().all(|entry| entry.is_finite()) {
                 return Err(FilterError::NonFinite);
             }
-            sum += &state;
+            sum += state;
             sum_of_products.ger(1.0, &state, &state, 1.0);
             if cycle.is_multiple_of(CYCLES_BETWEEN_STARTS) && starts.len() < usize::try_from(runs).unwrap_or(usize::MAX)
             {
-                starts.push(state.clone());
+                starts.push(state);
             }
         }
         let count = f64::from(cycles);
@@ -819,11 +763,11 @@ impl Climatology {
 ///
 /// ```
 /// use estimate_examples::lorenz96::Skill;
-/// use nalgebra::DVector;
+/// use nalgebra::Vector4;
 ///
 /// let mut skill = Skill::default();
 /// // Error 1 in the observed variables, 3 in the unobserved; variance 5 per variable.
-/// skill.record(&DVector::from_vec(vec![1.0, 3.0, 1.0, 3.0]), 20.0);
+/// skill.record(&Vector4::new(1.0, 3.0, 1.0, 3.0), 20.0);
 /// assert_eq!(skill.rmse(), 5.0_f64.sqrt());
 /// assert_eq!(skill.unobserved_rmse(), 3.0);
 /// assert_eq!(skill.spread_skill_ratio(), 1.0);
@@ -852,16 +796,16 @@ impl Skill {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Skill;
-    /// use nalgebra::DVector;
+    /// use nalgebra::Vector2;
     ///
     /// let mut skill = Skill::default();
-    /// skill.record(&DVector::from_vec(vec![2.0, 0.0]), 2.0);
-    /// skill.record(&DVector::from_vec(vec![0.0, 0.0]), 2.0);
+    /// skill.record(&Vector2::new(2.0, 0.0), 2.0);
+    /// skill.record(&Vector2::new(0.0, 0.0), 2.0);
     /// assert_eq!(skill.rmse(), 1.0);
     /// assert_eq!(skill.spread(), 1.0);
     /// ```
-    pub fn record(&mut self, error: &DVector<f64>, covariance_trace: f64) {
-        let dimension = f64::from(u32::try_from(error.len()).unwrap_or(u32::MAX));
+    pub fn record<const N: usize>(&mut self, error: &SVector<f64, N>, covariance_trace: f64) {
+        let dimension = f64::from(u32::try_from(N).unwrap_or(u32::MAX));
         let (unobserved_sum, unobserved_count) = error
             .iter()
             .enumerate()
@@ -902,10 +846,10 @@ impl Skill {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Skill;
-    /// use nalgebra::DVector;
+    /// use nalgebra::Vector2;
     ///
     /// let mut skill = Skill::default();
-    /// skill.record(&DVector::from_vec(vec![5.0, 2.0]), 1.0);
+    /// skill.record(&Vector2::new(5.0, 2.0), 1.0);
     /// assert_eq!(skill.unobserved_rmse(), 2.0);
     /// ```
     pub fn unobserved_rmse(&self) -> f64 {
@@ -922,10 +866,10 @@ impl Skill {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Skill;
-    /// use nalgebra::DVector;
+    /// use nalgebra::Vector4;
     ///
     /// let mut skill = Skill::default();
-    /// skill.record(&DVector::zeros(4), 16.0);
+    /// skill.record(&Vector4::zeros(), 16.0);
     /// assert_eq!(skill.spread(), 2.0);
     /// ```
     pub fn spread(&self) -> f64 {
@@ -942,10 +886,10 @@ impl Skill {
     ///
     /// ```
     /// use estimate_examples::lorenz96::Skill;
-    /// use nalgebra::DVector;
+    /// use nalgebra::Vector2;
     ///
     /// let mut skill = Skill::default();
-    /// skill.record(&DVector::from_vec(vec![2.0, 2.0]), 2.0);
+    /// skill.record(&Vector2::new(2.0, 2.0), 2.0);
     /// assert_eq!(skill.spread_skill_ratio(), 0.5);
     /// ```
     pub fn spread_skill_ratio(&self) -> f64 {
@@ -959,27 +903,31 @@ mod tests {
     use proptest::prelude::*;
 
     /// A state on the attractor.
-    fn on_attractor(dimension: usize, seed: u64) -> DVector<f64> {
+    fn on_attractor<const N: usize>(seed: u64) -> SVector<f64, N> {
         let model = Lorenz96::standard(0.0);
-        let climatology = Climatology::new(&model, dimension, 1, &mut Simulator::new(seed)).unwrap();
+        let climatology = Climatology::new(&model, 1, &mut Simulator::new(seed)).unwrap();
         climatology.starts.into_iter().next().unwrap()
     }
 
-    #[test]
-    fn the_fixed_size_model_matches_the_dynamic_one() {
-        let model = Lorenz96::standard(0.1);
-        let dynamic = DVector::from_iterator(40, (0..40_u32).map(|index| 8.0 + f64::from(index).sin()));
-        let fixed = SVector::<f64, 40>::from_column_slice(dynamic.as_slice());
-        let (next_dynamic, next_fixed) = (model.transition(&dynamic, &()), model.transition(&fixed, &()));
-        assert_eq!(next_dynamic.as_slice(), next_fixed.as_slice());
-        assert_eq!(
-            model.process_noise(&dynamic, &()).as_slice(),
-            model.process_noise(&fixed, &()).as_slice()
-        );
-        // Both linearize by the same central differences.
-        let jacobian_dynamic = model.transition_jacobian(&dynamic, &()).unwrap();
-        let jacobian_fixed = model.transition_jacobian(&fixed, &()).unwrap();
-        assert_eq!(jacobian_dynamic.as_slice(), jacobian_fixed.as_slice());
+    /// Runs a check with 64 MiB of stack: a debug build holds dozens of $n \times n$ temporaries at
+    /// once, more than a test thread's 2 MiB for $n = 80$.
+    fn on_large_stack<T: Send + 'static>(check: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    /// The largest difference between the tangent-linear and the finite-difference Jacobian,
+    /// relative to the largest entry.
+    fn jacobian_difference<const N: usize>(seed: u64) -> f64 {
+        let model = Lorenz96::standard(0.0);
+        let state = on_attractor::<N>(seed);
+        let analytic = TangentLinear(model).transition_jacobian(&state, &()).unwrap();
+        let finite_differences = model.transition_jacobian(&state, &()).unwrap();
+        (analytic - finite_differences).amax() / analytic.amax()
     }
 
     // --8<-- [start:jacobian_test]
@@ -989,13 +937,14 @@ mod tests {
         /// The tangent-linear Jacobian matches the library's central differences, at states on
         /// the attractor and at every dimension the examples use.
         #[test]
-        fn tangent_linear_matches_finite_differences(seed in 0_u64..1000, dimension in prop::sample::select(vec![4_usize, 20, 40, 80])) {
-            let model = Lorenz96::standard(0.0);
-            let state = on_attractor(dimension, seed);
-            let analytic = TangentLinear(model).transition_jacobian(&state, &()).unwrap();
-            let finite_differences = model.transition_jacobian(&state, &()).unwrap();
-            let difference = (&analytic - &finite_differences).amax();
-            prop_assert!(difference < 1e-7 * analytic.amax(), "largest difference {difference:e}");
+        fn tangent_linear_matches_finite_differences(seed in 0_u64..1000) {
+            let differences = on_large_stack(move || [
+                jacobian_difference::<4>(seed),
+                jacobian_difference::<20>(seed),
+                jacobian_difference::<40>(seed),
+                jacobian_difference::<80>(seed),
+            ]);
+            prop_assert!(differences.iter().all(|&difference| difference < 1e-7), "{differences:?}");
         }
     }
     // --8<-- [end:jacobian_test]
@@ -1004,7 +953,7 @@ mod tests {
     #[test]
     fn flow_and_jacobian_agrees_with_flow() {
         let model = Lorenz96::standard(0.0);
-        let state = on_attractor(40, 3);
+        let state = on_attractor::<40>(3);
         assert_eq!(model.flow_and_jacobian(&state).0, model.flow(&state));
     }
 
@@ -1012,14 +961,14 @@ mod tests {
     #[test]
     fn sampled_noise_has_variance_q() {
         let model = Lorenz96::standard(0.25);
-        let state = on_attractor(40, 4);
+        let state = on_attractor::<40>(4);
         let flow = model.flow(&state);
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(9);
         let draws = 2000;
         let mut sum_of_squares = 0.0;
         for _ in 0..draws {
             let next = Sampled(model).sample(&state, &(), &mut rng).unwrap();
-            sum_of_squares += (next - &flow).norm_squared();
+            sum_of_squares += (next - flow).norm_squared();
         }
         let variance = sum_of_squares / (f64::from(draws) * 40.0);
         assert!((variance - 0.25).abs() < 0.01, "variance {variance}");
@@ -1033,14 +982,14 @@ mod tests {
             ..Lorenz96::standard(0.0)
         };
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
-        let state = DVector::from_element(8, 8.0);
+        let state = SVector::<f64, 8>::repeat(8.0);
         assert_eq!(
             Sampled(model).sample(&state, &(), &mut rng),
             Err(FilterError::NonFinite)
         );
         assert!(
             TangentLinear(model)
-                .transition_jacobian(&DVector::from_element(8, f64::NAN), &())
+                .transition_jacobian(&SVector::<f64, 8>::repeat(f64::NAN), &())
                 .is_err()
         );
     }

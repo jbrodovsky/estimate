@@ -268,8 +268,8 @@ type History<F, M, Time, const N: usize> =
 ///   history and the time are unchanged. Undoing a failed replay recomputes the old snapshots,
 ///   which is why [`Models`] must be deterministic.
 /// - **Cost.** Memory is `N` slots, each large enough for a clone of the filter, plus the stored
-///   inputs and measurements, with no allocation (it builds without `alloc`). Only predicts hold a
-///   clone, so a filter that keeps its data on the heap (`ParticleVec`) uses heap memory for the
+///   inputs and measurements, with no allocation. Only predicts hold a clone,
+///   so a filter that keeps its data on the heap (a `Vec` of particles) uses heap memory for the
 ///   stored predicts alone. A late measurement costs one replay of the steps after it, and a batch
 ///   one replay from its oldest stamp. For a large filter (particles) or a long delay, the
 ///   delayed-horizon estimator is the cheaper, approximate alternative.
@@ -1825,9 +1825,6 @@ where
         let Ok(delayed) = self.filter.estimate() else {
             return;
         };
-        if delayed.tangent_dim() != self.delayed_output.tangent_dim() {
-            return;
-        }
         let correction = delayed.boxminus(&self.delayed_output) * self.correction_gain.clone();
         if !correction.iter().all(ComplexField::is_finite) {
             return;

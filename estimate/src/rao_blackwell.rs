@@ -112,7 +112,7 @@
 use core::marker::PhantomData;
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField, U1};
+use nalgebra::{DefaultAllocator, DimName, OMatrix, OVector, RealField};
 use rand_core::Rng;
 
 use crate::FilterError;
@@ -167,7 +167,7 @@ pub struct Conditional<N, F> {
 /// assert_eq!(step.base, 3.0);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NonlinearStep<N, T: RealField, C: Dim, L: Dim>
+pub struct NonlinearStep<N, T: RealField, C: DimName, L: DimName>
 where
     DefaultAllocator: Allocator<C, L> + Allocator<C, C>,
 {
@@ -205,7 +205,7 @@ where
     pub fn uncoupled(base: N) -> Self {
         Self {
             base,
-            coupling: OMatrix::<T, nalgebra::U0, L>::zeros_generic(nalgebra::U0, L::name()),
+            coupling: OMatrix::<T, nalgebra::U0, L>::zeros(),
             noise: OMatrix::<T, nalgebra::U0, nalgebra::U0>::zeros(),
         }
     }
@@ -223,7 +223,7 @@ where
 /// assert_eq!(step.offset.x, 0.5);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearStep<T: RealField, L: Dim>
+pub struct LinearStep<T: RealField, L: DimName>
 where
     DefaultAllocator: Allocator<L> + Allocator<L, L>,
 {
@@ -249,7 +249,7 @@ where
 /// assert_eq!(observation.noise.x, 0.25);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearObservation<Z: Manifold, T: RealField, L: Dim>
+pub struct LinearObservation<Z: Manifold, T: RealField, L: DimName>
 where
     DefaultAllocator: Allocator<Z::Dim> + Allocator<Z::Dim, L> + Allocator<Z::Dim, Z::Dim>,
 {
@@ -302,7 +302,7 @@ where
 /// assert_eq!(Moving.couple(&step.base, &Vector1::new(0.5)), Vector1::new(2.5));
 /// # Ok::<(), FilterError>(())
 /// ```
-pub trait ConditionallyLinearProcess<N, T: RealField, L: Dim>: ProcessModel<(N, OVector<T, L>)>
+pub trait ConditionallyLinearProcess<N, T: RealField, L: DimName>: ProcessModel<(N, OVector<T, L>)>
 where
     DefaultAllocator: Allocator<L>
         + Allocator<L, L>
@@ -314,7 +314,7 @@ where
     ///
     /// It is the tangent dimension of $x^n$, or [`U0`](type@nalgebra::U0) when $x^n$ does not
     /// depend on $x^l$.
-    type Coupling: Dim;
+    type Coupling: DimName;
 
     /// Draws $b$ and gives the coupling $A^n$ and noise $Q^n$.
     ///
@@ -483,7 +483,7 @@ where
 /// assert_eq!(Position.linear_observation(&Vector1::new(3.0))?.offset, Vector1::new(3.0));
 /// # Ok::<(), FilterError>(())
 /// ```
-pub trait ConditionallyLinearMeasurement<N, T: RealField, L: Dim>: MeasurementModel<(N, OVector<T, L>)>
+pub trait ConditionallyLinearMeasurement<N, T: RealField, L: DimName>: MeasurementModel<(N, OVector<T, L>)>
 where
     Self::Z: Manifold<Scalar = T>,
     DefaultAllocator: Allocator<L>
@@ -872,8 +872,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::Degenerate`] if there are no particles, and
-    /// [`FilterError::DimensionMismatch`] if `Dyn` filters disagree in dimension.
+    /// [`FilterError::Degenerate`] if there are no particles.
     ///
     /// # Examples
     ///
@@ -899,28 +898,26 @@ where
     /// ```
     pub fn linear_mixture<L, C>(&self) -> Result<Moments<T, L>, FilterError>
     where
-        L: Dim,
+        L: DimName,
         C: Covariance<T, L>,
         F: Filter<Belief = Gaussian<OVector<T, L>, C>>,
         DefaultAllocator: Allocator<L> + Allocator<L, L>,
     {
         let particles = self.particles.as_ref();
-        let first = particles.first().ok_or(FilterError::Degenerate)?;
-        let (rows, _) = first.state.linear.belief().mean().shape_generic();
-        let dim = rows.value();
-        let mut mean = OVector::<T, L>::zeros_generic(rows, U1);
+        if particles.is_empty() {
+            return Err(FilterError::Degenerate);
+        }
+        let mut mean = OVector::<T, L>::zeros();
         for particle in particles {
             let component = particle.state.linear.belief().mean();
-            check_dim(component.nrows(), dim)?;
             mean += component * particle.log_weight.clone().exp();
         }
-        let mut covariance = OMatrix::<T, L, L>::zeros_generic(rows, rows);
+        let mut covariance = OMatrix::<T, L, L>::zeros();
         for particle in particles {
             let weight = particle.log_weight.clone().exp();
             let belief = particle.state.linear.belief();
             let deviation = belief.mean() - &mean;
             let component = belief.covariance().dense();
-            check_dim(component.nrows(), dim)?;
             covariance += component * weight.clone();
             covariance.ger(weight, &deviation, &deviation, T::one());
         }
@@ -946,7 +943,7 @@ impl<T, N, F, L, C, S, R> Estimate for RaoBlackwellizedParticleFilter<T, N, F, S
 where
     T: RealField,
     N: Manifold<Scalar = T>,
-    L: Dim,
+    L: DimName,
     C: Covariance<T, L>,
     F: Filter<State = OVector<T, L>, Belief = Gaussian<OVector<T, L>, C>> + Clone,
     S: AsRef<[Particle<Conditional<N, F>, T>]> + AsMut<[Particle<Conditional<N, F>, T>]> + Clone,
@@ -972,7 +969,7 @@ impl<T, N, F, L, C, S, R, P> Predict<P> for RaoBlackwellizedParticleFilter<T, N,
 where
     T: RealField,
     N: Clone,
-    L: Dim,
+    L: DimName,
     C: Covariance<T, L>,
     F: Filter<State = OVector<T, L>, Belief = Gaussian<OVector<T, L>, C>>
         + Predict<LinearProcess<T, L, L>>
@@ -994,26 +991,15 @@ where
         for particle in moved.as_mut() {
             let state = &mut particle.state;
             let step = model.nonlinear_step(&state.nonlinear, input, &mut self.rng)?;
-            let coupling_dim = step.noise.nrows();
-            let next = if coupling_dim == 0 {
+            let next = if P::Coupling::DIM == 0 {
                 step.base
             } else {
                 let belief = state.linear.belief();
-                let (rows, columns) = step.coupling.shape();
-                if columns != belief.mean().nrows() || rows != coupling_dim {
-                    return Err(FilterError::DimensionMismatch {
-                        expected: coupling_dim,
-                        found: rows,
-                    });
-                }
                 // δ ~ N(Aⁿ x̂, Aⁿ P Aⁿᵀ + Qⁿ)
                 let projected = &step.coupling * belief.covariance().dense();
                 let spread = &projected * step.coupling.transpose() + &step.noise;
-                let root = semidefinite_cholesky(&spread, coupling_dim)?;
-                let (coupling_rows, _) = step.noise.shape_generic();
-                let draw = OVector::<T, P::Coupling>::from_fn_generic(coupling_rows, U1, |_, _| {
-                    standard_normal(&mut self.rng)
-                });
+                let root = semidefinite_cholesky(&spread)?;
+                let draw = OVector::<T, P::Coupling>::from_fn(|_, _| standard_normal(&mut self.rng));
                 let increment = &step.coupling * belief.mean() + root * draw;
                 // The increment measures xˡ: δ = Aⁿ xˡ + wⁿ.
                 let coupling = LinearMeasurement::new(step.coupling, step.noise)?;
@@ -1021,12 +1007,7 @@ where
                 model.couple(&step.base, &increment)
             };
             let linear = model.linear_step(&state.nonlinear, &next, input)?;
-            let (rows, _) = linear.offset.shape_generic();
-            let dynamics = LinearProcess::new(
-                linear.transition,
-                OMatrix::<T, L, L>::identity_generic(rows, rows),
-                linear.noise,
-            )?;
+            let dynamics = LinearProcess::new(linear.transition, OMatrix::<T, L, L>::identity(), linear.noise)?;
             state.linear.predict(&dynamics, &linear.offset)?;
             state.nonlinear = next;
         }
@@ -1039,7 +1020,7 @@ impl<T, N, F, L, C, S, R, H> Update<H> for RaoBlackwellizedParticleFilter<T, N, 
 where
     T: RealField,
     N: Clone,
-    L: Dim,
+    L: DimName,
     C: Covariance<T, L>,
     H: ConditionallyLinearMeasurement<N, T, L>,
     H::Z: Manifold<Scalar = T>,
@@ -1062,14 +1043,6 @@ where
         let mut weighted = self.particles.clone();
         for particle in weighted.as_mut() {
             let observation = model.linear_observation(&particle.state.nonlinear)?;
-            let measurement_dim = observation.offset.tangent_dim();
-            // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
-            if measurement.tangent_dim() != measurement_dim {
-                return Err(FilterError::DimensionMismatch {
-                    expected: measurement_dim,
-                    found: measurement.tangent_dim(),
-                });
-            }
             let residual = measurement.boxminus(&observation.offset);
             let sensor = LinearMeasurement::new(observation.matrix, observation.noise)?;
             let report = particle.state.linear.update(&sensor, &residual)?;
@@ -1098,15 +1071,6 @@ where
 
 /// A mean and covariance.
 type Moments<T, L> = (OVector<T, L>, OMatrix<T, L, L>);
-
-/// A `Dyn` dimension check.
-const fn check_dim(found: usize, expected: usize) -> Result<(), FilterError> {
-    if found == expected {
-        Ok(())
-    } else {
-        Err(FilterError::DimensionMismatch { expected, found })
-    }
-}
 
 #[cfg(test)]
 mod tests {

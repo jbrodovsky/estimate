@@ -109,7 +109,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DefaultAllocator, Dim, OMatrix, OVector, RealField, U1};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 use rand_core::Rng;
 
 use crate::FilterError;
@@ -712,8 +712,7 @@ where
     /// # Errors
     ///
     /// [`FilterError::NotPositiveDefinite`] if the noise covariance is not positive
-    /// semi-definite, [`FilterError::NonFinite`] if the draw contains a NaN or $\pm\infty$, and
-    /// [`FilterError::DimensionMismatch`] if a `Dyn` noise covariance has the wrong size.
+    /// semi-definite, and [`FilterError::NonFinite`] if the draw contains a NaN or $\pm\infty$.
     ///
     /// # Examples
     ///
@@ -754,9 +753,8 @@ where
         if !zero.iter().all(T::is_finite) {
             return Err(FilterError::NonFinite);
         }
-        let factor = semidefinite_cholesky(&process_noise, zero.nrows())?;
-        let (rows, columns) = zero.shape_generic();
-        let standard = Tangent::<X>::from_fn_generic(rows, columns, |_, _| standard_normal(rng));
+        let factor = semidefinite_cholesky(&process_noise)?;
+        let standard = Tangent::<X>::from_fn(|_, _| standard_normal(rng));
         let noise = factor * standard;
         let next = predicted.boxplus(&noise);
         if next.boxminus(&next).iter().all(T::is_finite) {
@@ -929,8 +927,7 @@ pub trait Likelihood<X>: MeasurementModel<X> {
     /// # Errors
     ///
     /// For the Gaussian blanket impl, [`FilterError::NotPositiveDefinite`] if $R$ is not
-    /// positive definite, [`FilterError::NonFinite`] if $h(x)$ or the result is NaN, and
-    /// [`FilterError::DimensionMismatch`] if a `Dyn` measurement has the wrong size.
+    /// positive definite, and [`FilterError::NonFinite`] if $h(x)$ or the result is NaN.
     ///
     /// # Examples
     ///
@@ -964,12 +961,7 @@ where
     /// log p(z | x) = −½ (rᵀ R⁻¹ r + log |2π R|), r = z ⊟ h(x).
     fn log_likelihood(&self, state: &X, measurement: &H::Z) -> Result<T, FilterError> {
         let predicted = self.observe(state);
-        let measurement_dim = predicted.tangent_dim();
-        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
-        check_dims(measurement.tangent_dim(), measurement_dim)?;
         let measurement_noise = self.measurement_noise(state);
-        check_dims(measurement_noise.nrows(), measurement_dim)?;
-        check_dims(measurement_noise.ncols(), measurement_dim)?;
         check_finite(measurement_noise.iter())?;
         let residual = measurement.boxminus(&predicted);
         check_finite(residual.iter())?;
@@ -977,7 +969,7 @@ where
         let mahalanobis = residual.dot(&cholesky.solve(&residual));
         let log_2pi = T::two_pi().ln();
         // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
-        let m_log_2pi = (0..measurement_dim).fold(T::zero(), |sum, _| sum + log_2pi.clone());
+        let m_log_2pi = (0..<H::Z as Manifold>::Dim::DIM).fold(T::zero(), |sum, _| sum + log_2pi.clone());
         let half: T = nalgebra::convert(0.5);
         let log_likelihood = -half * (mahalanobis + cholesky.ln_determinant() + m_log_2pi);
         if log_likelihood.is_finite() {
@@ -999,12 +991,6 @@ where
 /// [`LinearizeProcess`] with the exact $F$, so a Kalman filter on it is the textbook KF. The input
 /// $u$ is an $\mathbb{R}^p$ vector; use `U0` (`p = 0`) for a model with no input.
 ///
-/// # Dimensions
-///
-/// The shapes are checked once, in [`new`](LinearProcess::new). With `Dyn` dimensions, an input
-/// $u$ of the wrong length cannot be reported through the infallible $f$; it makes $f$ return
-/// NaN, which the filter reports as [`FilterError::NonFinite`] instead of panicking.
-///
 /// # Examples
 ///
 /// ```
@@ -1024,7 +1010,7 @@ where
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearProcess<T: RealField, N: Dim, U: Dim>
+pub struct LinearProcess<T: RealField, N: DimName, U: DimName>
 where
     DefaultAllocator: Allocator<N, N> + Allocator<N, U>,
 {
@@ -1036,7 +1022,7 @@ where
     process_noise: OMatrix<T, N, N>,
 }
 
-impl<T: RealField, N: Dim, U: Dim> LinearProcess<T, N, U>
+impl<T: RealField, N: DimName, U: DimName> LinearProcess<T, N, U>
 where
     DefaultAllocator: Allocator<N, N> + Allocator<N, U>,
 {
@@ -1054,8 +1040,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if the shapes do not agree (only possible with `Dyn`),
-    /// and [`FilterError::NonFinite`] if any entry is a NaN or $\pm\infty$.
+    /// [`FilterError::NonFinite`] if any entry is a NaN or $\pm\infty$.
     ///
     /// # Examples
     ///
@@ -1074,11 +1059,6 @@ where
         input_matrix: OMatrix<T, N, U>,
         process_noise: OMatrix<T, N, N>,
     ) -> Result<Self, FilterError> {
-        let state_dim = transition_matrix.nrows();
-        check_dims(transition_matrix.ncols(), state_dim)?;
-        check_dims(input_matrix.nrows(), state_dim)?;
-        check_dims(process_noise.nrows(), state_dim)?;
-        check_dims(process_noise.ncols(), state_dim)?;
         check_finite(
             transition_matrix
                 .iter()
@@ -1113,24 +1093,20 @@ where
     }
 }
 
-impl<T: RealField, N: Dim, U: Dim> ProcessModel<OVector<T, N>> for LinearProcess<T, N, U>
+impl<T: RealField, N: DimName, U: DimName> ProcessModel<OVector<T, N>> for LinearProcess<T, N, U>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<N, U> + Allocator<U>,
 {
     type Input = OVector<T, U>;
 }
 
-impl<T: RealField, N: Dim, U: Dim> GaussianProcess<OVector<T, N>> for LinearProcess<T, N, U>
+impl<T: RealField, N: DimName, U: DimName> GaussianProcess<OVector<T, N>> for LinearProcess<T, N, U>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<N, U> + Allocator<U>,
 {
-    /// $f(x, u) = F x + B u$, or NaN if a `Dyn` shape does not match.
+    /// $f(x, u) = F x + B u$.
     fn transition(&self, state: &OVector<T, N>, input: &OVector<T, U>) -> OVector<T, N> {
-        if state.nrows() == self.transition_matrix.ncols() && input.nrows() == self.input_matrix.ncols() {
-            &self.transition_matrix * state + &self.input_matrix * input
-        } else {
-            state.map(|_| nalgebra::convert(f64::NAN))
-        }
+        &self.transition_matrix * state + &self.input_matrix * input
     }
     /// $Q$.
     fn process_noise(&self, _state: &OVector<T, N>, _input: &OVector<T, U>) -> OMatrix<T, N, N> {
@@ -1138,7 +1114,7 @@ where
     }
 }
 
-impl<T: RealField, N: Dim, U: Dim> LinearizeProcess<OVector<T, N>> for LinearProcess<T, N, U>
+impl<T: RealField, N: DimName, U: DimName> LinearizeProcess<OVector<T, N>> for LinearProcess<T, N, U>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<N, U> + Allocator<U>,
 {
@@ -1158,9 +1134,7 @@ where
 /// h(x) = H x, \qquad R(x) = R, \qquad \frac{\partial h}{\partial \delta} = H
 /// ```
 ///
-/// Implements [`GaussianMeasurement`] and [`LinearizeMeasurement`] with the exact $H$. A
-/// `Dyn` state of the wrong length makes $h$ return NaN, which the filter reports as
-/// [`FilterError::NonFinite`].
+/// Implements [`GaussianMeasurement`] and [`LinearizeMeasurement`] with the exact $H$.
 ///
 /// # Examples
 ///
@@ -1175,7 +1149,7 @@ where
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearMeasurement<T: RealField, M: Dim, N: Dim>
+pub struct LinearMeasurement<T: RealField, M: DimName, N: DimName>
 where
     DefaultAllocator: Allocator<M, N> + Allocator<M, M>,
 {
@@ -1185,7 +1159,7 @@ where
     measurement_noise: OMatrix<T, M, M>,
 }
 
-impl<T: RealField, M: Dim, N: Dim> LinearMeasurement<T, M, N>
+impl<T: RealField, M: DimName, N: DimName> LinearMeasurement<T, M, N>
 where
     DefaultAllocator: Allocator<M, N> + Allocator<M, M>,
 {
@@ -1202,8 +1176,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $R$ is not $m \times m$ (only possible with `Dyn`),
-    /// and [`FilterError::NonFinite`] if any entry is a NaN or $\pm\infty$.
+    /// [`FilterError::NonFinite`] if any entry is a NaN or $\pm\infty$.
     ///
     /// # Examples
     ///
@@ -1216,9 +1189,6 @@ where
     /// assert_eq!(sensor, Err(FilterError::NonFinite));
     /// ```
     pub fn new(observation_matrix: OMatrix<T, M, N>, measurement_noise: OMatrix<T, M, M>) -> Result<Self, FilterError> {
-        let measurement_dim = observation_matrix.nrows();
-        check_dims(measurement_noise.nrows(), measurement_dim)?;
-        check_dims(measurement_noise.ncols(), measurement_dim)?;
         check_finite(observation_matrix.iter().chain(measurement_noise.iter()))?;
         Ok(Self {
             observation_matrix,
@@ -1247,28 +1217,20 @@ where
     }
 }
 
-impl<T: RealField, M: Dim, N: Dim> MeasurementModel<OVector<T, N>> for LinearMeasurement<T, M, N>
+impl<T: RealField, M: DimName, N: DimName> MeasurementModel<OVector<T, N>> for LinearMeasurement<T, M, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, N> + Allocator<M, M>,
 {
     type Z = OVector<T, M>;
 }
 
-impl<T: RealField, M: Dim, N: Dim> GaussianMeasurement<OVector<T, N>> for LinearMeasurement<T, M, N>
+impl<T: RealField, M: DimName, N: DimName> GaussianMeasurement<OVector<T, N>> for LinearMeasurement<T, M, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, N> + Allocator<M, M>,
 {
-    /// $h(x) = H x$, or NaN if a `Dyn` shape does not match.
+    /// $h(x) = H x$.
     fn observe(&self, state: &OVector<T, N>) -> OVector<T, M> {
-        if state.nrows() == self.observation_matrix.ncols() {
-            &self.observation_matrix * state
-        } else {
-            OVector::<T, M>::from_element_generic(
-                self.observation_matrix.shape_generic().0,
-                nalgebra::U1,
-                nalgebra::convert(f64::NAN),
-            )
-        }
+        &self.observation_matrix * state
     }
     /// $R$.
     fn measurement_noise(&self, _state: &OVector<T, N>) -> OMatrix<T, M, M> {
@@ -1276,22 +1238,13 @@ where
     }
 }
 
-impl<T: RealField, M: Dim, N: Dim> LinearizeMeasurement<OVector<T, N>> for LinearMeasurement<T, M, N>
+impl<T: RealField, M: DimName, N: DimName> LinearizeMeasurement<OVector<T, N>> for LinearMeasurement<T, M, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, N> + Allocator<M, M>,
 {
     /// $H$, exactly.
     fn observation_jacobian(&self, _state: &OVector<T, N>) -> Result<OMatrix<T, M, N>, FilterError> {
         Ok(self.observation_matrix.clone())
-    }
-}
-
-/// `Ok` if a `Dyn` size matches the expected one.
-const fn check_dims(found: usize, expected: usize) -> Result<(), FilterError> {
-    if found == expected {
-        Ok(())
-    } else {
-        Err(FilterError::DimensionMismatch { expected, found })
     }
 }
 
@@ -1313,9 +1266,6 @@ fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Re
 /// }{2 \epsilon},
 /// \qquad \epsilon = \sqrt[3]{\varepsilon}
 /// ```
-///
-/// The dimensions come from $x \boxminus x$ and $g(x) \boxminus g(x)$, so a `Dyn` manifold needs
-/// no size conversion (and so no panic path).
 pub(crate) fn central_difference<T, X, Y, G>(state: &X, function: G) -> Result<OMatrix<T, Y::Dim, X::Dim>, FilterError>
 where
     T: RealField,
@@ -1327,37 +1277,21 @@ where
     let epsilon = T::default_epsilon().cbrt();
     let two_epsilon = epsilon.clone() + epsilon.clone();
     let nominal = function(state);
-    let output_dim = nominal.tangent_dim();
-    let zero_state: Tangent<X> = state.boxminus(state);
-    let zero_output: Tangent<Y> = nominal.boxminus(&nominal);
-    let (state_dim, _) = zero_state.shape_generic();
-    let (measurement_dim, _) = zero_output.shape_generic();
-    if !zero_output.iter().all(T::is_finite) {
+    if !nominal.boxminus(&nominal).iter().all(T::is_finite) {
         return Err(FilterError::NonFinite);
     }
-    // A `Dyn` output that changes length would make ⊟ panic, so check before subtracting.
-    let checked = |output: Y| {
-        if output.tangent_dim() == output_dim {
-            Ok(output)
-        } else {
-            Err(FilterError::DimensionMismatch {
-                expected: output_dim,
-                found: output.tangent_dim(),
-            })
-        }
-    };
-    let mut jacobian = OMatrix::<T, Y::Dim, X::Dim>::zeros_generic(measurement_dim, state_dim);
+    let mut jacobian = OMatrix::<T, Y::Dim, X::Dim>::zeros();
     for (column_index, mut column) in jacobian.column_iter_mut().enumerate() {
         // ε e_j
-        let step = Tangent::<X>::from_fn_generic(state_dim, U1, |row, _| {
+        let step = Tangent::<X>::from_fn(|row, _| {
             if row == column_index {
                 epsilon.clone()
             } else {
                 T::zero()
             }
         });
-        let forward = checked(function(&state.boxplus(&step)))?.boxminus(&nominal);
-        let backward = checked(function(&state.boxplus(&(-step))))?.boxminus(&nominal);
+        let forward = function(&state.boxplus(&step)).boxminus(&nominal);
+        let backward = function(&state.boxplus(&(-step))).boxminus(&nominal);
         let derivative = (forward - backward) / two_epsilon.clone();
         if !derivative.iter().all(T::is_finite) {
             return Err(FilterError::NonFinite);
@@ -1406,19 +1340,17 @@ pub(crate) fn standard_normal<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
 ///
 /// # Errors
 ///
-/// [`FilterError::NotPositiveDefinite`] if $A$ is not positive semi-definite,
-/// [`FilterError::NonFinite`] for a NaN entry, and [`FilterError::DimensionMismatch`] if $A$ is
-/// not `dim` × `dim`.
-pub(crate) fn semidefinite_cholesky<T: RealField, N: Dim>(
+/// [`FilterError::NotPositiveDefinite`] if $A$ is not positive semi-definite, and
+/// [`FilterError::NonFinite`] for a NaN entry.
+pub(crate) fn semidefinite_cholesky<T: RealField, N: DimName>(
     matrix: &OMatrix<T, N, N>,
-    dim: usize,
 ) -> Result<OMatrix<T, N, N>, FilterError>
 where
     DefaultAllocator: Allocator<N, N>,
 {
-    check_dims(matrix.nrows(), dim)?;
-    check_dims(matrix.ncols(), dim)?;
     check_finite(matrix.iter())?;
+    let dim = N::DIM;
+    // Every index below is in 0..n, so the error is never returned; it stands in for a panic.
     let entry = |source: &OMatrix<T, N, N>, row: usize, column: usize| {
         source
             .get((row, column))
@@ -1435,8 +1367,7 @@ where
     // 16 n ε max|Aᵢᵢ|: a few ulps of rounding per term of the pivot's sum.
     let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
     let tolerance = (0..dim).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
-    let (rows, columns) = matrix.shape_generic();
-    let mut factor = OMatrix::<T, N, N>::zeros_generic(rows, columns);
+    let mut factor = OMatrix::<T, N, N>::zeros();
     for column in 0..dim {
         let mut pivot = entry(matrix, column, column)?;
         for inner in 0..column {
@@ -1481,8 +1412,8 @@ mod tests {
         LinearizeProcess, MeasurementModel, ProcessModel, SampleProcess, TransitionDensity,
     };
     use crate::FilterError;
-    use crate::manifold::Manifold;
     use crate::manifold::so3::{Right, So3};
+    use crate::manifold::{Manifold, Tangent};
 
     /// A nonlinear process on $\mathbb{R}^2$: $f(x) = [x_0 + \sin(x_1) \Delta t,\ x_0 x_1]$.
     struct Nonlinear;
@@ -1655,55 +1586,13 @@ mod tests {
         assert!((Bearing.observe(&position).radians() - PI).abs() < 1e-12);
     }
 
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn dyn_state_linearizes() {
-        use nalgebra::{DMatrix, DVector};
-
-        struct Scale;
-        impl ProcessModel<DVector<f64>> for Scale {
-            type Input = ();
-        }
-        impl GaussianProcess<DVector<f64>> for Scale {
-            fn transition(&self, state: &DVector<f64>, _input: &()) -> DVector<f64> {
-                state * 2.0
-            }
-            fn process_noise(&self, state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
-                DMatrix::identity(state.len(), state.len())
-            }
-        }
-        impl LinearizeProcess<DVector<f64>> for Scale {}
-
-        let transition_matrix = Scale
-            .transition_jacobian(&DVector::from_vec(vec![1.0, 2.0, 3.0]), &())
-            .unwrap();
-        assert!((transition_matrix - DMatrix::identity(3, 3) * 2.0).norm() < 1e-9);
-    }
-
-    /// A `Dyn` function whose output length changes off the nominal point is a shape error, not
-    /// a panic inside ⊟.
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn central_difference_reports_changing_output_length() {
-        use nalgebra::DVector;
-        let state = DVector::from_vec(vec![0.0_f64, 0.0]);
-        let result = super::central_difference(&state, |point: &DVector<f64>| {
-            if point.iter().all(|component| *component == 0.0) {
-                DVector::zeros(1)
-            } else {
-                DVector::zeros(2)
-            }
-        });
-        assert_eq!(result, Err(FilterError::DimensionMismatch { expected: 1, found: 2 }));
-    }
-
     /// Sample mean and covariance of the tangent residuals `x' ⊟ f(x, u)` over many draws.
     fn residual_moments<X, P>(
         model: &P,
         state: &X,
         input: &P::Input,
         draws: u32,
-    ) -> (nalgebra::DVector<f64>, nalgebra::DMatrix<f64>)
+    ) -> (Tangent<X>, nalgebra::OMatrix<f64, X::Dim, X::Dim>)
     where
         X: Manifold<Scalar = f64>,
         P: GaussianProcess<X>,
@@ -1712,17 +1601,17 @@ mod tests {
     {
         let mut rng = Pcg64Mcg::new(0x5EED);
         let predicted = model.transition(state, input);
-        let dim = predicted.tangent_dim();
-        let (mut sum, mut outer) = (nalgebra::DVector::zeros(dim), nalgebra::DMatrix::zeros(dim, dim));
+        let mut sum = Tangent::<X>::zeros();
+        let mut outer = nalgebra::OMatrix::<f64, X::Dim, X::Dim>::zeros();
         for _ in 0..draws {
             let residual = model.sample(state, input, &mut rng).unwrap().boxminus(&predicted);
-            let residual = nalgebra::DVector::from_iterator(dim, residual.iter().copied());
-            outer += &residual * residual.transpose();
+            outer.ger(1.0, &residual, &residual, 1.0);
             sum += residual;
         }
         let count = f64::from(draws);
         let mean = sum / count;
-        let covariance = outer / count - &mean * mean.transpose();
+        let mut covariance = outer / count;
+        covariance.ger(-1.0, &mean, &mean, 1.0);
         (mean, covariance)
     }
 
@@ -1747,8 +1636,10 @@ mod tests {
         let (mean, covariance) = residual_moments(&model, &Vector2::new(1.0, -2.0), &Vector1::zeros(), 40_000);
         // Standard error of each moment is about √(Q/N) ≈ 0.007; allow 5σ.
         assert!(mean.norm() < 0.04, "mean {mean}");
-        let expected = nalgebra::DMatrix::from_column_slice(2, 2, process_noise.as_slice());
-        assert!((covariance - &expected).abs().max() < 0.05, "covariance vs {expected}");
+        assert!(
+            (covariance - process_noise).abs().max() < 0.05,
+            "covariance vs {process_noise}"
+        );
     }
 
     #[test]
@@ -1757,8 +1648,8 @@ mod tests {
         let attitude = So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.0, 0.0, PI - 0.05));
         let (mean, covariance) = residual_moments(&NoisyGyro, &attitude, &Vector3::new(0.0, 0.0, 0.02), 40_000);
         assert!(mean.norm() < 0.005, "mean {mean}");
-        let expected = nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_vec(vec![0.01, 0.02, 0.04]));
-        assert!((covariance - &expected).abs().max() < 0.002, "covariance vs {expected}");
+        let expected = Matrix3::from_diagonal(&Vector3::new(0.01, 0.02, 0.04));
+        assert!((covariance - expected).abs().max() < 0.002, "covariance vs {expected}");
     }
 
     #[test]
@@ -1811,20 +1702,13 @@ mod tests {
     fn semidefinite_cholesky_reconstructs() {
         let factor = Matrix3::new(2.0, 0.0, 0.0, 0.5, 1.0, 0.0, -1.0, 0.3, 0.7);
         let matrix = factor * factor.transpose();
-        let recovered = super::semidefinite_cholesky(&matrix, 3).unwrap();
+        let recovered = super::semidefinite_cholesky(&matrix).unwrap();
         assert!((recovered * recovered.transpose() - matrix).norm() < 1e-12);
         assert_eq!(
-            super::semidefinite_cholesky(&Matrix1::new(f64::NAN), 1),
+            super::semidefinite_cholesky(&Matrix1::new(f64::NAN)),
             Err(FilterError::NonFinite)
         );
-        assert_eq!(
-            super::semidefinite_cholesky(&Matrix1::new(1.0), 2),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 1 })
-        );
-        assert_eq!(
-            super::semidefinite_cholesky(&Matrix1::new(0.0), 1),
-            Ok(Matrix1::new(0.0))
-        );
+        assert_eq!(super::semidefinite_cholesky(&Matrix1::new(0.0)), Ok(Matrix1::new(0.0)));
     }
 
     proptest! {
@@ -1856,17 +1740,6 @@ mod tests {
         assert_eq!(
             Broken.log_likelihood(&Vector1::new(-1.0), &Vector1::new(0.0)),
             Err(FilterError::NonFinite)
-        );
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn gaussian_likelihood_checks_dyn_measurement_length() {
-        use nalgebra::{DMatrix, DVector};
-        let sensor = LinearMeasurement::new(DMatrix::<f64>::identity(2, 2), DMatrix::identity(2, 2)).unwrap();
-        assert_eq!(
-            sensor.log_likelihood(&DVector::zeros(2), &DVector::zeros(3)),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
         );
     }
 

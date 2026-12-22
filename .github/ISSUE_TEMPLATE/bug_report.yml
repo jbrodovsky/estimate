@@ -15,14 +15,6 @@ body:
       placeholder: 0.0.1 / a105fae
     validations:
       required: true
-  - type: checkboxes
-    id: features
-    attributes:
-      label: Enabled features
-      options:
-        - label: "`std` (default)"
-        - label: "`alloc`"
-        - label: "`libm`"
   - type: input
     id: target
     attributes:

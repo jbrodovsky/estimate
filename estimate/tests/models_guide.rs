@@ -3,21 +3,17 @@
 //! `docs/concepts/models.md` includes the regions between the `--8<--` markers, so the page always
 //! shows code that compiles and passes. The system is a pendulum: the state is its angle and
 //! angular rate, and a sensor reads the bob's horizontal displacement.
-//!
-//! Needs `alloc`: the dynamically sized types and `Vec`-backed particles are heap-allocated.
-
-#![cfg(feature = "alloc")]
 
 use estimate::FilterError;
 use estimate::covariance::Dense;
 use estimate::filter::{Estimate, Filter, Predict, Update};
-use estimate::gaussian::{Ekf, EkfDyn, Ukf};
+use estimate::gaussian::{Ekf, Ukf};
 use estimate::model::{
     GaussianMeasurement, GaussianProcess, Likelihood, LinearizeMeasurement, LinearizeProcess, MeasurementModel,
     ProcessModel, SampleProcess,
 };
-use estimate::particle::{Particle, ParticleFilter, ParticleVec};
-use nalgebra::{DMatrix, DVector, Matrix1, Matrix1x2, Matrix2, RowDVector, Vector1, Vector2};
+use estimate::particle::{Particle, ParticleFilter};
+use nalgebra::{Matrix1, Matrix1x2, Matrix2, Vector1, Vector2};
 use rand_core::Rng;
 use rand_pcg::Pcg64Mcg;
 
@@ -180,8 +176,8 @@ fn prior() -> Result<(Vector2<f64>, Dense<f64, nalgebra::U2>), FilterError> {
 }
 
 /// A cloud of particles on a grid over the prior: angles and rates within one unit of zero.
-fn prior_particles() -> ParticleVec<Vector2<f64>> {
-    let mut particles = ParticleVec::new();
+fn prior_particles() -> Vec<Particle<Vector2<f64>, f64>> {
+    let mut particles = Vec::new();
     for angle_index in 0..30_u32 {
         for rate_index in 0..30_u32 {
             let angle = -1.0 + f64::from(angle_index) / 14.5;
@@ -259,99 +255,6 @@ fn estimate_through_glitches(readings: &[f64], time_step: f64) -> Result<Vector2
 }
 // --8<-- [end:non_gaussian]
 
-// --8<-- [start:dynamic_models]
-/// Polynomial coefficients $c_0, \dots, c_n$ that drift slowly. The degree is not in the type:
-/// the model works for whatever length of state it is handed.
-struct Drift {
-    /// The variance added to each coefficient per step.
-    variance: f64,
-}
-
-// The state is a `DVector`, a heap-allocated vector whose length is set at run time.
-impl ProcessModel<DVector<f64>> for Drift {
-    type Input = ();
-}
-
-impl GaussianProcess<DVector<f64>> for Drift {
-    /// $f(x) = x$.
-    fn transition(&self, state: &DVector<f64>, _input: &()) -> DVector<f64> {
-        state.clone()
-    }
-
-    /// $Q = \sigma^2 I_n$, sized from the state it is given.
-    fn process_noise(&self, state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
-        DMatrix::identity(state.len(), state.len()) * self.variance
-    }
-}
-
-impl LinearizeProcess<DVector<f64>> for Drift {}
-
-/// One noisy sample of the polynomial at a known abscissa $t$.
-struct Sample {
-    /// Where the polynomial is sampled, $t$.
-    abscissa: f64,
-    /// The noise standard deviation $\sigma$.
-    deviation: f64,
-}
-
-impl Sample {
-    /// The powers $(1, t, t^2, \dots)$, one per coefficient.
-    fn powers(&self, count: usize) -> impl Iterator<Item = f64> {
-        core::iter::successors(Some(1.0), |power| Some(power * self.abscissa)).take(count)
-    }
-}
-
-// Fixed and dynamic sizes mix: the state is dynamic, the measurement is a fixed 1-vector.
-impl MeasurementModel<DVector<f64>> for Sample {
-    type Z = Vector1<f64>;
-}
-
-impl GaussianMeasurement<DVector<f64>> for Sample {
-    /// $h(x) = \sum_i c_i t^i$.
-    fn observe(&self, state: &DVector<f64>) -> Vector1<f64> {
-        let value = state
-            .iter()
-            .zip(self.powers(state.len()))
-            .map(|(coefficient, power)| coefficient * power)
-            .sum();
-        Vector1::new(value)
-    }
-
-    fn measurement_noise(&self, _state: &DVector<f64>) -> Matrix1<f64> {
-        Matrix1::new(self.deviation.powi(2))
-    }
-}
-
-impl LinearizeMeasurement<DVector<f64>> for Sample {
-    /// $H = \begin{bmatrix} 1 & t & t^2 & \cdots \end{bmatrix}$, one row and $n$ columns.
-    fn observation_jacobian(&self, state: &DVector<f64>) -> Result<RowDVector<f64>, FilterError> {
-        Ok(RowDVector::from_iterator(state.len(), self.powers(state.len())))
-    }
-}
-// --8<-- [end:dynamic_models]
-
-// --8<-- [start:dynamic_filter]
-/// Fits a polynomial of a degree chosen at run time to (abscissa, value) samples.
-fn fit_polynomial(degree: usize, samples: &[(f64, f64)]) -> Result<DVector<f64>, FilterError> {
-    let coefficients = degree.saturating_add(1);
-    // The sizes come from the values, not the types: a zero mean and a wide prior of that length.
-    let prior_mean = DVector::zeros(coefficients);
-    let prior_covariance = DMatrix::identity(coefficients, coefficients) * 100.0;
-    let mut filter = EkfDyn::new(prior_mean, Dense::new(prior_covariance)?)?;
-
-    let drift = Drift { variance: 1e-9 };
-    for (abscissa, value) in samples {
-        let sample = Sample {
-            abscissa: *abscissa,
-            deviation: 0.1,
-        };
-        filter.predict(&drift, &())?;
-        filter.update(&sample, &Vector1::new(*value))?;
-    }
-    Ok(filter.belief().mean().clone())
-}
-// --8<-- [end:dynamic_filter]
-
 /// The pendulum's true states and noise-free displacement readings, released from 0.5 rad.
 fn swing(steps: usize, time_step: f64) -> (Vector2<f64>, Vec<f64>) {
     let pendulum = Pendulum {
@@ -426,46 +329,4 @@ fn the_analytic_jacobian_matches_central_differences() {
     let analytic = sensor.observation_jacobian(&state).unwrap();
     let numeric = Numeric(sensor).observation_jacobian(&state).unwrap();
     assert!((analytic - numeric).norm() < 1e-8);
-}
-
-#[test]
-fn a_dynamic_filter_fits_whatever_degree_it_is_given() {
-    // 1 - 2t + 0.5t², sampled without noise.
-    let samples: Vec<(f64, f64)> = (0..40_u32)
-        .map(|index| {
-            let abscissa = f64::from(index) / 10.0 - 2.0;
-            (abscissa, 1.0 - 2.0 * abscissa + 0.5 * abscissa * abscissa)
-        })
-        .collect();
-    let quadratic = fit_polynomial(2, &samples).unwrap();
-    assert_eq!(quadratic.len(), 3);
-    assert!((quadratic - DVector::from_vec(vec![1.0, -2.0, 0.5])).norm() < 0.05);
-    // The same code, one more coefficient: the cubic term comes out near zero.
-    let cubic = fit_polynomial(3, &samples).unwrap();
-    assert_eq!(cubic.len(), 4);
-    assert!(cubic.iter().nth(3).unwrap().abs() < 0.05);
-}
-
-#[test]
-fn a_wrongly_sized_input_is_an_error_not_a_panic() {
-    /// A process model that returns a covariance of the wrong size.
-    struct Misfit;
-    impl ProcessModel<DVector<f64>> for Misfit {
-        type Input = ();
-    }
-    impl GaussianProcess<DVector<f64>> for Misfit {
-        fn transition(&self, state: &DVector<f64>, _input: &()) -> DVector<f64> {
-            state.clone()
-        }
-        fn process_noise(&self, _state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
-            DMatrix::identity(2, 2)
-        }
-    }
-    impl LinearizeProcess<DVector<f64>> for Misfit {}
-
-    let mut filter = EkfDyn::new(DVector::zeros(3), Dense::new(DMatrix::identity(3, 3)).unwrap()).unwrap();
-    assert!(matches!(
-        filter.predict(&Misfit, &()),
-        Err(FilterError::DimensionMismatch { .. })
-    ));
 }

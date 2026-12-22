@@ -34,8 +34,8 @@ cell. The grid must be fine enough that the belief does not fall between cells.
   from $O(n^2)$ to $O(n \cdot \text{stencil})$.
 - **Log space:** the filter stores $\log p(j)$, so long runs never underflow. `new` takes log
   probabilities (use $-\infty$ for impossible cells).
-- **Storage:** a fixed-size `HistogramArray<T, N>` with no allocator, or `HistogramVec<T>` with
-  `alloc`.
+- **Storage:** a fixed-size `HistogramArray<T, N>`, or anything else that can be viewed as a slice,
+  such as your own `Vec<T>` on a desktop.
 - **Readout:** `estimate()` and `most_probable_cell()` give the mode, `probability(cell)` one cell,
   and `marginal(bin, &mut out)` sums cells into bins (for example, one axis of a 2-D grid).
 

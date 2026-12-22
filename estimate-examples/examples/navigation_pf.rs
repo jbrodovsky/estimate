@@ -50,7 +50,7 @@ use estimate::FilterError;
 use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
-use estimate::particle::{Particle, ParticleFilter, ParticleReport, ParticleVec, Resampling, resample};
+use estimate::particle::{Particle, ParticleFilter, ParticleReport, Resampling, resample};
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::navigation::{Map, Odometry, Pose, RangeFinder, Unicycle, weighted_covariance};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
@@ -189,7 +189,7 @@ fn weight_near(particles: &[Particle<Pose, f64>], pose: &Pose) -> f64 {
 }
 
 /// The filter: particles on the pose manifold, in a `Vec`, with a seeded generator.
-type PoseFilter = ParticleFilter<Pose, ParticleVec<Pose>, StdRng>;
+type PoseFilter = ParticleFilter<Pose, Vec<Particle<Pose, f64>>, StdRng>;
 
 // --8<-- [start:recovery]
 /// Augmented MCL's short- and long-term averages of the scan likelihood.
@@ -237,7 +237,7 @@ impl Recovery {
 /// generator seeded from the experiment's stream. Call it only after a resampling, when the
 /// weights are equal.
 fn inject(filter: &PoseFilter, map: &Map, injection: f64, rng: &mut StdRng) -> Result<PoseFilter, Box<dyn Error>> {
-    let mut particles: ParticleVec<Pose> = Vec::with_capacity(filter.belief().len());
+    let mut particles: Vec<Particle<Pose, f64>> = Vec::with_capacity(filter.belief().len());
     for particle in filter.belief() {
         let draw: f64 = StandardUniform.sample(rng);
         let state = if draw < injection {
@@ -256,7 +256,7 @@ fn inject(filter: &PoseFilter, map: &Map, injection: f64, rng: &mut StdRng) -> R
 fn thin(filter: &PoseFilter, count: usize, rng: &mut StdRng) -> Result<PoseFilter, Box<dyn Error>> {
     let resampled = resample(filter.belief(), Resampling::Systematic, rng)?;
     let stride = resampled.len().div_ceil(count).max(1);
-    let particles: ParticleVec<Pose> = resampled
+    let particles: Vec<Particle<Pose, f64>> = resampled
         .iter()
         .step_by(stride)
         .map(|particle| Particle::new(particle.state))
@@ -349,7 +349,7 @@ impl Localizer {
     /// space, with uniform headings. A particle belief needs no mean and no covariance, so
     /// "anywhere in the room" is a prior it can hold.
     fn new(map: &Map, rng: &mut StdRng) -> Result<Self, Box<dyn Error>> {
-        let mut particles: ParticleVec<Pose> = Vec::with_capacity(INITIAL_PARTICLES);
+        let mut particles: Vec<Particle<Pose, f64>> = Vec::with_capacity(INITIAL_PARTICLES);
         for _ in 0..INITIAL_PARTICLES {
             particles.push(Particle::new(
                 map.random_free_pose(rng).ok_or("no free space in the map")?,

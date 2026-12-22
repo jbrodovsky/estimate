@@ -2,7 +2,8 @@
 
 - Code reads like the equations, with descriptive names: functions and variables are named for the quantity, not the symbol (`state`, not `x`; `measurement`, not `z`; `time_step`, not `dt`). Put the equation, with its symbols, in a doc comment above the code that implements it.
 - No panics in library code: no `unwrap`, `expect`, `panic!`, `todo!` or `[]` indexing. Return `FilterError`.
-- The core is `no_std`. Anything needing allocation goes behind the `alloc` feature.
+- The core is `no_std`, never allocates and has no Cargo features. Dimensions are compile-time
+  (`DimName`); nalgebra's `Dyn` is not supported.
 - Relax lints only in `[workspace.lints]` in Cargo.toml, with a reason. Never `#[allow]` at a call
   site.
 - Outside the core crate (tests, examples), import `nalgebra::...` directly, not
@@ -32,7 +33,7 @@ apply. `cargo xtask doc-lint` (CI job `doc-lint`, `just doc-lint`) enforces it; 
 /// # Arguments
 ///
 /// * `state` - The state $x \in \mathcal{M}$.
-/// * `delta` - The tangent step $\delta$, with `tangent_dim()` rows.
+/// * `delta` - The tangent step $\delta$.
 ///
 /// # Returns
 ///

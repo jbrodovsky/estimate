@@ -44,28 +44,9 @@ fmt:
 fmt-fix:
     cargo fmt --all
 
-# clippy: the full feature matrix.
-clippy: clippy-default clippy-no-std clippy-no-std-alloc clippy-no-std-libm
-
-# clippy (default)
-[private]
-clippy-default:
+# clippy
+clippy:
     cargo clippy --workspace --all-targets
-
-# clippy (no_std)
-[private]
-clippy-no-std:
-    cargo clippy --workspace --exclude estimate-examples --all-targets --no-default-features
-
-# clippy (no_std + alloc)
-[private]
-clippy-no-std-alloc:
-    cargo clippy --workspace --exclude estimate-examples --all-targets --no-default-features --features alloc
-
-# clippy (no_std + libm)
-[private]
-clippy-no-std-libm:
-    cargo clippy --workspace --exclude estimate-examples --all-targets --no-default-features --features libm
 
 # test (unit tests, property tests and doctests)
 test:
@@ -98,10 +79,12 @@ user-guide:
 serve port="8000":
     uvx --with-requirements docs/requirements.txt mkdocs serve --livereload --dev-addr localhost:{{port}} --watch estimate --watch estimate-examples
 
-# bare metal (thumbv7em-none-eabihf): any std use in the core fails to link. Then the two battery
-# firmwares: clippy for the target (the workspace clippy only sees their host builds), build, footprint.
+# bare metal (thumbv7em-none-eabihf): the target has no std, so any use of it in the core fails to
+# build. Then the two battery firmwares: clippy for the target (the workspace clippy only sees their
+# host builds), build, footprint.
 bare-metal:
-    cargo build -p estimate --no-default-features --features libm --target thumbv7em-none-eabihf
+    cargo clippy -p estimate --target thumbv7em-none-eabihf
+    cargo build -p estimate --target thumbv7em-none-eabihf
     cargo clippy -p estimate-battery-firmware --target thumbv7em-none-eabihf
     cargo build --profile firmware -p estimate-battery-firmware --target thumbv7em-none-eabihf
     size -A target/thumbv7em-none-eabihf/firmware/estimate-battery-firmware

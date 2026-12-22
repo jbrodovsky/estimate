@@ -44,7 +44,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DefaultAllocator, Dim, Matrix, OMatrix, OVector, RealField, Storage};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 use crate::FilterError;
 
@@ -58,14 +58,12 @@ use crate::FilterError;
 /// \end{aligned}
 /// ```
 ///
-/// `T` is the scalar and `N` the state's tangent dimension ($n$). `N` is `Const<n>` for a
-/// stack-allocated filter or `Dyn` (with `alloc`) for one sized at runtime.
+/// `T` is the scalar and `N` the state's tangent dimension ($n$). Both it and
+/// the measurement dimension $m$ are part of the types, so matrices of the wrong shape do not compile.
 ///
 /// # Contract
 ///
 /// - Every method that returns `Err` leaves `self` unchanged (the [`FilterError`] invariant).
-/// - Shapes are checked: a `Dyn` matrix of the wrong size is
-///   [`FilterError::DimensionMismatch`], never a panic.
 /// - A NaN or $\pm\infty$ in an input or a result is [`FilterError::NonFinite`].
 ///
 /// # For implementors
@@ -103,7 +101,7 @@ use crate::FilterError;
 /// assert!(covariance.dense()[(0, 0)] < 0.5);
 /// # Ok::<(), FilterError>(())
 /// ```
-pub trait Covariance<T: RealField, N: Dim>: Clone
+pub trait Covariance<T: RealField, N: DimName>: Clone
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -124,7 +122,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $F$ or $Q$ is not $n \times n$, and
     /// [`FilterError::NonFinite`] if $F$, $Q$ or the result holds a NaN or $\pm\infty$. On
     /// error $P$ is unchanged.
     ///
@@ -167,7 +164,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $H$ is not $m \times n$ or $R$ is not $m \times m$,
     /// [`FilterError::NonFinite`] if $H$, $R$ or the result holds a NaN or $\pm\infty$, and
     /// [`FilterError::NotPositiveDefinite`] if $S$ cannot be Cholesky-factored.
     ///
@@ -185,7 +181,7 @@ where
     /// assert_eq!(gain.kalman_gain(), &Matrix1::new(0.75));
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn gain<M: Dim>(
+    fn gain<M: DimName>(
         &self,
         observation_jacobian: &OMatrix<T, M, N>,
         measurement_noise: &OMatrix<T, M, M>,
@@ -214,7 +210,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if a shape does not match $n$ and $m$, and
     /// [`FilterError::NonFinite`] if an input or the result holds a NaN or $\pm\infty$. On error
     /// $P$ is unchanged.
     ///
@@ -233,7 +228,7 @@ where
     /// assert!((covariance.dense()[(0, 0)] - 0.75_f64).abs() < 1e-15);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn update<M: Dim>(
+    fn update<M: DimName>(
         &mut self,
         gain: &Gain<T, N, M>,
         observation_jacobian: &OMatrix<T, M, N>,
@@ -279,9 +274,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NonFinite`] for a NaN or infinite entry and
-    /// [`FilterError::DimensionMismatch`] if a `Dyn` $P$ is not square. A factored representation
-    /// may also return [`FilterError::NotPositiveDefinite`].
+    /// [`FilterError::NonFinite`] for a NaN or infinite entry. A factored representation may also
+    /// return [`FilterError::NotPositiveDefinite`].
     ///
     /// # Examples
     ///
@@ -346,7 +340,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $K$ does not have $n$ rows, and
     /// [`FilterError::NonFinite`] if the result has a NaN or infinite entry. On `Err` the
     /// covariance is unchanged.
     ///
@@ -364,7 +357,7 @@ where
     /// assert!((covariance.dense().x - 0.5_f64).abs() < 1e-15);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn update_from_gain<M: Dim>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
+    fn update_from_gain<M: DimName>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
 }
@@ -393,7 +386,7 @@ where
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug)]
-pub struct Gain<T: RealField, N: Dim, M: Dim>
+pub struct Gain<T: RealField, N: DimName, M: DimName>
 where
     DefaultAllocator: Allocator<N, M> + Allocator<M, M>,
 {
@@ -405,7 +398,7 @@ where
     cholesky: Cholesky<T, M>,
 }
 
-impl<T: RealField, N: Dim, M: Dim> Gain<T, N, M>
+impl<T: RealField, N: DimName, M: DimName> Gain<T, N, M>
 where
     DefaultAllocator: Allocator<N, M> + Allocator<M, M> + Allocator<M>,
 {
@@ -425,7 +418,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $K$ does not have $m$ columns or $S$ is not square,
     /// [`FilterError::NonFinite`] if either has a NaN or infinite entry, and
     /// [`FilterError::NotPositiveDefinite`] if $S$ has no Cholesky factor.
     ///
@@ -441,9 +433,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(kalman_gain: OMatrix<T, N, M>, innovation_covariance: OMatrix<T, M, M>) -> Result<Self, FilterError> {
-        let measurement_dim = innovation_covariance.nrows();
-        check_shape(&innovation_covariance, measurement_dim, measurement_dim)?;
-        check_shape(&kalman_gain, kalman_gain.nrows(), measurement_dim)?;
         let kalman_gain = all_finite(kalman_gain)?;
         let innovation_covariance = symmetrize(&all_finite(innovation_covariance)?);
         let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
@@ -474,8 +463,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $P_{xz}$ does not have $m$ columns or $S$ is not
-    /// square, [`FilterError::NonFinite`] for a NaN or infinite entry, and
+    /// [`FilterError::NonFinite`] for a NaN or infinite entry, and
     /// [`FilterError::NotPositiveDefinite`] if $S$ has no Cholesky factor.
     ///
     /// # Examples
@@ -496,9 +484,6 @@ where
     where
         DefaultAllocator: Allocator<M, N>,
     {
-        let measurement_dim = innovation_covariance.nrows();
-        check_shape(&innovation_covariance, measurement_dim, measurement_dim)?;
-        check_shape(cross_covariance, cross_covariance.nrows(), measurement_dim)?;
         let innovation_covariance = symmetrize(&all_finite(innovation_covariance)?);
         let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
         // K = P_xz S⁻¹ = (S⁻¹ P_xzᵀ)ᵀ, since S is symmetric.
@@ -571,7 +556,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $y$ does not have $m$ rows, and
     /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$.
     ///
     /// # Examples
@@ -586,7 +570,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn nis(&self, innovation: &OVector<T, M>) -> Result<T, FilterError> {
-        check_shape(innovation, self.innovation_covariance.nrows(), 1)?;
         let weighted_innovation = self.cholesky.solve(innovation);
         finite(innovation.dot(&weighted_innovation))
     }
@@ -610,7 +593,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $y$ does not have $m$ rows, and
     /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$.
     ///
     /// # Examples
@@ -631,7 +613,7 @@ where
         let nis = self.nis(innovation)?;
         let log_2pi = T::two_pi().ln();
         // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
-        let m_log_2pi = (0..self.innovation_covariance.nrows()).fold(T::zero(), |sum, _| sum + log_2pi.clone());
+        let m_log_2pi = (0..M::DIM).fold(T::zero(), |sum, _| sum + log_2pi.clone());
         let half: T = nalgebra::convert(0.5);
         finite(-half * (nis + self.cholesky.ln_determinant() + m_log_2pi))
     }
@@ -664,7 +646,7 @@ where
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Dense<T: RealField, N: Dim>
+pub struct Dense<T: RealField, N: DimName>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -672,7 +654,7 @@ where
     covariance: OMatrix<T, N, N>,
 }
 
-impl<T: RealField, N: Dim> Dense<T, N>
+impl<T: RealField, N: DimName> Dense<T, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -695,7 +677,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $P$ is not square, and [`FilterError::NonFinite`] if
+    /// [`FilterError::NonFinite`] if
     /// it holds a NaN or $\pm\infty$.
     ///
     /// # Examples
@@ -710,14 +692,13 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(covariance: OMatrix<T, N, N>) -> Result<Self, FilterError> {
-        check_shape(&covariance, covariance.nrows(), covariance.nrows())?;
         Ok(Self {
             covariance: symmetrize(&all_finite(covariance)?),
         })
     }
 }
 
-impl<T: RealField, N: Dim> Covariance<T, N> for Dense<T, N>
+impl<T: RealField, N: DimName> Covariance<T, N> for Dense<T, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -727,9 +708,6 @@ where
         transition_jacobian: &OMatrix<T, N, N>,
         process_noise: &OMatrix<T, N, N>,
     ) -> Result<(), FilterError> {
-        let state_dim = self.covariance.nrows();
-        check_shape(transition_jacobian, state_dim, state_dim)?;
-        check_shape(process_noise, state_dim, state_dim)?;
         let updated =
             all_finite(transition_jacobian * &self.covariance * transition_jacobian.transpose() + process_noise)?;
         self.covariance = symmetrize(&updated);
@@ -737,7 +715,7 @@ where
     }
 
     /// $S = H P H^\top + R$, $K = (S^{-1} H P)^\top$ by Cholesky solve.
-    fn gain<M: Dim>(
+    fn gain<M: DimName>(
         &self,
         observation_jacobian: &OMatrix<T, M, N>,
         measurement_noise: &OMatrix<T, M, M>,
@@ -745,10 +723,6 @@ where
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let state_dim = self.covariance.nrows();
-        let measurement_dim = observation_jacobian.nrows();
-        check_shape(observation_jacobian, measurement_dim, state_dim)?;
-        check_shape(measurement_noise, measurement_dim, measurement_dim)?;
         let projected = all_finite(observation_jacobian * &self.covariance)?;
         let innovation_covariance = symmetrize(&all_finite(
             &projected * observation_jacobian.transpose() + measurement_noise,
@@ -764,7 +738,7 @@ where
     }
 
     /// $P \leftarrow (I - K H) P (I - K H)^\top + K R K^\top$, then symmetrized.
-    fn update<M: Dim>(
+    fn update<M: DimName>(
         &mut self,
         gain: &Gain<T, N, M>,
         observation_jacobian: &OMatrix<T, M, N>,
@@ -773,13 +747,7 @@ where
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let state_dim = self.covariance.nrows();
-        let measurement_dim = observation_jacobian.nrows();
-        check_shape(observation_jacobian, measurement_dim, state_dim)?;
-        check_shape(measurement_noise, measurement_dim, measurement_dim)?;
-        check_shape(&gain.matrix, state_dim, measurement_dim)?;
-        let (rows, cols) = self.covariance.shape_generic();
-        let joseph_factor = OMatrix::<T, N, N>::identity_generic(rows, cols) - &gain.matrix * observation_jacobian;
+        let joseph_factor = OMatrix::<T, N, N>::identity() - &gain.matrix * observation_jacobian;
         let updated = all_finite(
             &joseph_factor * &self.covariance * joseph_factor.transpose()
                 + &gain.matrix * measurement_noise * gain.matrix.transpose(),
@@ -803,12 +771,10 @@ where
     }
 
     /// P ← P − K S Kᵀ.
-    fn update_from_gain<M: Dim>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
+    fn update_from_gain<M: DimName>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let state_dim = self.covariance.nrows();
-        check_shape(&gain.matrix, state_dim, gain.innovation_covariance.nrows())?;
         let updated =
             all_finite(&self.covariance - &gain.matrix * &gain.innovation_covariance * gain.matrix.transpose())?;
         self.covariance = symmetrize(&updated);
@@ -816,32 +782,8 @@ where
     }
 }
 
-/// Checks that a matrix is `rows` $\times$ `cols`.
-///
-/// Only a `Dyn` dimension can mismatch; for `Const` dimensions this always passes.
-fn check_shape<T: nalgebra::Scalar, R: Dim, C: Dim, S: Storage<T, R, C>>(
-    matrix: &Matrix<T, R, C, S>,
-    rows: usize,
-    cols: usize,
-) -> Result<(), FilterError> {
-    let (measurement_noise, c) = matrix.shape();
-    if measurement_noise != rows {
-        Err(FilterError::DimensionMismatch {
-            expected: rows,
-            found: measurement_noise,
-        })
-    } else if c != cols {
-        Err(FilterError::DimensionMismatch {
-            expected: cols,
-            found: c,
-        })
-    } else {
-        Ok(())
-    }
-}
-
 /// Passes a matrix through if every entry is finite.
-fn all_finite<T: RealField, R: Dim, C: Dim>(matrix: OMatrix<T, R, C>) -> Result<OMatrix<T, R, C>, FilterError>
+fn all_finite<T: RealField, R: DimName, C: DimName>(matrix: OMatrix<T, R, C>) -> Result<OMatrix<T, R, C>, FilterError>
 where
     DefaultAllocator: Allocator<R, C>,
 {
@@ -862,7 +804,7 @@ fn finite<T: RealField>(value: T) -> Result<T, FilterError> {
 }
 
 /// $\tfrac{1}{2} (P + P^\top)$.
-fn symmetrize<T: RealField, N: Dim>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -1042,63 +984,6 @@ mod tests {
         assert!((gain.nis(&Vector2::new(2.0, 0.0)).unwrap() - 2.0).abs() < 1e-15);
     }
 
-    #[cfg(feature = "alloc")]
-    mod dynamic {
-        use nalgebra::{DMatrix, DVector};
-
-        use super::super::{Covariance, Dense, FilterError};
-
-        #[test]
-        fn dyn_update_matches_const() {
-            let mut representation = Dense::new(DMatrix::identity(3, 3)).unwrap();
-            let observation_jacobian = DMatrix::from_row_slice(2, 3, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-            let measurement_noise = DMatrix::identity(2, 2);
-            let gain = representation.gain(&observation_jacobian, &measurement_noise).unwrap();
-            representation
-                .update(&gain, &observation_jacobian, &measurement_noise)
-                .unwrap();
-            let expected = DMatrix::from_diagonal(&DVector::from_vec(vec![0.5, 0.5, 1.0]));
-            assert!((representation.dense() - expected).norm() < 1e-15);
-        }
-
-        /// Wrong `Dyn` shapes are errors, not panics, and leave $P$ unchanged.
-        #[test]
-        fn dyn_shape_mismatch_is_an_error() {
-            let covariance = DMatrix::<f64>::identity(3, 3);
-            let mut representation = Dense::new(covariance.clone()).unwrap();
-            assert_eq!(
-                Dense::new(DMatrix::<f64>::zeros(2, 3)).unwrap_err(),
-                FilterError::DimensionMismatch { expected: 2, found: 3 }
-            );
-            assert_eq!(
-                representation.propagate(&DMatrix::identity(2, 2), &DMatrix::identity(3, 3)),
-                Err(FilterError::DimensionMismatch { expected: 3, found: 2 })
-            );
-            let observation_jacobian = DMatrix::<f64>::zeros(1, 2);
-            assert_eq!(
-                representation
-                    .gain(&observation_jacobian, &DMatrix::identity(1, 1))
-                    .unwrap_err(),
-                FilterError::DimensionMismatch { expected: 3, found: 2 }
-            );
-            let observation_jacobian = DMatrix::<f64>::from_row_slice(1, 3, &[1.0, 0.0, 0.0]);
-            assert_eq!(
-                representation
-                    .gain(&observation_jacobian, &DMatrix::identity(2, 2))
-                    .unwrap_err(),
-                FilterError::DimensionMismatch { expected: 1, found: 2 }
-            );
-            let gain = representation
-                .gain(&observation_jacobian, &DMatrix::identity(1, 1))
-                .unwrap();
-            assert_eq!(
-                gain.nis(&DVector::zeros(2)),
-                Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
-            );
-            assert_eq!(representation.dense(), covariance);
-        }
-    }
-
     /// Symmetrizing halves before adding, so a finite covariance near the largest float stays finite.
     #[test]
     fn huge_finite_covariance_stays_finite() {
@@ -1117,16 +1002,6 @@ mod tests {
         assert_eq!(
             Gain::new(Matrix2::identity(), Matrix2::new(f64::NAN, 0.0, 0.0, 1.0)).map(|_| ()),
             Err(FilterError::NonFinite)
-        );
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn gain_new_rejects_mismatched_dynamic_shapes() {
-        use nalgebra::DMatrix;
-        assert_eq!(
-            Gain::new(DMatrix::<f64>::identity(2, 3), DMatrix::identity(2, 2)).map(|_| ()),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
         );
     }
 }

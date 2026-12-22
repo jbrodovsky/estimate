@@ -24,7 +24,7 @@ use estimate::gaussian::GaussianReport;
 use estimate::manifold::{Manifold, Tangent};
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel, StateMatrix};
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn, OMatrix, OVector, SymmetricEigen};
+use nalgebra::{Cholesky, DMatrix, DVector, DefaultAllocator, DimName, Dyn, OMatrix, OVector, SymmetricEigen};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
@@ -281,8 +281,7 @@ impl Simulator {
     ///
     /// [`FilterError::NotPositiveDefinite`] if $\Sigma$ has a negative eigenvalue (beyond round-off)
     /// or a non-finite entry; semi-definite $\Sigma$ is fine, and its zero-variance directions get
-    /// no noise. Also
-    /// [`FilterError::DimensionMismatch`] if $\Sigma$ is not $n \times n$.
+    /// no noise.
     ///
     /// # Examples
     ///
@@ -306,7 +305,7 @@ impl Simulator {
     }
 
     /// A sample of $\mathcal{N}(0, \Sigma)$ shaped like `zero`.
-    fn gaussian<D: Dim>(
+    fn gaussian<D: DimName>(
         &mut self,
         zero: &OVector<f64, D>,
         covariance: &OMatrix<f64, D, D>,
@@ -314,13 +313,7 @@ impl Simulator {
     where
         DefaultAllocator: Allocator<D> + Allocator<D, D>,
     {
-        let dimension = zero.nrows();
-        if covariance.shape() != (dimension, dimension) {
-            return Err(FilterError::DimensionMismatch {
-                expected: dimension,
-                found: covariance.nrows(),
-            });
-        }
+        let dimension = D::DIM;
         let standard = zero.map(|_| self.standard_normal());
         if let Some(factor) = Cholesky::new(covariance.clone_owned()) {
             // Positive definite: Σ = L Lᵀ, sample = L z, with Σ used exactly as given.
@@ -886,7 +879,7 @@ impl MonteCarlo {
     ) -> Result<(), FilterError>
     where
         X: Manifold<Scalar = f64>,
-        M: Dim,
+        M: DimName,
         DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim> + Allocator<M> + Allocator<M, M>,
     {
         self.record_estimate(step, estimate, covariance, truth)?;
@@ -976,7 +969,7 @@ impl MonteCarlo {
     /// ```
     pub fn record_innovation<M>(&mut self, step: usize, report: &GaussianReport<f64, M>)
     where
-        M: Dim,
+        M: DimName,
         DefaultAllocator: Allocator<M> + Allocator<M, M>,
     {
         let dof = u32::try_from(report.innovation().nrows()).unwrap_or(u32::MAX);

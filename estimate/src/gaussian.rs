@@ -1,7 +1,7 @@
 //! Gaussian filters: mean on the manifold, covariance in its tangent space.
 //!
-//! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`], [`Ekf`] and
-//!   `EkfDyn` are aliases of it, not separate types
+//! - [`KalmanFilter`] — the KF, EKF and ESKF, which are one filter. [`Kf`] and [`Ekf`]
+//!   are aliases of it, not separate types
 //! - [`UnscentedKalmanFilter`] ([`Ukf`]) — sigma points through $f$ and $h$, no Jacobians, on any
 //!   manifold; scaled by [`UnscentedParameters`]
 //! - [`InformationFilter`] — the information filter (and extended information filter), with
@@ -30,7 +30,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DefaultAllocator, Dim, OMatrix, OVector, RealField};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain};
@@ -66,7 +66,7 @@ use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, L
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GaussianReport<T: RealField, M: Dim>
+pub struct GaussianReport<T: RealField, M: DimName>
 where
     DefaultAllocator: Allocator<M> + Allocator<M, M>,
 {
@@ -80,7 +80,7 @@ where
     log_likelihood: T,
 }
 
-impl<T: RealField, M: Dim> GaussianReport<T, M>
+impl<T: RealField, M: DimName> GaussianReport<T, M>
 where
     DefaultAllocator: Allocator<M> + Allocator<M, M>,
 {
@@ -97,7 +97,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $y$ does not have $m$ rows, and
     /// [`FilterError::NonFinite`] if the NIS or log-likelihood is not finite.
     ///
     /// # Examples
@@ -113,7 +112,7 @@ where
     /// assert_eq!(report.innovation(), &Vector1::new(2.0));
     /// # Ok::<(), FilterError>(())
     /// ```
-    pub fn new<N: Dim>(gain: &Gain<T, N, M>, innovation: OVector<T, M>) -> Result<Self, FilterError>
+    pub fn new<N: DimName>(gain: &Gain<T, N, M>, innovation: OVector<T, M>) -> Result<Self, FilterError>
     where
         DefaultAllocator: Allocator<N, M>,
     {
@@ -193,7 +192,7 @@ where
     }
 }
 
-impl<T: RealField, M: Dim> UpdateReport for GaussianReport<T, M>
+impl<T: RealField, M: DimName> UpdateReport for GaussianReport<T, M>
 where
     DefaultAllocator: Allocator<M> + Allocator<M, M>,
 {
@@ -413,23 +412,6 @@ pub type Kf<X> = KalmanFilter<X, Dense<<X as Manifold>::Scalar, <X as Manifold>:
 /// ```
 pub type Ekf<X> = Kf<X>;
 
-/// An [`Ekf`] on a runtime-sized $\mathbb{R}^n$ state (`DVector<f64>`), for research code.
-///
-/// # Examples
-///
-/// ```
-/// use estimate::FilterError;
-/// use estimate::covariance::Dense;
-/// use estimate::gaussian::EkfDyn;
-/// use estimate::nalgebra::{DMatrix, DVector};
-///
-/// let filter = EkfDyn::new(DVector::zeros(4), Dense::new(DMatrix::identity(4, 4))?)?;
-/// # let _ = filter;
-/// # Ok::<(), FilterError>(())
-/// ```
-#[cfg(feature = "alloc")]
-pub type EkfDyn = Ekf<nalgebra::DVector<f64>>;
-
 impl<X: Manifold, C: Covariance<X::Scalar, X::Dim>> KalmanFilter<X, C>
 where
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
@@ -447,8 +429,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $P_0$ is not $n \times n$ for $n$ =
-    /// `mean.tangent_dim()` (only possible with `Dyn`), and [`FilterError::NonFinite`] if $x_0$
+    /// [`FilterError::NonFinite`] if $x_0$
     /// holds a NaN or $\pm\infty$.
     ///
     /// # Examples
@@ -464,14 +445,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
-        let state_dim = mean.tangent_dim();
-        let found = covariance.dense().nrows();
-        if found != state_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: state_dim,
-                found,
-            });
-        }
         if !is_finite(&mean) {
             return Err(FilterError::NonFinite);
         }
@@ -561,17 +534,9 @@ where
     /// $x^- = f(x, u)$, $P^- = F P F^\top + Q$.
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
         let state = &self.belief.mean;
-        let state_dim = state.tangent_dim();
         let transition_jacobian = model.transition_jacobian(state, input)?;
-        check_square(&transition_jacobian, state_dim)?;
         let process_noise = model.process_noise(state, input);
         let predicted = model.transition(state, input);
-        if predicted.tangent_dim() != state_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: state_dim,
-                found: predicted.tangent_dim(),
-            });
-        }
         if !is_finite(&predicted) {
             return Err(FilterError::NonFinite);
         }
@@ -606,13 +571,6 @@ where
         let observation_jacobian = model.observation_jacobian(prior)?;
         let measurement_noise = model.measurement_noise(prior);
         let predicted_measurement = model.observe(prior);
-        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
-        if measurement.tangent_dim() != predicted_measurement.tangent_dim() {
-            return Err(FilterError::DimensionMismatch {
-                expected: predicted_measurement.tangent_dim(),
-                found: measurement.tangent_dim(),
-            });
-        }
         let innovation = measurement.boxminus(&predicted_measurement);
         let gain = self.belief.covariance.gain(&observation_jacobian, &measurement_noise)?;
         let report = GaussianReport::new(&gain, innovation)?;
@@ -806,9 +764,9 @@ struct UnscentedWeights<T> {
 /// Where $2n + 1$ sigma points landed under a function $g$: $g(\mathcal{X}_0)$, and the others as
 /// offsets from it, $g(\mathcal{X}_{\pm i}) \boxminus g(\mathcal{X}_0)$, one column per $i$.
 ///
-/// Storing offsets in two $m \times n$ matrices keeps the transform allocation-free for `Const`
-/// dimensions: no $(2n + 1)$-sized type is needed.
-struct SigmaImage<Y: Manifold, N: Dim>
+/// Storing offsets in two $m \times n$ matrices keeps the transform on the stack: no
+/// $(2n + 1)$-sized type is needed.
+struct SigmaImage<Y: Manifold, N: DimName>
 where
     DefaultAllocator: Allocator<Y::Dim> + Allocator<Y::Dim, N>,
 {
@@ -821,7 +779,7 @@ impl<T, Y, N> SigmaImage<Y, N>
 where
     T: RealField,
     Y: Manifold<Scalar = T>,
-    N: Dim,
+    N: DimName,
     DefaultAllocator: Allocator<Y::Dim> + Allocator<Y::Dim, N>,
 {
     /// Maps the sigma points $x \boxplus \pm L_i$ through `function`.
@@ -832,25 +790,16 @@ where
         DefaultAllocator: Allocator<N> + Allocator<N, N>,
     {
         let center = function(mean);
-        let output_dim = center.tangent_dim();
         let checked = |output: Y| {
-            if output.tangent_dim() != output_dim {
-                Err(FilterError::DimensionMismatch {
-                    expected: output_dim,
-                    found: output.tangent_dim(),
-                })
-            } else if is_finite(&output) {
+            if is_finite(&output) {
                 Ok(output)
             } else {
                 Err(FilterError::NonFinite)
             }
         };
         let center = checked(center)?;
-        let zero = center.boxminus(&center);
-        let (rows, _) = zero.shape_generic();
-        let (_, columns) = root.shape_generic();
-        let mut plus = OMatrix::<T, Y::Dim, N>::zeros_generic(rows, columns);
-        let mut minus = OMatrix::<T, Y::Dim, N>::zeros_generic(rows, columns);
+        let mut plus = OMatrix::<T, Y::Dim, N>::zeros();
+        let mut minus = OMatrix::<T, Y::Dim, N>::zeros();
         for ((step, mut plus_column), mut minus_column) in root
             .column_iter()
             .zip(plus.column_iter_mut())
@@ -887,8 +836,7 @@ where
         DefaultAllocator: Allocator<Y::Dim, Y::Dim>,
     {
         let center = self.center.boxminus(mean);
-        let (rows, _) = center.shape_generic();
-        let mut covariance = OMatrix::<T, Y::Dim, Y::Dim>::zeros_generic(rows, rows);
+        let mut covariance = OMatrix::<T, Y::Dim, Y::Dim>::zeros();
         // Rank-one updates w d dᵀ, with no row-vector temporary.
         covariance.ger(weights.center_covariance.clone(), &center, &center, T::one());
         for point in self.others() {
@@ -923,7 +871,7 @@ where
 /// $\mathbb{R}^n$. On a linear model it reproduces the Kalman filter exactly.
 ///
 /// `X` is the state and `C` the [`Covariance`] representation. The sigma-point images are kept as
-/// offsets in $n \times n$ (and $m \times n$) matrices, so `Const` dimensions need no allocator.
+/// offsets in $n \times n$ (and $m \times n$) matrices, on the stack.
 /// The scaling is set by [`UnscentedParameters`]. As with [`KalmanFilter`], predict and update
 /// compute into temporaries and commit last, so on `Err` the belief is unchanged.
 ///
@@ -1034,8 +982,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if $P_0$ is not $n \times n$ for $n$ the mean's tangent
-    /// dimension, and [`FilterError::NonFinite`] if the mean has a NaN or infinite component.
+    /// [`FilterError::NonFinite`] if the mean has a NaN or infinite component.
     ///
     /// # Examples
     ///
@@ -1054,14 +1001,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
-        let state_dim = mean.tangent_dim();
-        let found = covariance.dense().nrows();
-        if found != state_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: state_dim,
-                found,
-            });
-        }
         if !is_finite(&mean) {
             return Err(FilterError::NonFinite);
         }
@@ -1230,10 +1169,8 @@ where
 
     /// $\sqrt{(n + \lambda) P}$ and the weights, for the current belief.
     fn sigma_spread(&self) -> Result<SigmaSpread<T, X::Dim>, FilterError> {
-        let state_dim = self.belief.mean.tangent_dim();
-        let weights = self.parameters.weights(state_dim)?;
+        let weights = self.parameters.weights(X::Dim::DIM)?;
         let root = self.belief.covariance.square_root()? * weights.scale.clone().sqrt();
-        check_square(&root, state_dim)?;
         Ok((root, weights))
     }
 }
@@ -1271,18 +1208,10 @@ where
     /// 𝒴ᵢ = f(𝒳ᵢ, u), x⁻ = mean_𝓜 𝒴ᵢ, P⁻ = Σ wᵢᶜ (𝒴ᵢ ⊟ x⁻)(𝒴ᵢ ⊟ x⁻)ᵀ + Q.
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
         let state = &self.belief.mean;
-        let state_dim = state.tangent_dim();
         let (root, weights) = self.sigma_spread()?;
         let image = SigmaImage::new(state, &root, |sigma_point: &X| model.transition(sigma_point, input))?;
-        if image.center.tangent_dim() != state_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: state_dim,
-                found: image.center.tangent_dim(),
-            });
-        }
         let predicted_mean = image.mean(&weights, &self.mean_options)?;
         let process_noise = model.process_noise(state, input);
-        check_square(&process_noise, state_dim)?;
         let predicted_covariance = C::from_dense(image.covariance(&predicted_mean, &weights) + process_noise)?;
         if !is_finite(&predicted_mean) {
             return Err(FilterError::NonFinite);
@@ -1316,24 +1245,12 @@ where
         let prior = &self.belief.mean;
         let (root, weights) = self.sigma_spread()?;
         let image = SigmaImage::new(prior, &root, |sigma_point: &X| model.observe(sigma_point))?;
-        let measurement_dim = image.center.tangent_dim();
-        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
-        if measurement.tangent_dim() != measurement_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: measurement_dim,
-                found: measurement.tangent_dim(),
-            });
-        }
         let predicted_measurement = image.mean(&weights, &self.mean_options)?;
         let measurement_noise = model.measurement_noise(prior);
-        check_square(&measurement_noise, measurement_dim)?;
         let innovation_covariance = image.covariance(&predicted_measurement, &weights) + measurement_noise;
 
         // P_xz = Σ wᵢᶜ (𝒳ᵢ ⊟ x⁻)(𝒵ᵢ ⊟ ẑ)ᵀ, with 𝒳_{±i} ⊟ x⁻ = ±Lᵢ and 𝒳₀ ⊟ x⁻ = 0.
-        let (state_rows, _) = root.shape_generic();
-        let (measurement_rows, _) = image.center.boxminus(&image.center).shape_generic();
-        let mut cross_covariance =
-            OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros_generic(state_rows, measurement_rows);
+        let mut cross_covariance = OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros();
         for ((step, plus), minus) in root
             .column_iter()
             .zip(image.plus.column_iter())
@@ -1391,7 +1308,7 @@ where
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Information<T: RealField, N: Dim>
+pub struct Information<T: RealField, N: DimName>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -1399,7 +1316,7 @@ where
     matrix: OMatrix<T, N, N>,
 }
 
-impl<T: RealField, N: Dim> Information<T, N>
+impl<T: RealField, N: DimName> Information<T, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -1417,7 +1334,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if `Dyn` shapes disagree, and [`FilterError::NonFinite`]
+    /// [`FilterError::NonFinite`]
     /// for a NaN or infinite entry.
     ///
     /// # Examples
@@ -1432,8 +1349,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(vector: OVector<T, N>, matrix: OMatrix<T, N, N>) -> Result<Self, FilterError> {
-        let state_dim = vector.nrows();
-        check_square(&matrix, state_dim)?;
         if !vector.iter().chain(matrix.iter()).all(T::is_finite) {
             return Err(FilterError::NonFinite);
         }
@@ -1460,8 +1375,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] if $P$ has no Cholesky factor,
-    /// [`FilterError::DimensionMismatch`] if `Dyn` shapes disagree, and [`FilterError::NonFinite`]
+    /// [`FilterError::NotPositiveDefinite`] if $P$ has no Cholesky factor, and [`FilterError::NonFinite`]
     /// for a NaN or infinite entry.
     ///
     /// # Examples
@@ -1477,7 +1391,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn from_mean_and_covariance(mean: &OVector<T, N>, covariance: &OMatrix<T, N, N>) -> Result<Self, FilterError> {
-        check_square(covariance, mean.nrows())?;
         let cholesky = Cholesky::new(symmetrize(covariance.clone())).ok_or(FilterError::NotPositiveDefinite)?;
         Self::new(cholesky.solve(mean), cholesky.inverse())
     }
@@ -1633,7 +1546,7 @@ where
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InformationContribution<T: RealField, N: Dim>
+pub struct InformationContribution<T: RealField, N: DimName>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -1641,7 +1554,7 @@ where
     vector: OVector<T, N>,
 }
 
-impl<T: RealField, N: Dim> InformationContribution<T, N>
+impl<T: RealField, N: DimName> InformationContribution<T, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -1664,8 +1577,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] if $R$ has no Cholesky factor,
-    /// [`FilterError::DimensionMismatch`] if `Dyn` shapes disagree, and [`FilterError::NonFinite`]
+    /// [`FilterError::NotPositiveDefinite`] if $R$ has no Cholesky factor, and [`FilterError::NonFinite`]
     /// for a NaN or infinite value, including one from the model.
     ///
     /// # Examples
@@ -1724,7 +1636,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if `Dyn` dimensions disagree, and
     /// [`FilterError::NonFinite`] if the sum overflows.
     ///
     /// # Examples
@@ -1740,7 +1651,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn combined(&self, other: &Self) -> Result<Self, FilterError> {
-        check_square(&other.matrix, self.vector.nrows())?;
         let matrix = &self.matrix + &other.matrix;
         let vector = &self.vector + &other.vector;
         if matrix.iter().chain(vector.iter()).all(T::is_finite) {
@@ -1794,7 +1704,7 @@ where
 }
 
 /// $h$, $H$, $R$ and the residual $z \boxminus h(\bar x)$ at one linearization point.
-struct Linearized<T: RealField, N: Dim, M: Dim>
+struct Linearized<T: RealField, N: DimName, M: DimName>
 where
     DefaultAllocator: Allocator<M> + Allocator<M, M> + Allocator<M, N>,
 {
@@ -1803,7 +1713,7 @@ where
     noise: Cholesky<T, M>,
 }
 
-impl<T: RealField, N: Dim, M: Dim> Linearized<T, N, M>
+impl<T: RealField, N: DimName, M: DimName> Linearized<T, N, M>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N> + Allocator<M> + Allocator<M, M> + Allocator<M, N>,
 {
@@ -1813,25 +1723,9 @@ where
         H::Z: Manifold<Dim = M>,
     {
         let predicted = model.observe(point);
-        let measurement_dim = predicted.tangent_dim();
-        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
-        if measurement.tangent_dim() != measurement_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: measurement_dim,
-                found: measurement.tangent_dim(),
-            });
-        }
         let innovation = measurement.boxminus(&predicted);
         let observation_jacobian = model.observation_jacobian(point)?;
         let measurement_noise = model.measurement_noise(point);
-        check_square(&measurement_noise, measurement_dim)?;
-        let (rows, columns) = observation_jacobian.shape();
-        if rows != measurement_dim || columns != point.nrows() {
-            return Err(FilterError::DimensionMismatch {
-                expected: measurement_dim,
-                found: rows,
-            });
-        }
         if !innovation
             .iter()
             .chain(observation_jacobian.iter())
@@ -1974,14 +1868,14 @@ impl<T: RealField> UpdateReport for InformationReport<T> {
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InformationFilter<T: RealField, N: Dim>
+pub struct InformationFilter<T: RealField, N: DimName>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
     belief: Information<T, N>,
 }
 
-impl<T: RealField, N: Dim> InformationFilter<T, N>
+impl<T: RealField, N: DimName> InformationFilter<T, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -2069,7 +1963,6 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::DimensionMismatch`] if `Dyn` dimensions disagree, and
     /// [`FilterError::NonFinite`] if the sum overflows. The belief is then unchanged.
     ///
     /// # Examples
@@ -2088,7 +1981,6 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn fuse(&mut self, contribution: &InformationContribution<T, N>) -> Result<(), FilterError> {
-        check_square(&contribution.matrix, self.belief.vector.nrows())?;
         let belief = Information::new(
             &self.belief.vector + &contribution.vector,
             &self.belief.matrix + &contribution.matrix,
@@ -2098,7 +1990,7 @@ where
     }
 }
 
-impl<T: RealField, N: Dim> Filter for InformationFilter<T, N>
+impl<T: RealField, N: DimName> Filter for InformationFilter<T, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -2110,7 +2002,7 @@ where
     }
 }
 
-impl<T: RealField, N: Dim> Estimate for InformationFilter<T, N>
+impl<T: RealField, N: DimName> Estimate for InformationFilter<T, N>
 where
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
@@ -2123,25 +2015,16 @@ where
 impl<T, N, P> Predict<P> for InformationFilter<T, N>
 where
     T: RealField,
-    N: Dim,
+    N: DimName,
     P: GaussianProcess<OVector<T, N>> + LinearizeProcess<OVector<T, N>>,
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
     /// M = F⁻ᵀ Y F⁻¹, Y⁻ = (I + M Q)⁻¹ M, y⁻ = (I + M Q)⁻¹ (F⁻ᵀ y + M c).
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
-        let state_dim = self.belief.vector.nrows();
         let point = self.belief.linearization_point();
         let transition_jacobian = model.transition_jacobian(&point, input)?;
-        check_square(&transition_jacobian, state_dim)?;
         let process_noise = model.process_noise(&point, input);
-        check_square(&process_noise, state_dim)?;
         let predicted_point = model.transition(&point, input);
-        if predicted_point.nrows() != state_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: state_dim,
-                found: predicted_point.nrows(),
-            });
-        }
         // c = f(x̄, u) − F x̄
         let offset = predicted_point - &transition_jacobian * &point;
         if !offset
@@ -2158,10 +2041,9 @@ where
             let projected = symmetrize(&inverse_transpose * &self.belief.matrix * &inverse);
             // Q = L Lᵀ and Woodbury: (I + M Q)⁻¹ = I − M L (I + Lᵀ M L)⁻¹ Lᵀ, with I + Lᵀ M L
             // positive definite, so a Cholesky solve works for any Y and Q.
-            let noise_root = crate::model::semidefinite_cholesky(&process_noise, state_dim)?;
+            let noise_root = crate::model::semidefinite_cholesky(&process_noise)?;
             let projected_root = &projected * &noise_root;
-            let (rows, columns) = projected.shape_generic();
-            let inner = OMatrix::<T, N, N>::identity_generic(rows, columns) + noise_root.transpose() * &projected_root;
+            let inner = OMatrix::<T, N, N>::identity() + noise_root.transpose() * &projected_root;
             let inner = Cholesky::new(symmetrize(inner)).ok_or(FilterError::NotPositiveDefinite)?;
             let matrix = &projected - &projected_root * inner.solve(&projected_root.transpose());
             let propagated = inverse_transpose * &self.belief.vector + &projected * offset;
@@ -2183,7 +2065,7 @@ where
 impl<T, N, H> Update<H> for InformationFilter<T, N>
 where
     T: RealField,
-    N: Dim,
+    N: DimName,
     H: GaussianMeasurement<OVector<T, N>> + LinearizeMeasurement<OVector<T, N>>,
     DefaultAllocator: Allocator<N>
         + Allocator<N, N>
@@ -2214,7 +2096,7 @@ where
 }
 
 /// $(A + A^\top) / 2$, halving first so finite entries cannot overflow.
-fn symmetrize<T: RealField, N: Dim>(matrix: OMatrix<T, N, N>) -> OMatrix<T, N, N>
+fn symmetrize<T: RealField, N: DimName>(matrix: OMatrix<T, N, N>) -> OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -2253,8 +2135,7 @@ where
         Some(exact) => exact,
         None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
     };
-    let (rows, cols) = reset_jacobian.shape_generic();
-    covariance.propagate(&reset_jacobian, &OMatrix::zeros_generic(rows, cols))
+    covariance.propagate(&reset_jacobian, &OMatrix::<T, X::Dim, X::Dim>::zeros())
 }
 
 /// Whether a state holds only finite values, checked through $x \boxminus x$ so it works on any
@@ -2264,27 +2145,6 @@ where
     DefaultAllocator: Allocator<X::Dim>,
 {
     state.boxminus(state).iter().all(T::is_finite)
-}
-
-/// `Ok` if a matrix is $n \times n$.
-fn check_square<T: nalgebra::Scalar, R: Dim, C: Dim, S: nalgebra::Storage<T, R, C>>(
-    matrix: &nalgebra::Matrix<T, R, C, S>,
-    state_dim: usize,
-) -> Result<(), FilterError> {
-    let (rows, cols) = matrix.shape();
-    if rows != state_dim {
-        Err(FilterError::DimensionMismatch {
-            expected: state_dim,
-            found: rows,
-        })
-    } else if cols != state_dim {
-        Err(FilterError::DimensionMismatch {
-            expected: state_dim,
-            found: cols,
-        })
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -2649,51 +2509,6 @@ mod tests {
         assert!((2.6..3.4).contains(&nees), "average NEES {nees}");
     }
 
-    /// The same filter code with `Dyn` dimensions.
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn dynamic_filter_matches_static() {
-        use nalgebra::{DMatrix, DVector};
-
-        use super::EkfDyn;
-
-        let motion = LinearProcess::new(
-            DMatrix::from_row_slice(2, 2, &[1.0, 1.0, 0.0, 1.0]),
-            DMatrix::zeros(2, 0),
-            DMatrix::identity(2, 2) * 0.1,
-        )
-        .unwrap();
-        let sensor =
-            LinearMeasurement::new(DMatrix::from_row_slice(1, 2, &[1.0, 0.0]), DMatrix::identity(1, 1)).unwrap();
-        let mut dynamic = EkfDyn::new(
-            DVector::from_vec(vec![0.0, 1.0]),
-            Dense::new(DMatrix::identity(2, 2)).unwrap(),
-        )
-        .unwrap();
-        let static_motion = LinearProcess::new(
-            Matrix2::new(1.0, 1.0, 0.0, 1.0),
-            nalgebra::SMatrix::<f64, 2, 0>::zeros(),
-            Matrix2::identity() * 0.1,
-        )
-        .unwrap();
-        let static_sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::identity()).unwrap();
-        let mut fixed = Kf::new(Vector2::new(0.0, 1.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
-        for measurement in [1.1, 2.2, 2.9] {
-            dynamic.predict(&motion, &DVector::zeros(0)).unwrap();
-            dynamic.update(&sensor, &DVector::from_vec(vec![measurement])).unwrap();
-            fixed.predict(&static_motion, &SVector::<f64, 0>::zeros()).unwrap();
-            fixed.update(&static_sensor, &Vector1::new(measurement)).unwrap();
-        }
-        assert!((dynamic.belief().mean()[0] - fixed.belief().mean().x).abs() < 1e-12);
-        // A mismatched input is an error, not a panic, and the belief is unchanged.
-        let before = dynamic.clone();
-        assert_eq!(
-            dynamic.predict(&motion, &DVector::zeros(3)),
-            Err(FilterError::NonFinite)
-        );
-        assert_eq!(dynamic, before);
-    }
-
     /// With the reset on, a scalar state far from the origin keeps its posterior variance: ℝⁿ's
     /// exact reset Jacobian (I) is used, not a finite difference that rounds to zero at 1e12.
     #[test]
@@ -2704,22 +2519,6 @@ mod tests {
             .with_covariance_reset(true);
         filter.update(&sensor, &Vector1::new(1e12 + 1.0)).unwrap();
         assert!((filter.belief().covariance().dense().x - 0.5).abs() < 1e-12);
-    }
-
-    /// A `Dyn` measurement of the wrong length is a shape error with the belief kept, not a panic.
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn wrong_length_dynamic_measurement_is_rejected() {
-        use nalgebra::{DMatrix, DVector};
-        let sensor =
-            LinearMeasurement::new(DMatrix::from_row_slice(1, 2, &[1.0, 0.0]), DMatrix::identity(1, 1)).unwrap();
-        let mut filter = Kf::new(DVector::<f64>::zeros(2), Dense::new(DMatrix::identity(2, 2)).unwrap()).unwrap();
-        let before = filter.clone();
-        assert_eq!(
-            filter.update(&sensor, &DVector::from_vec(vec![1.0, 2.0])).map(|_| ()),
-            Err(FilterError::DimensionMismatch { expected: 1, found: 2 })
-        );
-        assert_eq!(filter, before);
     }
 
     /// A process with an exact identity Jacobian whose transition can be made to misbehave, so
@@ -2755,17 +2554,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn new_rejects_mismatched_dynamic_shapes() {
-        use nalgebra::{DMatrix, DVector};
-        let covariance = Dense::new(DMatrix::<f64>::identity(3, 3)).unwrap();
-        assert_eq!(
-            Kf::new(DVector::<f64>::zeros(2), covariance),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
-        );
-    }
-
     #[test]
     fn non_finite_prediction_is_rejected_and_belief_kept() {
         let mut filter = Kf::new(Vector2::new(1.0, 2.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
@@ -2774,46 +2562,6 @@ mod tests {
             transition: |_| Vector2::new(f64::INFINITY, 0.0),
         };
         assert_eq!(filter.predict(&model, &()), Err(FilterError::NonFinite));
-        assert_eq!(filter, before);
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn dynamic_shape_errors_in_predict_leave_belief_unchanged() {
-        use nalgebra::{DMatrix, DVector};
-
-        /// Returns a 3-vector from a 2-vector, or a 2×3 Jacobian, depending on `wrong_jacobian`.
-        struct Reshaping {
-            wrong_jacobian: bool,
-        }
-        impl ProcessModel<DVector<f64>> for Reshaping {
-            type Input = ();
-        }
-        impl GaussianProcess<DVector<f64>> for Reshaping {
-            fn transition(&self, _state: &DVector<f64>, _input: &()) -> DVector<f64> {
-                DVector::zeros(3)
-            }
-            fn process_noise(&self, _state: &DVector<f64>, _input: &()) -> DMatrix<f64> {
-                DMatrix::identity(2, 2)
-            }
-        }
-        impl LinearizeProcess<DVector<f64>> for Reshaping {
-            fn transition_jacobian(&self, _state: &DVector<f64>, _input: &()) -> Result<DMatrix<f64>, FilterError> {
-                let columns = if self.wrong_jacobian { 3 } else { 2 };
-                Ok(DMatrix::identity(2, columns))
-            }
-        }
-
-        let mut filter = Kf::new(DVector::<f64>::zeros(2), Dense::new(DMatrix::identity(2, 2)).unwrap()).unwrap();
-        let before = filter.clone();
-        assert_eq!(
-            filter.predict(&Reshaping { wrong_jacobian: true }, &()),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
-        );
-        assert_eq!(
-            filter.predict(&Reshaping { wrong_jacobian: false }, &()),
-            Err(FilterError::DimensionMismatch { expected: 2, found: 3 })
-        );
         assert_eq!(filter, before);
     }
 
@@ -3186,9 +2934,6 @@ mod tests {
     impl Manifold for PoisonedReset {
         type Scalar = f64;
         type Dim = nalgebra::U2;
-        fn tangent_dim(&self) -> usize {
-            2
-        }
         fn boxplus(&self, delta: &Vector2<f64>) -> Self {
             Self(self.0 + delta)
         }
@@ -3452,24 +3197,6 @@ mod tests {
         filter.fuse(&huge).unwrap();
         let before = filter.clone();
         assert_eq!(filter.fuse(&huge), Err(FilterError::NonFinite));
-        assert_eq!(filter, before);
-    }
-
-    #[test]
-    fn information_filter_checks_dyn_dimensions() {
-        let belief = Information::new(nalgebra::DVector::<f64>::zeros(2), nalgebra::DMatrix::zeros(2, 2)).unwrap();
-        assert!(matches!(
-            Information::new(nalgebra::DVector::<f64>::zeros(2), nalgebra::DMatrix::zeros(3, 3)),
-            Err(FilterError::DimensionMismatch { .. })
-        ));
-        let mut filter = InformationFilter::new(belief);
-        let sensor =
-            LinearMeasurement::new(nalgebra::DMatrix::identity(3, 3), nalgebra::DMatrix::identity(3, 3)).unwrap();
-        let before = filter.clone();
-        assert!(matches!(
-            filter.update(&sensor, &nalgebra::DVector::zeros(3)),
-            Err(FilterError::DimensionMismatch { .. })
-        ));
         assert_eq!(filter, before);
     }
 }

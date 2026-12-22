@@ -611,11 +611,9 @@ dependencies = [
 
 [[package]]
 name = "estimate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "approx",
  "nalgebra",
- "num-traits",
  "proptest",
  "rand_core 0.10.1",
  "rand_pcg",
@@ -623,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-battery-firmware"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -636,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-battery-monitor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -652,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "estimate-examples"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "estimate",
  "nalgebra",
@@ -1680,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",

@@ -118,10 +118,6 @@ impl Manifold for Pose {
     // Two position components and one heading component.
     type Dim = U3;
 
-    fn tangent_dim(&self) -> usize {
-        3
-    }
-
     /// $(p, \theta) \boxplus \delta = (p + \delta_p,\ \theta \boxplus \delta_\theta)$.
     fn boxplus(&self, delta: &Vector3<f64>) -> Self {
         Self {
@@ -552,10 +548,6 @@ impl Manifold for RangeBearing {
     type Scalar = f64;
     // One range component and one bearing component.
     type Dim = U2;
-
-    fn tangent_dim(&self) -> usize {
-        2
-    }
 
     /// $(r, \beta) \boxplus \delta = (r + \delta_r,\ \beta \boxplus \delta_\beta)$.
     fn boxplus(&self, delta: &Vector2<f64>) -> Self {

@@ -6,8 +6,8 @@ noisy each is. A filter is an algorithm that turns models and measurements into 
 will.
 
 This page explains what a model is made of, why it is declared in two layers, and shows the code
-for each piece. The code is compiled and tested in CI (`estimate/tests/models_guide.rs` and
-`models_guide_dynamic.rs`), so it is always current.
+for each piece. The code is compiled and tested in CI (`estimate/tests/models_guide.rs`), so it
+is always current.
 
 ## What a filter needs to be told
 
@@ -109,11 +109,6 @@ run the same odometry model on a pose with a proper heading and on a plain 3-vec
 
 ## A Gaussian model
 
-From here on, code that depends on how the state is stored is shown twice. The **Fixed size** tab
-is the default, with stack-allocated `Vector2<f64>` states that work under `no_std`. The
-**Dynamic** tab is the same model on heap-allocated `DVector<f64>` states.
-[Fixed and dynamic dimensions](#fixed-and-dynamic-dimensions) says when to choose which.
-
 Most models are a function plus Gaussian noise. For those, implement `GaussianProcess`: the
 function $f$ as `transition` and the noise covariance $Q$ as `process_noise`. The pendulum's
 motion over a short step $\Delta t$ is
@@ -126,32 +121,16 @@ $$
 
 and the code is the equation:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide.rs:gaussian_process"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide_dynamic.rs:gaussian_process"
-    ```
+```rust
+--8<-- "estimate/tests/models_guide.rs:gaussian_process"
+```
 
 The measurement side has the same shape. Layer 1 names the measurement type; layer 2,
 `GaussianMeasurement`, gives $h$ as `observe` and $R$ as `measurement_noise`:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide.rs:gaussian_measurement"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide_dynamic.rs:gaussian_measurement"
-    ```
+```rust
+--8<-- "estimate/tests/models_guide.rs:gaussian_measurement"
+```
 
 Things to notice:
 
@@ -181,17 +160,9 @@ is enough to get a working EKF:
 The default takes central finite differences. When the derivative is easy, override the method
 with the exact one:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide.rs:linearize_measurement"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide_dynamic.rs:linearize_measurement"
-    ```
+```rust
+--8<-- "estimate/tests/models_guide.rs:linearize_measurement"
+```
 
 Only linearization returns `Result`, so a model that breaks at the evaluation points is reported
 as `FilterError::NonFinite` rather than producing a NaN Jacobian.
@@ -214,17 +185,9 @@ analytic Jacobian against it.
 
 The pendulum and its sensor now run in several filters without another line of model code:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide.rs:three_filters"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate/tests/models_guide_dynamic.rs:filters"
-    ```
+```rust
+--8<-- "estimate/tests/models_guide.rs:three_filters"
+```
 
 The EKF and UKF take the models because they are Gaussian. The particle filter takes them because
 Gaussian models get the sampling and likelihood capabilities for free:
@@ -271,54 +234,36 @@ of $\boxplus$, so it is only an approximation of the density. The
 
 Densities are always in log space, because products of many small likelihoods underflow.
 
-## Fixed and dynamic dimensions
+## Dimensions are part of the type
 
-The **Fixed size** tabs are the default to reach for. The state is a `Vector2<f64>`, its
-covariance a `Matrix2<f64>`, and both live on the stack. The sizes are part of the types, so a
-matrix of the wrong shape does not compile, nothing is allocated while the filter runs, and the
-code works under `no_std` on a microcontroller. Every worked example has a fixed-size version
-except where its size is a run-time option.
+The pendulum's state is a `Vector2<f64>` and its covariance a `Matrix2<f64>`. The sizes are in the
+types, which has three consequences:
 
-The **Dynamic** tabs use nalgebra's `DVector<f64>` and `DMatrix<f64>`, which are heap-allocated
-and need the `alloc` feature (on by default). Nothing about the traits changes: the state type
-parameter is `DVector<f64>`, and the model sizes what it returns at run time.
+- **A wrong shape does not compile.** A measurement noise that does not match its measurement, or a
+  prior that does not match its state, is a compiler error, never a run-time one.
+- **Nothing is allocated.** Every vector and matrix lives on the stack, so the same code runs on a
+  desktop and, under `no_std`, on a microcontroller.
+- **The size cannot be chosen at run time.** nalgebra's `Dyn` dimension (`DVector`, `DMatrix`) is
+  not supported, and a `Manifold` with `type Dim = Dyn` does not compile.
 
-| | Fixed (`Const<N>`) | Dynamic (`Dyn`) |
-|---|---|---|
-| State and covariance types | `SVector<f64, N>` (`Vector2`, `Vector4`, ...), `SMatrix<f64, N, N>` | `DVector<f64>`, `DMatrix<f64>` |
-| Filter type | `Ekf<Vector2<f64>>`, `Ukf<Vector2<f64>>` | `EkfDyn`, `Ukf<DVector<f64>>` |
-| Size is known | at compile time | when the prior is built |
-| Storage | stack | heap; needs `alloc` |
-| Reading a component | `state.x`, `state.y` | a slice pattern or a matrix product |
-| A wrongly sized vector or matrix | does not compile | an error at run time (`FilterError::DimensionMismatch`, or `NonFinite` from a model that returns NaN) |
-| Runs without an allocator (`no_std`) | yes | no |
+A model can still serve many sizes. Implement its traits for every `SVector<f64, N>` at once, with
+`N` a const generic, as the [Lorenz-96 example](../examples/lorenz96.md) does to run the same model
+at 20, 40, 80 and 160 variables. A program that has to pick between a few sizes can `match` on the
+size and call the generic code with each. A state with a natural upper bound, such as a map of at
+most ten landmarks, can use the bound as its dimension.
 
-For the pendulum, the dynamic version buys nothing: its state always has two entries, and the
-dynamic model has to check that for itself. Dynamic sizes earn their place when the size really is
-a run-time value: the number of coefficients in a fit, the number of landmarks in a map, a grid
-whose resolution is a command-line option. Here the state is the coefficients of a polynomial
-whose degree the caller chooses, and each measurement is one sample of it:
+Large states need stack: a covariance of $n = 160$ in `f64` is 200 KB, and a filter's step holds
+several matrices of that size. Run such a filter in a thread with a larger stack, as that example
+does.
 
-```rust
---8<-- "estimate/tests/models_guide.rs:dynamic_models"
-```
+Two things that look like run-time dimensions are not:
 
-The prior fixes the size, and the same code fits a quadratic or a cubic:
-
-```rust
---8<-- "estimate/tests/models_guide.rs:dynamic_filter"
-```
-
-The two can be mixed, as above: a dynamic state with a fixed-size measurement. A state of your own
-can be dynamic too, by implementing [`Manifold`](manifolds.md) with `type Dim = Dyn` and returning
-the size from `tangent_dim`.
-
-A stream of different sensors does not need dynamic sizes. Call `update` once per reading, each
-with its own fixed-size measurement model, as the
-[navigation example](../examples/navigation.md) does with GNSS and a compass.
-
-The [Lorenz-96 example](../examples/lorenz96.md) is the worked dynamic case: its dimension is a
-command-line option, and it runs at 20, 40, 80 and 160 variables with the same model.
+- **How many particles, members or cells.** A sampling filter's storage is separate from the state's
+  dimension. It is anything that can be viewed as a slice: a fixed-size array such as
+  `ParticleArray<X, N>`, or on a desktop your own `Vec<Particle<X, f64>>`, whose length is up to you.
+- **A stream of different sensors.** Call `update` once per reading, each with its own measurement
+  model and size, as the [navigation example](../examples/navigation.md) does with GNSS and a
+  compass.
 
 ## Which traits do I write?
 

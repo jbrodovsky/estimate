@@ -53,7 +53,7 @@ Non-goals for v1, stated up front to prevent scope creep:
 1. **Math-first API.** Code reads like the equations. Models describe the problem; filters implement inference; neither knows the other's internals.
 2. **Manifolds are first-class.** ⊞/⊟ is the abstraction the Gaussian and sampling filters are built on. Vector spaces are the trivial case, not the default assumption.
 3. **Capability-based models.** A model implements what it can (Gaussian, sampleable, density, linearizable). Each filter requires only what it needs, so one model runs across filter families.
-4. **Embedded-capable from day one.** The core is `no_std`, allocation-free, and panic-free; `std` and `alloc` are opt-in features.
+4. **Embedded-capable from day one.** The core is `no_std`, allocation-free, and panic-free, with no features to configure: the same crate runs on a desktop and a microcontroller.
 5. **Static dispatch.** Generic, monomorphized code; no `dyn Filter`. Deterministic and inlinable.
 6. **Correctness is verified, not claimed.** Every filter ships with Monte Carlo consistency tests against analytic cases.
 
@@ -68,8 +68,7 @@ A state lives on an n-dimensional manifold; all uncertainty lives in its tangent
 ```rust
 pub trait Manifold: Clone {
     type Scalar: RealField;
-    type Dim: Dim;                                  // Const<N> or Dyn
-    fn tangent_dim(&self) -> usize;                 // n, at runtime for Dyn
+    type Dim: DimName;                              // n, as Const<N>
     fn boxplus(&self, delta: &Tangent<Self>) -> Self;  // x ⊞ δ
     fn boxminus(&self, base: &Self) -> Tangent<Self>;  // y ⊟ x
 }
@@ -140,24 +139,17 @@ estimate-py/         PyO3 bindings (later)
 
 ## Dimensions and embedded strategy
 
-One codebase serves desktop and embedded by writing every filter against nalgebra's `D: Dim`. `Const<N>` gives stack-allocated, `no_std` filters; `Dyn` gives heap-backed research filters. A desktop-first API was rejected: retrofitting static dimensions onto it would be a rewrite, not a port.
+One codebase serves desktop and embedded because there is only one kind of filter: every dimension is a compile-time `Const<N>`, so every filter is stack-allocated and `no_std`. nalgebra's run-time dimension `Dyn` is not supported; it was through v0.3, but no example needed it. A desktop-first API was rejected: retrofitting static dimensions onto it would be a rewrite, not a port.
 
-- **State dimension** is static where possible: it is part of the model, and mismatched H/P shapes become compile errors instead of in-flight panics.
-- **Collection sizes** (particle count, histogram cells, ensemble size) are a separate axis: `Vec` behind the `alloc` feature, fixed capacity without it.
-- **Trait-bound noise stays inside the crate.** Users see type aliases (`Ekf<X>`, `EkfDyn`) and the derive macro.
+- **State dimension** is static: it is part of the model, and mismatched H/P shapes are compile errors instead of in-flight failures. A model that should run at several sizes is generic over `N`.
+- **Collection sizes** (particle count, histogram cells, ensemble size) are a separate axis: storage is anything viewable as a slice, a fixed-capacity array on a microcontroller or the caller's own `Vec` on a desktop.
+- **Trait-bound noise stays inside the crate.** Users see type aliases (`Ekf<X>`, `Ukf<X>`) and the derive macro.
 - **Composite dimensions:** stable Rust lacks `generic_const_exprs`, so `#[derive(Manifold)]` takes a declared dimension and statically asserts it. Migrates cleanly once the feature stabilizes.
 - **Linear algebra:** commits to nalgebra. faer is faster for large matrices but dynamic-only; typical state sizes (6–50) favor static nalgebra.
 
-Feature flags:
+There are no feature flags. Serialization of beliefs and reports, behind a `serde` feature, is planned.
 
-| Flag      | Default | Enables                                                                |
-| --------- | ------- | ---------------------------------------------------------------------- |
-| `std`   | on      | Convenience I/O                                                       |
-| `alloc` | on      | `Dyn` dimensions, `Vec`-backed particle/histogram/ensemble storage |
-| `libm`  | off     | `no_std` math functions                                              |
-| `serde` | off     | Serialization of beliefs and reports (planned)                         |
-
-**Enforcement:** CI builds the core with `--no-default-features` for `thumbv7em-none-eabihf` on every PR, and clippy denies `unwrap`, `expect`, `panic` and unchecked indexing in the core. Hot paths are checked with `no-panic`.
+**Enforcement:** the crate is `#![no_std]` with no feature that turns it off. CI lints and builds it for `thumbv7em-none-eabihf` on every PR, and clippy denies `unwrap`, `expect`, `panic` and unchecked indexing in the core. Hot paths are checked with `no-panic`.
 
 ## Filter catalog and roadmap
 
@@ -195,7 +187,7 @@ The code alone won't make it the go-to library; FilterPy owes its position large
 
 - **Worked examples across domains:** target tracking, robot localization, attitude estimation, a stochastic-volatility finance model, and an SIR epidemic model. Every example uses the same traits, which is the strongest demo of the thesis.
 - **Docs that show the math:** each filter's rustdoc states its equations next to the code that implements them.
-- **Python bindings (`estimate-py`):** Rust filters driven from Python notebooks. Scope these to the `Dyn` configuration; Python users write models in Python and pay a callback cost, or use built-in Rust models for speed.
+- **Python bindings (`estimate-py`):** Rust filters driven from Python notebooks. Python only learns a state's size at run time, so the bindings will compile the filters for a set of dimensions and choose among them; Python users write models in Python and pay a callback cost, or use built-in Rust models for speed.
 - **Licensing:** dual MIT / Apache-2.0, the Rust ecosystem norm.
 
 ## Layout
@@ -210,14 +202,6 @@ mkdocs.yml         docs site config
 ```
 
 `just doctor` lists the developer tools you have and what the missing ones are for. Preview the docs with `just serve`, or `uvx --with-requirements docs/requirements.txt mkdocs serve`.
-
-## Features
-
-| Flag      | Default | Enables                                                  |
-| --------- | ------- | -------------------------------------------------------- |
-| `std`   | on      | `std` support (implies `alloc`)                      |
-| `alloc` | on      | `Dyn` dimensions, Vec-backed particle/ensemble storage |
-| `libm`  | off     | float math for `no_std` targets                        |
 
 ## Roadmap
 

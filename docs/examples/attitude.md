@@ -154,13 +154,11 @@ How the model above maps onto the crate.
 
 ## Code
 
-!!! note "Fixed size only"
+!!! note "Dimensions"
     The state is a rotation, an `So3`, whose tangent space always has three dimensions, so every
-    type here is fixed-size and stack-allocated and the code works under `no_std`. The two
-    sensors are fused by calling `update` once for each, with its own fixed-size model. There is
-    nothing for a dynamically sized state to add. See [Fixed and dynamic
-    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
-    the right choice.
+    type here is stack-allocated and the code works under `no_std`. The two sensors are fused by
+    calling `update` once for each, with its own model and size. See
+    [Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 The example is `estimate-examples/examples/attitude.rs`; the models are in the
 `estimate_examples::attitude` module, so the [UKF comparison](#ukf-comparison),

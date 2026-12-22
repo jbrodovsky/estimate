@@ -20,7 +20,7 @@
 //!   log-sum-exp, so long runs never underflow.
 //! - **Storage** is a separate axis from the state dimension: any `S` that is
 //!   `AsRef<[Particle]> + AsMut<[Particle]> + Clone`. A fixed-size array
-//!   ([`ParticleArray`]) needs no allocator; a `Vec` ([`ParticleVec`]) needs `alloc`.
+//!   ([`ParticleArray`]) needs no allocator; a caller's own `Vec<Particle<X, T>>` works too.
 //! - **Randomness.** The filter owns its random number generator `R: rand_core::Rng`, because
 //!   [`Predict`] and resampling need randomness and the traits take none. Seed it for
 //!   reproducible runs.
@@ -135,20 +135,6 @@ where
 /// assert_eq!(particles.len(), 4);
 /// ```
 pub type ParticleArray<X, const N: usize> = [Particle<X, <X as Manifold>::Scalar>; N];
-
-/// Heap particle storage, sized at run time (needs the `alloc` feature).
-///
-/// # Examples
-///
-/// ```
-/// use estimate::particle::{Particle, ParticleVec};
-/// use nalgebra::Vector1;
-///
-/// let particles: ParticleVec<Vector1<f64>> = vec![Particle::new(Vector1::new(0.0)); 1000];
-/// assert_eq!(particles.len(), 1000);
-/// ```
-#[cfg(feature = "alloc")]
-pub type ParticleVec<X> = alloc::vec::Vec<Particle<X, <X as Manifold>::Scalar>>;
 
 /// How the particle filter draws a new, equally weighted set from a weighted one.
 ///
@@ -291,7 +277,7 @@ impl<T: RealField> UpdateReport for ParticleReport<T> {
 
 /// A bootstrap / SIR particle filter on any manifold.
 ///
-/// `X` is the state, `S` the particle storage ([`ParticleArray`], [`ParticleVec`] or any
+/// `X` is the state, `S` the particle storage ([`ParticleArray`], `Vec<Particle<X, T>>` or any
 /// `AsRef<[Particle]> + AsMut<[Particle]> + Clone`), and `R` the random number generator the
 /// filter owns. It implements [`Predict<P>`](Predict) for every `P: SampleProcess<X>` and
 /// [`Update<H>`](Update) for every `H: Likelihood<X>`, so every Gaussian model works unchanged
@@ -377,8 +363,7 @@ where
     /// # Errors
     ///
     /// [`FilterError::Degenerate`] if there are no particles or every weight is zero,
-    /// [`FilterError::NonFinite`] if a state or log weight is NaN (or a log weight is $+\infty$),
-    /// and [`FilterError::DimensionMismatch`] if `Dyn` states differ in dimension.
+    /// and [`FilterError::NonFinite`] if a state or log weight is NaN (or a log weight is $+\infty$).
     ///
     /// # Examples
     ///
@@ -398,13 +383,8 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(mut particles: S, rng: R) -> Result<Self, FilterError> {
-        let dim = particles
-            .as_ref()
-            .first()
-            .map(|particle| particle.state.tangent_dim())
-            .ok_or(FilterError::Degenerate)?;
         for particle in particles.as_ref() {
-            check_state(&particle.state, dim)?;
+            check_state(&particle.state)?;
         }
         normalize(particles.as_mut())?;
         Ok(Self {
@@ -673,9 +653,8 @@ where
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
         let mut moved = self.particles.clone();
         for particle in moved.as_mut() {
-            let dim = particle.state.tangent_dim();
             let next = model.sample(&particle.state, input, &mut self.rng)?;
-            check_state(&next, dim)?;
+            check_state(&next)?;
             particle.state = next;
         }
         self.particles = moved;
@@ -969,17 +948,11 @@ pub(crate) fn count_as_scalar<T: RealField>(count: usize) -> Result<T, FilterErr
     T::from_usize(count).ok_or(FilterError::NonFinite)
 }
 
-/// A state must be finite and have the filter's tangent dimension.
-fn check_state<T: RealField, X: Manifold<Scalar = T>>(state: &X, dim: usize) -> Result<(), FilterError>
+/// A state must be finite.
+fn check_state<T: RealField, X: Manifold<Scalar = T>>(state: &X) -> Result<(), FilterError>
 where
     DefaultAllocator: Allocator<X::Dim>,
 {
-    if state.tangent_dim() != dim {
-        return Err(FilterError::DimensionMismatch {
-            expected: dim,
-            found: state.tangent_dim(),
-        });
-    }
     if state.boxminus(state).iter().all(T::is_finite) {
         Ok(())
     } else {
@@ -1005,7 +978,7 @@ mod tests {
         Likelihood, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, SampleProcess, standard_normal,
     };
 
-    /// `ParticleVec` without needing the `alloc` feature: tests always link `std`.
+    /// Heap storage, as a desktop caller would bring.
     type ParticleVec<X> = Vec<Particle<X, f64>>;
 
     const SCHEMES: [Resampling; 4] = [

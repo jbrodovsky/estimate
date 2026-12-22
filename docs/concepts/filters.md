@@ -29,7 +29,7 @@ filter that returns an error **leaves its belief unchanged**.
 | `NonFinite`           | a NaN or ±∞ in the state, covariance, weights or a model output     |
 | `Degenerate`          | every particle or histogram weight is zero or non-finite            |
 | `Gated`               | your own `fusion::Models` rejected the measurement; no filter returns it itself (see [Outliers](#outliers)) |
-| `DimensionMismatch`   | a `Dyn`-sized input does not match the expected dimension           |
+| `DimensionMismatch`   | an index or a buffer length is wrong, such as a histogram cell out of range; vector and matrix shapes are checked by the compiler |
 | `NotConverged`        | a mean on a manifold did not settle, usually because the points are spread too widely |
 | `OutsideHorizon`      | a late measurement is older than `Rollback`'s history                |
 | `UnalignedTime`       | a measurement's time is not one the filter stepped to                |

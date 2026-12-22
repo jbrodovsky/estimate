@@ -54,12 +54,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use estimate::FilterError;
-use estimate::discrete::{HistogramArray, HistogramFilter, HistogramVec, Neighbourhood};
+use estimate::discrete::{HistogramArray, HistogramFilter, Neighbourhood};
 use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
 use estimate::model::{Likelihood, MeasurementModel, ProcessModel, TransitionDensity};
-use estimate::particle::{Particle, ParticleFilter, ParticleReport, ParticleVec, Resampling, resample};
+use estimate::particle::{Particle, ParticleFilter, ParticleReport, Resampling, resample};
 use estimate_examples::figure::{Color, Corner, Figure, HeatMap};
 use estimate_examples::navigation::{
     Grid, GridMotion, GridRangeFinder, Map, Odometry, Pose, RangeFinder, Unicycle, weighted_covariance,
@@ -593,10 +593,10 @@ fn settled(streak: Option<usize>, step: usize) -> bool {
 }
 
 /// The grid filter: one log-probability per cell, in a `Vec`.
-type GridFilter = HistogramFilter<f64, HistogramVec<f64>>;
+type GridFilter = HistogramFilter<f64, Vec<f64>>;
 
 /// The particle filter: particles on the pose manifold, in a `Vec`, with a seeded generator.
-type PoseFilter = ParticleFilter<Pose, ParticleVec<Pose>, StdRng>;
+type PoseFilter = ParticleFilter<Pose, Vec<Particle<Pose, f64>>, StdRng>;
 
 /// The probability of the grid cells near a pose.
 fn grid_weight_near(grid: &Grid, belief: &[f64], pose: &Pose) -> f64 {
@@ -655,7 +655,7 @@ fn log_sum_exp(first: f64, second: f64) -> f64 {
 /// Replaces each particle with a uniform draw over free space with probability `injection`, as in
 /// `navigation_pf`.
 fn inject(filter: &PoseFilter, map: &Map, injection: f64, rng: &mut StdRng) -> Result<PoseFilter, Box<dyn Error>> {
-    let mut particles: ParticleVec<Pose> = Vec::with_capacity(filter.belief().len());
+    let mut particles: Vec<Particle<Pose, f64>> = Vec::with_capacity(filter.belief().len());
     for particle in filter.belief() {
         let draw: f64 = StandardUniform.sample(rng);
         let state = if draw < injection {
@@ -669,7 +669,7 @@ fn inject(filter: &PoseFilter, map: &Map, injection: f64, rng: &mut StdRng) -> R
 }
 
 /// Draws up to `count` equally weighted particles from the filter's weighted set.
-fn thin(filter: &PoseFilter, count: usize, rng: &mut StdRng) -> Result<ParticleVec<Pose>, FilterError> {
+fn thin(filter: &PoseFilter, count: usize, rng: &mut StdRng) -> Result<Vec<Particle<Pose, f64>>, FilterError> {
     let resampled = resample(filter.belief(), Resampling::Systematic, rng)?;
     let stride = resampled.len().div_ceil(count).max(1);
     Ok(resampled
@@ -724,7 +724,7 @@ fn grid_marginals(filter: &GridFilter, grid: &Grid) -> Result<(Vec<f64>, Vec<f64
 /// `navigation_pf`'s particle filter, from `INITIAL_PARTICLES` poses drawn uniformly over the free
 /// space.
 fn particle_filter(map: &Map, rng: &mut StdRng) -> Result<PoseFilter, Box<dyn Error>> {
-    let mut particles: ParticleVec<Pose> = Vec::with_capacity(INITIAL_PARTICLES);
+    let mut particles: Vec<Particle<Pose, f64>> = Vec::with_capacity(INITIAL_PARTICLES);
     for _ in 0..INITIAL_PARTICLES {
         particles.push(Particle::new(
             map.random_free_pose(rng).ok_or("no free space in the map")?,

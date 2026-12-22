@@ -230,16 +230,15 @@ How the model above maps onto the crate.
 | Augmented process $f(x, \tilde I)$, $F$, $Q_k$ | `estimate_examples::battery::AgingProcess`, implementing `GaussianProcess` and `LinearizeProcess` |
 | Augmented terminal voltage $h(x)$, $H$, $R$ | `estimate_examples::battery::AgingVoltage`, implementing `GaussianMeasurement` and `LinearizeMeasurement` |
 | Augmented filter | `estimate_examples::battery::AgingEstimator<T, F>`, with `F` = `Ekf<Vector4<T>>` by default or `Ukf<Vector4<T>>` |
-| `no_std` build | `estimate = { default-features = false, features = ["libm"] }`, `Const` dimensions only, no allocation, every step returns `Result` and never panics |
+| `no_std` build | `estimate` as it is, with nalgebra's `std` off; no allocation, every step returns `Result` and never panics |
 
 ## Code
 
-!!! note "Fixed size only"
-    This example targets a microcontroller, so everything is fixed-size (`Vector2`, `Vector4`)
-    and nothing is allocated: the same code compiles for the desktop and for `no_std` firmware.
-    A dynamically sized version would not run there. See [Fixed and dynamic
-    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
-    the right choice.
+!!! note "Dimensions"
+    This example targets a microcontroller, so it matters here that every vector and matrix
+    (`Vector2`, `Vector4`) is on the stack and nothing is allocated: the same code compiles for the
+    desktop and for `no_std` firmware. See
+    [Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 Each model is a struct holding its parameters, a base trait that names its types, and one
 capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why

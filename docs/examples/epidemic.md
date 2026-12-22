@@ -308,12 +308,11 @@ already removed keeps every compartment of the truth inside $\mathbb{R}_{>0}$ fr
 
 ## Code
 
-!!! note "Fixed size only"
-    The compartments are a fixed set, so every state here is fixed-size: `Positive<N>` holds $N$
-    positive reals in a stack-allocated vector, with $N$ part of its type. Particle and ensemble
-    storage is a separate choice from the state dimension, and uses a `Vec` here. See [Fixed and
-    dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic
-    state is the right choice.
+!!! note "Dimensions"
+    The compartments are a fixed set: `Positive<N>` holds $N$ positive reals in a stack-allocated
+    vector, with $N$ part of its type. Particle and ensemble storage is a separate choice from the
+    state dimension, and uses a `Vec` here. See
+    [Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 The examples are `estimate-examples/examples/epidemic.rs` (#32),
 `estimate-examples/examples/epidemic_delayed.rs` (#33) and

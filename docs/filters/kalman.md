@@ -46,7 +46,7 @@ unimodal belief; for the EKF, mild nonlinearity relative to $P$.
 
 !!! note "One type, three names"
     There is no separate EKF or ESKF type. `gaussian::KalmanFilter<X, C>` is the only Kalman
-    filter, and `Kf<X>` and `Ekf<X>` (and `EkfDyn`) are aliases of it with a dense covariance.
+    filter, and `Kf<X>` and `Ekf<X>` are aliases of it with a dense covariance.
     Which name you write documents your model, not a different algorithm.
 
 | Name | Model | Where $F$, $H$ come from | Result |

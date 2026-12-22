@@ -53,7 +53,7 @@ use estimate::covariance::{Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update, UpdateReport};
 use estimate::gaussian::{GaussianReport, Ukf};
 use estimate::model::GaussianMeasurement;
-use estimate::particle::{Particle, ParticleFilter, ParticleReport, ParticleVec};
+use estimate::particle::{Particle, ParticleFilter, ParticleReport};
 use estimate_examples::epidemic::{
     CaseCounts, Day, ExpectedCases, Outbreak, Parameters, Positive, Scenario, SeirChain, SeirFlow, SirChain, SirFlow,
     log_space_belief, positive_compartments, reproduction_interval, to_sir, weighted_quantiles,
@@ -417,12 +417,15 @@ const fn models(parameters: &Parameters) -> Models {
 }
 // --8<-- [end:models]
 
+/// A particle filter with its particles in a `Vec`.
+type Particles<X> = ParticleFilter<X, Vec<Particle<X, f64>>, StdRng>;
+
 /// The filters of one run.
 struct Filters {
     /// The particle filter on the SEIR chain binomial.
-    particle_seir: ParticleFilter<Vector6<f64>, ParticleVec<Vector6<f64>>, StdRng>,
+    particle_seir: Particles<Vector6<f64>>,
     /// The particle filter on the SIR chain binomial.
-    particle_sir: ParticleFilter<Vector5<f64>, ParticleVec<Vector5<f64>>, StdRng>,
+    particle_sir: Particles<Vector5<f64>>,
     /// The UKF on the SEIR flow.
     ukf_seir: Ukf<Positive<5>>,
     /// The UKF on the SIR flow.

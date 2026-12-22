@@ -56,14 +56,14 @@ just ci
 | Recipe       | Checks                                                                 |
 | ------------ | ---------------------------------------------------------------------- |
 | `fmt`        | `rustfmt` formatting (fix with `just fmt-fix`)                         |
-| `clippy`     | clippy across the feature matrix: default, `no_std`, `+alloc`, `+libm` |
+| `clippy`     | clippy on every crate and target, with every warning an error          |
 | `test`       | unit tests, property tests and doctests                                |
 | `examples`   | every example with a short horizon; fails if NEES/NIS leave their bounds |
 | `coverage`   | line coverage of the core with cargo-tarpaulin, at least 90%           |
 | `rustdoc`    | `cargo doc` with every rustdoc lint denied                             |
 | `doc-lint`   | `cargo xtask doc-lint`: every public item follows the doc template     |
 | `user-guide` | strict MkDocs build of the user guide                                  |
-| `bare-metal` | the core builds for `thumbv7em-none-eabihf`, so any `std` use fails; the two battery firmwares are linted and built for it |
+| `bare-metal` | the core and the two battery firmwares are linted and built for `thumbv7em-none-eabihf`, so any `std` use in the core fails |
 | `qemu`       | the battery firmware runs under QEMU and matches the same code on the host |
 | `renode`     | the battery monitor runs under Renode, matches the host, survives a silent sensor and restarts when it hangs |
 
@@ -95,7 +95,8 @@ cargo-tarpaulin and fails below 90%. Settings live in [`tarpaulin.toml`](tarpaul
 - **No panics in library code.** Don't use `unwrap`, `expect`, `panic!`, `todo!`,
   `unimplemented!` or `[]` indexing. Return a `FilterError` instead. Tests are exempt.
 - **No `unsafe`.** It is forbidden workspace-wide.
-- **The core is `no_std`.** Anything that needs allocation goes behind the `alloc` feature.
+- **The core is `no_std` and never allocates.** It has no Cargo features, and every dimension is known
+  at compile time.
 - **Lints are relaxed only in `[workspace.lints]`** in [`Cargo.toml`](Cargo.toml), with a
   comment giving the reason. Never use `#[allow]` at a call site.
 - **Prefer larger single-file modules** (`foo.rs`). Move to a `foo/` directory only when several

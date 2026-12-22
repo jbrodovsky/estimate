@@ -69,7 +69,7 @@ use std::path::PathBuf;
 use estimate::FilterError;
 use estimate::filter::{Filter, Predict, Update};
 use estimate::fusion::{Models, Rollback};
-use estimate::particle::{Particle, ParticleFilter, ParticleVec};
+use estimate::particle::{Particle, ParticleFilter};
 use estimate_examples::epidemic::{
     DelayedReports, Outbreak, Parameters, ReportingDelay, Reports, Scenario, SeirChain, log_space_belief,
     positive_compartments, weighted_quantiles,
@@ -136,7 +136,7 @@ const GROWTH_PHASE: usize = 1;
 ///
 /// Rollback snapshots the filter by cloning it, random number generator included, so the generator
 /// must be `Clone`. `StdRng` is not; xoshiro256++ is, and its output is portable.
-type ParticleFilterSeir = ParticleFilter<Vector6<f64>, ParticleVec<Vector6<f64>>, Xoshiro256PlusPlus>;
+type ParticleFilterSeir = ParticleFilter<Vector6<f64>, Vec<Particle<Vector6<f64>, f64>>, Xoshiro256PlusPlus>;
 
 // --8<-- [start:models]
 /// How the rollback wrapper predicts and updates the particle filter: the #32 chain binomial, and

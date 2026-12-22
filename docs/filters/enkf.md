@@ -40,8 +40,8 @@ number of unstable directions, it needs localization, which is not implemented y
   and random number generator `R`.
 - **Model capabilities:** `SampleProcess` for predict and `GaussianMeasurement` for update. No
   Jacobians.
-- **Storage:** a fixed-size `EnsembleArray<X, N>` or an `EnsembleVec<X>` with `alloc`. The update
-  never allocates; $P_{xz}$ and $S$ are built by rank-one updates.
+- **Storage:** a fixed-size `EnsembleArray<X, N>`, or anything else that can be viewed as a slice,
+  such as your own `Vec<X>` on a desktop. The update never allocates; $P_{xz}$ and $S$ are built by rank-one updates.
 - **Cost** per update: $O(N n m + m^3)$.
 
 | Builder | Default | Purpose |
