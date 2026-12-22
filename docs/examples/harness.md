@@ -55,10 +55,9 @@ cargo run -p estimate-examples --example random_walk -- --figure
 
 ### The models
 
-!!! note "Fixed size only"
-    The random walk has one state and uses the fixed-size `Vector1<f64>`, the default throughout
-    the examples. See [Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-
-    dimensions) for when a dynamic state is the right choice.
+!!! note "Dimensions"
+    The random walk has one state, the stack-allocated `Vector1<f64>`. See
+    [Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 A model is a struct holding its parameters, a base trait that names its types, and one capability
 trait per thing a filter may ask of it. [Models](../concepts/models.md) explains the two layers.

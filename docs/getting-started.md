@@ -17,51 +17,39 @@ Before 1.0, a minor release (0.x) may contain breaking changes; the
 guide follows the `main` branch; anything the latest release does not have yet is marked
 "unreleased".
 
-## Features
+## On a microcontroller
 
-| Flag    | Default | Enables |
-|---------|---------|---------|
-| `std`   | on      | `std` support (implies `alloc`) |
-| `alloc` | on      | `Dyn` dimensions, Vec-backed particle/ensemble storage |
-| `libm`  | off     | float math for `no_std` targets |
-
-For a microcontroller, turn off the defaults and use fixed (`Const<N>`) dimensions, the
-"Fixed size" tab below. Turn off nalgebra's defaults too: leaving them on brings `std` back, and
-the build fails.
+`estimate` is `no_std`, never allocates, and has no Cargo features to choose: the same crate runs on
+a desktop and on a microcontroller. nalgebra does have a default `std` feature, which has to go:
 
 ```toml
 [dependencies]
-estimate = { version = "0.3", default-features = false, features = ["libm"] }
+estimate = "0.3"
 nalgebra = { version = "0.35", default-features = false }
 ```
+
+Float math such as $\sin$ and $\sqrt{\cdot}$ comes from the pure-Rust `libm` crate. When something
+in the build turns nalgebra's `std` on, as its default does on a desktop, the platform's math
+library is used instead.
+
+!!! note "Version 0.3.0"
+    A crate without features is unreleased: it is on `main`, not in 0.3.0. With 0.3.0, a
+    microcontroller also needs `default-features = false, features = ["libm"]` on `estimate`.
 
 ## The shape of a program
 
 Every program has the same three steps: describe the problem with models, pick a filter, and run
 the predict/update recursion. Here a constant-velocity target is tracked from position readings
-with a Kalman filter. This code is compiled and tested in CI (`estimate/tests/getting_started.rs` and
-`getting_started_dynamic.rs`), so it is always current.
+with a Kalman filter. This code is compiled and tested in CI
+(`estimate/tests/getting_started.rs`), so it is always current. The states are stack-allocated
+vectors such as `Vector2<f64>`, and their sizes are part of the types, so a matrix of the wrong
+shape does not compile.
 
-The program comes in two flavours. **Fixed size** is the default: states are stack-allocated
-vectors such as `Vector2<f64>`, sizes are checked by the compiler, and the code runs without an
-allocator, so it is what you put on a microcontroller. **Dynamic** uses heap-allocated `DVector`
-and `DMatrix`, for problems whose size is only known when the program runs; it needs the `alloc`
-feature and an operating system or allocator. Pick a tab, and every example in the guide that has
-both flavours follows your choice.
+```rust
+--8<-- "estimate/tests/getting_started.rs:program"
+```
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate/tests/getting_started.rs:program"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate/tests/getting_started_dynamic.rs:program"
-    ```
-
-Paste either one into `src/main.rs`, and `cargo run` prints:
+Paste it into `src/main.rs`, and `cargo run` prints:
 
 ```text
 log-likelihood of the readings: -5.88
@@ -69,8 +57,8 @@ position: 6.00 ± 0.36
 velocity: 0.99 ± 0.17
 ```
 
-Only `println!` and the `Vec` of NIS values need `std`. The models and the filter calls in the
-"Fixed size" tab build for a microcontroller as they are.
+Only `println!` and the `Vec` of NIS values need `std`. The models and the filter calls build
+for a microcontroller as they are.
 
 What to notice:
 
@@ -83,9 +71,6 @@ What to notice:
 - `LinearizeProcess` and `LinearizeMeasurement` are empty: the Jacobians default to central
   differences through $\boxplus$ / $\boxminus$. Override `transition_jacobian` and
   `observation_jacobian` when you have analytic ones.
-- The two flavours make the same calls. Only the types differ, and in the dynamic one the model
-  is written with matrix products, since a `DVector` has no `.x` and `.y`. See
-  [Fixed and dynamic dimensions](concepts/models.md#fixed-and-dynamic-dimensions).
 - `Kf` and `Ekf` are the same type. See [KF, EKF and ESKF are one filter](filters/index.md).
 - The belief is a mean and a covariance. The square roots of the covariance's diagonal are the
   standard deviations printed after each $\pm$.

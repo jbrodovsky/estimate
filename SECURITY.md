@@ -20,7 +20,7 @@ advisory that only the maintainers can see.
 
 Please include:
 
-- the affected version or commit, and the enabled features (`std`, `alloc`, `libm`),
+- the affected version or commit,
 - the target (for example `x86_64-unknown-linux-gnu` or `thumbv7em-none-eabihf`),
 - a minimal reproduction, and
 - the impact as you understand it.

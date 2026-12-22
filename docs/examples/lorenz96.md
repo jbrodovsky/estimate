@@ -1,9 +1,9 @@
 # Lorenz-96 data assimilation
 
 The standard chaotic benchmark from geophysical data assimilation: a ring of 40 variables that
-behaves like a single latitude circle of an atmospheric quantity, half of them observed. It uses
-`Dyn` dimensions, shows how each Gaussian filter's cost scales with the state dimension, and is the
-regime the EnKF was built for.
+behaves like a single latitude circle of an atmospheric quantity, half of them observed. It
+shows how each Gaussian filter's cost scales with the state dimension, and is the regime the EnKF was
+built for.
 
 The page assumes you have met the Kalman filter and its two nonlinear variants. In brief: the
 extended Kalman filter (EKF) replaces a nonlinear function by its tangent line at the current
@@ -27,13 +27,11 @@ things:
 | Skill | the error it actually makes, the RMSE |
 | Inflation | deliberately enlarging the filter's covariance, to stop it becoming overconfident |
 
-This is also the suite's example of **dynamically sized states**. Every other example fixes its
-dimensions in the types (`Vector4<f64>`, `Const<N>`): the state lives on the stack and the
-library works without an allocator. Here `--dimension N` picks $n$ at run time, so the state is a
-`DVector<f64>` and the matrices are `DMatrix<f64>`. They are heap-allocated and need the
-library's `alloc` feature, which is on by default. See
-[Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions), and
-[below](#what-a-dynamic-dimension-changes) for what it changes in the code.
+This is also the suite's example of **one model at many sizes**. The dimension is part of the state's
+type, as everywhere in the library, and the models are generic over it: the same code runs at
+$n = 40$ and, for the cost sweep, at 20, 80 and 160. See
+[Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type), and
+[below](#one-model-many-sizes) for what that takes in the code.
 
 Each section gives the model as equations first, and [Code](#code) then shows how each equation is
 written as a model.
@@ -55,7 +53,7 @@ unit corresponds to roughly five days of atmospheric error growth (Lorenz and Em
 ## State
 
 $$
-x \in \mathbb{R}^n \text{ with } n \text{ chosen at runtime } (\texttt{Dyn}).
+x \in \mathbb{R}^n, \qquad n = 40.
 $$
 
 ## Process model
@@ -157,7 +155,7 @@ lobes of the attractor, which a Gaussian filter can lose.
 
 | Quantity | Symbol | Value |
 |---|---|---|
-| Dimension, forcing | $n, F$ | 40, 8; `--dimension` changes $n$ |
+| Dimension, forcing | $n, F$ | 40, 8; `--scaling` also times $n = 20, 80, 160$ |
 | Observation interval | $\Delta t$ | 0.05 (about 6 hours) |
 | RK4 substep | $h$ | 0.01 |
 | Observation noise | $\sigma_o$ | 1.0 |
@@ -198,7 +196,7 @@ cargo run --release -p estimate-examples --example lorenz96 -- --figure --scalin
 cargo run --release -p estimate-examples --example lorenz96_enkf -- --figure --sweep --scaling
 ```
 
-`--dimension N` changes $n$. `--scaling` times a cycle at $n = 20, 40, 80, 160$, and `--sweep`
+`--scaling` times a cycle at $n = 20, 40, 80, 160$, and `--sweep`
 runs the $N \times \lambda$ grid. The default run is fast: the CI job uses `--runs 10 --steps 100`.
 
 Each model is a struct holding its parameters, a base trait that names its types, and one
@@ -207,23 +205,24 @@ they are layered that way; this section is the code for each.
 
 | Model | Base trait (what it is) | Capabilities (what it can compute) | Filter that asks |
 |---|---|---|---|
-| `Lorenz96` | `ProcessModel<DVector<f64>>`, no input | `GaussianProcess`: $f$, $Q$; `LinearizeProcess`: $F$ by finite differences | EKF, UKF |
+| `Lorenz96` | `ProcessModel<SVector<f64, N>>`, no input | `GaussianProcess`: $f$, $Q$; `LinearizeProcess`: $F$ by finite differences | EKF, UKF |
 | `TangentLinear` | the same | the same $f$, $Q$; `LinearizeProcess`: analytic $F$ | EKF |
 | `Sampled` | the same | `SampleProcess`: a draw of the next state | EnKF |
-| `EveryOther` | `MeasurementModel<DVector<f64>>`, `Z = DVector<f64>` | `GaussianMeasurement`: $h$, $R$; `LinearizeMeasurement`: $H$ | EKF, UKF, EnKF |
+| `EveryOther<M>` | `MeasurementModel<SVector<f64, N>>`, `Z = SVector<f64, M>` | `GaussianMeasurement`: $h$, $R$; `LinearizeMeasurement`: $H$ | EKF, UKF, EnKF |
 
 ### The process model
 
-The struct holds the model's parameters. It has no field for $n$: the dimension is the length of
-whatever state it is given (or, for a fixed-size state, part of the state's type).
+The struct holds the model's parameters. It has no field for $n$: the dimension is part of
+the state's type.
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:model"
 ```
 
-The mathematics is in two inherent methods, which the trait impls then call. The derivative walks
-the ring once. Each variable's four-wide stencil $(x_{i-2}, x_{i-1}, x_i, x_{i+1})$ comes from a
-window over a copy of the state, unrolled so that the indices wrap:
+The mathematics is in two inherent methods, which the trait impls then call. The derivative
+needs each variable's four-wide stencil $(x_{i-2}, x_{i-1}, x_i, x_{i+1})$. `Stencil::new` lines them
+up as four vectors, the state and three rotated copies of it, so the indices wrap and the equation
+is written on whole vectors:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:derivative"
@@ -241,23 +240,11 @@ model from [the process model above](#process-model): `transition` is $f = \Phi_
 `process_noise` is $Q = q I$. `LinearizeProcess` gives the EKF its Jacobian $F$, and here the
 impl is empty, so the EKF falls back to the library's central differences of `transition`:
 
-=== "Fixed size (embedded)"
+```rust
+--8<-- "estimate-examples/src/lorenz96.rs:process"
+```
 
-    ```rust
-    --8<-- "estimate-examples/src/lorenz96.rs:process_fixed"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate-examples/src/lorenz96.rs:process"
-    ```
-
-The examples run the **Dynamic** version, because `--dimension N` sets $n$ when the program
-starts. The **Fixed size** version is the same model for a dimension known at compile time: it is
-implemented once for every `SVector<f64, N>`, allocates nothing, and would run without an
-allocator. A test in the module checks that the two give the same transition, $Q$ and Jacobian
-at $n = 40$, bit for bit. The other snippets on this page are the dynamic ones.
+The impls are written once, for every `SVector<f64, N>`, so nothing here fixes $n$.
 
 `transition` returns the noise-free flow. The model never adds $w_k$; the filter adds $Q$ to its
 covariance in `predict`. The EKF's `predict` calls all three methods. The UKF's calls
@@ -290,47 +277,34 @@ default Jacobian around for such a test is a good habit for any hand-written one
 ### The sensor
 
 The sensor is linear. `MeasurementModel` names the measurement type, a vector of half the state's
-length. `GaussianMeasurement` is the model from [What is observed](#what-is-observed): `observe`
-is $h(x) = H x$, written as the selection it is, and `measurement_noise` is
+length. That length is the sensor's own parameter `M`, since stable Rust cannot compute it from `N`
+in a type; an `M` that does not match the state does not compile.
+`GaussianMeasurement` is the model from [What is observed](#what-is-observed): `observe` is
+$h(x) = H x$, written as the selection it is, and `measurement_noise` is
 $R = \sigma_o^2 I$. `LinearizeMeasurement` gives the EKF the exact $H$:
 
 ```rust
 --8<-- "estimate-examples/src/lorenz96.rs:every_other"
 ```
 
-`model::LinearMeasurement` would supply all three impls from a `DMatrix` $H$ and $R$, and it
-accepts `Dyn` sizes. The model is written by hand here so that one sensor serves every $n$, and
-because a selection is cheaper than a product with a dense $H$.
+`model::LinearMeasurement` would supply all three impls from the matrices $H$ and $R$. The model is
+written by hand here so that one sensor type serves every $n$, and because a selection is cheaper
+than a product with a dense $H$.
 
-### What a dynamic dimension changes
+### One model, many sizes
 
-The models above are written like those of any other example. The differences from a
-fixed-size model are few:
+The models are written like those of any other example, with `N` in place of a number:
 
-- **The trait impls name the dynamic type.** They are `ProcessModel<DVector<f64>>` and
-  `MeasurementModel<DVector<f64>>`, where the [tracking example](tracking.md) has
-  `ProcessModel<Vector4<f64>>`.
-- **A model sizes what it returns from the state it is given.** `process_noise` builds $Q$ as
-  `DMatrix::identity(state.len(), state.len())`, and `measurement_noise` builds an
-  $m \times m$ matrix with $m = \lceil n / 2 \rceil$ from `state.len()`. A fixed-size model
-  returns a `Matrix4` and the compiler knows its shape.
-- **The prior is built from run-time sizes.** The mean is a `DVector` of length $n$ and the
-  covariance `DMatrix::identity(dimension, dimension)`.
-- **The filter type names the dynamic state.** It is `Ekf<DVector<f64>>`, for which the library
-  has the alias `gaussian::EkfDyn`, and `Ukf<DVector<f64>>`. The filter code is the same generic
-  code that runs the fixed-size examples.
-- **A wrong size is a run-time error.** With fixed dimensions, a covariance that does not match
-  its mean or a measurement of the wrong length does not compile. With `Dyn` it compiles, and the
-  filter returns `FilterError::DimensionMismatch` when it is constructed or stepped. It does not
-  panic.
-- **It allocates.** `DVector` and `DMatrix` are heap-backed, so this needs the `alloc` feature
-  and cannot run on a target without an allocator.
-
-The process model [above](#the-process-model) is shown both ways, in the two tabs.
-
-Use fixed dimensions unless the size is truly not known until run time, as it is here.
-[Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) has the general
-guidance.
+- **The trait impls are generic.** `impl<const N: usize> ProcessModel<SVector<f64, N>> for Lorenz96`
+  covers every dimension, where the [tracking example](tracking.md) has `ProcessModel<Vector4<f64>>`.
+- **The experiments name one size.** The programs fix `DIMENSION` = 40 and `OBSERVED` = 20 as
+  constants, and every filter's type follows from them.
+- **The cost sweep names four.** It calls one generic function as `scaling_row::<20, 10>`,
+  `::<40, 20>`, `::<80, 40>` and `::<160, 80>`. The compiler builds a filter for each.
+- **Large states need stack.** Every matrix is an array on the stack, 200 KB at $n = 160$, and a
+  filter's step holds dozens of them. The sweep runs in a thread with a 256 MiB stack.
+- **The ensemble's size is not a dimension.** The number of members is the length of the EnKF's
+  storage, here a `Vec`, so `--sweep` can vary it at run time.
 
 ### The Gaussian baselines
 
@@ -412,23 +386,23 @@ With the defaults (seed 35, 20 runs of 1100 cycles, the first 110 not scored) an
 ```text
 perfect model
 filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
-EKF (FD)         2.3225  17.906 [36.176, 44.014]   0.0%     18.850 [17.324, 22.865]  86.8%     505.12
-EKF (TLM)        2.3225  17.906 [36.176, 44.014]   0.0%     18.850 [17.324, 22.865]  86.8%     277.13
-UKF              2.3144  16.460 [36.176, 44.014]   0.0%     18.725 [17.324, 22.865]  84.9%     584.05
+EKF (FD)         2.3225  17.906 [36.176, 44.014]   0.0%     18.850 [17.324, 22.865]  86.8%     296.61
+EKF (TLM)        2.3225  17.906 [36.176, 44.014]   0.0%     18.850 [17.324, 22.865]  86.8%     244.85
+UKF              2.3144  16.460 [36.176, 44.014]   0.0%     18.725 [17.324, 22.865]  84.9%     323.55
 filter          RMSE  unobserved RMSE  spread  spread/skill   µs/cycle
-EKF (FD)       0.367            0.388   0.446          1.22      505.1
-EKF (TLM)      0.367            0.388   0.446          1.22      277.1
-UKF            0.366            0.386   0.456          1.25      584.0
+EKF (FD)       0.367            0.388   0.446          1.22      296.6
+EKF (TLM)      0.367            0.388   0.446          1.22      244.8
+UKF            0.366            0.386   0.456          1.25      323.5
 
 model error
 filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
-EKF (FD)         4.0896  42.279 [36.176, 44.014]  79.0%     20.143 [17.324, 22.865]  95.7%     413.17
-EKF (TLM)        4.0896  42.279 [36.176, 44.014]  79.0%     20.143 [17.324, 22.865]  95.7%     226.91
-UKF              4.0428  39.037 [36.176, 44.014]  91.6%     19.846 [17.324, 22.865]  95.7%     478.62
+EKF (FD)         4.0896  42.279 [36.176, 44.014]  79.0%     20.143 [17.324, 22.865]  95.7%     293.11
+EKF (TLM)        4.0896  42.279 [36.176, 44.014]  79.0%     20.143 [17.324, 22.865]  95.7%     242.24
+UKF              4.0428  39.037 [36.176, 44.014]  91.6%     19.846 [17.324, 22.865]  95.7%     319.56
 filter          RMSE  unobserved RMSE  spread  spread/skill   µs/cycle
-EKF (FD)       0.647            0.744   0.631          0.98      413.2
-EKF (TLM)      0.647            0.744   0.631          0.98      226.9
-UKF            0.639            0.734   0.643          1.01      478.6
+EKF (FD)       0.647            0.744   0.631          0.98      293.1
+EKF (TLM)      0.647            0.744   0.631          0.98      242.2
+UKF            0.639            0.734   0.643          1.01      319.6
 ```
 
 The harness's RMSE column is the norm of the whole 40-dimensional error. The second table gives
@@ -473,19 +447,27 @@ cycles of warm-up:
 ```text
 time per cycle (µs) as n grows, perfect model, 50 cycles each
     n    EKF (FD)   EKF (TLM)         UKF
-   20       153.8        82.0       161.1
-   40       428.1       230.0       487.3
-   80      1424.3       807.9      1720.9
-  160      5736.8      3370.7      7399.9
+   20        63.2        39.0        59.8
+   40       271.3       225.9       332.0
+   80      1879.7      1500.0      1963.2
+  160     12727.1     10281.5     10023.5
 ```
 
 ![Time per cycle against the state dimension, on a log scale](figures/lorenz96_scaling.svg)
 
-The finite-difference EKF and the UKF cost about the same, and every filter roughly quadruples
-per doubling of $n$. Both make $2n + 1$ flow evaluations of $O(n)$ each, then do $O(n^3)$ dense
-covariance algebra, which takes a growing share as $n$ grows. The tangent-linear model nearly
-halves the EKF's cost at every size: it integrates $n$ tangent-linear columns, each as cheap as
-one flow, in place of $2n$ flows.
+These times are indicative: the machine was running other work, and repeated sweeps differed by up
+to half. What every sweep shows is that the finite-difference EKF and the UKF cost about the same.
+Both make $2n + 1$ flow evaluations of $O(n)$ each, then do $O(n^3)$ dense covariance algebra, which
+takes a growing share as $n$ grows. The tangent-linear model integrates $n$ tangent-linear columns,
+each as cheap as one flow, in place of $2n$ flows. That is a clear saving at small $n$ and a small one
+at $n = 160$, where the covariance algebra dominates.
+
+The step from $n = 80$ to $160$ costs more than the usual factor of four. nalgebra multiplies
+matrices whose size is part of the type with simple loops, which are fast while the matrices are
+small. The blocked algorithm that suits large ones is used only for run-time sizes, which `estimate`
+no longer supports. Run side by side on this problem, the compile-time sizes cost the
+finite-difference EKF and the UKF a fraction of the run-time ones at $n = 20$ and about the same at
+$n = 160$, where the tangent-linear EKF was about 1.5 times slower.
 
 **A rare EKF divergence.** Occasionally the EKF loses the unobserved variables and its
 error grows to climatology, while the UKF on the same truth does not. `ESTIMATE_SEED=2` with
@@ -502,17 +484,17 @@ With the defaults (seed 38, 20 runs of 1100 perfect-model cycles, the first 110 
 
 ```text
 filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
-EnKF 20 λ=1.1    4.3556  -                                  21.456 [17.324, 22.865]  73.1%     434.62
-EnKF 20 λ=1     19.8227  -                                  150.373 [17.324, 22.865]   0.0%    427.19
-EnKF 25 λ=1.05   2.9236  -                                  19.563 [17.324, 22.865]  95.1%     532.30
-EKF (TLM)        2.3441  17.901 [36.176, 44.014]   0.0%     18.919 [17.324, 22.865]  90.1%     248.63
-UKF              2.3358  16.462 [36.176, 44.014]   0.0%     18.777 [17.324, 22.865]  87.5%     514.03
+EnKF 20 λ=1.1    4.3556  -                                  21.456 [17.324, 22.865]  73.1%     403.96
+EnKF 20 λ=1     19.8227  -                                  150.373 [17.324, 22.865]   0.0%    394.12
+EnKF 25 λ=1.05   2.9236  -                                  19.563 [17.324, 22.865]  95.1%     497.44
+EKF (TLM)        2.3441  17.901 [36.176, 44.014]   0.0%     18.919 [17.324, 22.865]  90.1%     237.84
+UKF              2.3358  16.462 [36.176, 44.014]   0.0%     18.777 [17.324, 22.865]  87.5%     315.04
 filter          RMSE  unobserved RMSE  spread  spread/skill   µs/cycle
-EnKF 20 λ=1.1  0.689            0.810   0.534          0.78      434.6
-EnKF 20 λ=1    3.134            3.690   0.384          0.12      427.2
-EnKF 25 λ=1.05  0.462            0.508   0.479          1.04      532.3
-EKF (TLM)      0.371            0.392   0.451          1.22      248.6
-UKF            0.369            0.390   0.462          1.25      514.0
+EnKF 20 λ=1.1  0.689            0.810   0.534          0.78      404.0
+EnKF 20 λ=1    3.134            3.690   0.384          0.12      394.1
+EnKF 25 λ=1.05  0.462            0.508   0.479          1.04      497.4
+EKF (TLM)      0.371            0.392   0.451          1.22      237.8
+UKF            0.369            0.390   0.462          1.25      315.0
 ```
 
 Every filter assumes the same process, the flow map plus $\mathcal{N}(0, 0.01 I)$, and starts from
@@ -583,29 +565,28 @@ $\lambda = 1.1$ for both EnKF analyses:
 ```text
 time per cycle (µs) as n grows, perfect model, 50 cycles each; EnKF N = 20
     n  EnKF (EAKF)    EnKF (PO)    EKF (FD)   EKF (TLM)         UKF
-   20        162.3         97.5       158.4        84.9       155.8
-   40        408.6        167.8       463.2       246.2       513.2
-   80       1324.6        337.8      1439.2       832.2      1740.5
-  160       5916.5       1022.3      6292.7      3738.5      8237.2
+   20         97.4         63.7        54.2        34.8        66.1
+   40        428.5        160.9       382.5       277.1       382.1
+   80       1865.1        559.5      1905.0      1454.4      1721.9
+  160       8003.3       1071.1     10307.3      9655.0     10172.8
 ```
 
 ![Time per cycle against the state dimension, on a log scale](figures/lorenz96_enkf_scaling.svg)
 
-At $n = 40$ the EAKF makes a quarter of the Gaussian filters' flow evaluations (20 against 81),
-yet costs about as much as the finite-difference EKF and the UKF: 409 µs against 463 and 513. Its
-serial analysis dominates and grows as fast as the Gaussian filters' covariance algebra (see
+At every size the EAKF makes $N = 20$ flow evaluations against the Gaussian filters' $2n + 1$, yet up
+to $n = 80$ it costs at least as much as the finite-difference EKF and the UKF. Its serial analysis dominates
+and grows about as fast as the Gaussian filters' covariance algebra (see
 [library gaps](#library-gaps)). The perturbed-observations analysis does one batch update instead.
-At $n = 40$ it costs 168 µs, less than the tangent-linear EKF, and it grows much more slowly: at
-$n = 160$ it takes 1.0 ms, against 3.7 ms for the tangent-linear EKF and 8.2 ms for the UKF. That
-is the scaling argument for the EnKF. Its flows are $N$ instead of $2n + 1$, and it never forms an
-$n \times n$ covariance.
+From $n = 40$ on it is the cheapest filter here, and it grows much more slowly: at $n = 160$ it takes
+1.1 ms, against about 10 ms for each Gaussian filter. That is the scaling argument for the EnKF. Its
+flows are $N$ instead of $2n + 1$, and it never forms an $n \times n$ covariance.
 
 ### Against the issues' criteria
 
 | Criterion | Met? |
 |---|---|
 | #35: runs from a fixed seed and prints the harness metrics | yes, seed 35 |
-| #35: `Dyn` dimensions, $n$ changeable at runtime | yes, `--dimension` |
+| #35: `Dyn` dimensions, $n$ changeable at runtime | superseded by [#102](https://github.com/jbrodovsky/estimate/issues/102), which removed `Dyn`: $n$ is a const generic, 40 by default, and `--scaling` runs the others |
 | #35: RMSE over all variables and over the unobserved ones, well below $\sigma_o$ | yes: $0.37\,\sigma_o$ and $0.39\,\sigma_o$ |
 | #35: spread-skill ratio for both filters | yes: 1.22–1.25 in the perfect-model twin, because of the additive inflation, and 0.98–1.01 with model error |
 | #35: tangent-linear Jacobian matches finite differences in a test | yes, a property test |

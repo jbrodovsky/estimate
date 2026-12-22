@@ -198,12 +198,10 @@ calibration error or accuracy is out of bounds, and the RBPF example also if its
 
 ## Code
 
-!!! note "Fixed size only"
+!!! note "Dimensions"
     The hidden state is one of three conditions, held in a fixed-size array of three
-    probabilities, and the trend in the hybrid variant is a `Vector2`. Nothing here has a size
-    chosen at run time, and both filters run without an allocator. See [Fixed and dynamic
-    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
-    the right choice.
+    probabilities, and the trend in the hybrid variant is a `Vector2`. Both filters run without an
+    allocator. See [Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 The models live in `estimate_examples::machine_health`, shared by both examples:
 `estimate-examples/src/machine_health.rs`. Each model is a struct holding its parameters, a base

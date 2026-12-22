@@ -57,7 +57,7 @@ use estimate::gaussian::Kf;
 use estimate::manifold::Manifold;
 use estimate::manifold::so2::So2;
 use estimate::model::{GaussianMeasurement, GaussianProcess, MeasurementModel, ProcessModel};
-use estimate::particle::{Particle, ParticleFilter, ParticleVec};
+use estimate::particle::{Particle, ParticleFilter};
 use estimate::rao_blackwell::{
     Conditional, ConditionallyLinearMeasurement, ConditionallyLinearProcess, LinearObservation, LinearStep,
     NonlinearStep, RaoBlackwellizedParticleFilter,
@@ -139,10 +139,6 @@ impl Manifold for BiasedPose {
     type Scalar = f64;
     // The pose's three, and the two biases.
     type Dim = U5;
-
-    fn tangent_dim(&self) -> usize {
-        5
-    }
 
     fn boxplus(&self, delta: &Vector5<f64>) -> Self {
         Self {
@@ -337,7 +333,7 @@ type BiasFilter = Kf<Vector2<f64>>;
 type Rbpf =
     RaoBlackwellizedParticleFilter<f64, Pose, BiasFilter, Vec<Particle<Conditional<Pose, BiasFilter>, f64>>, StdRng>;
 /// The baseline: a bootstrap particle filter over the full state.
-type Bootstrap = ParticleFilter<BiasedPose, ParticleVec<BiasedPose>, StdRng>;
+type Bootstrap = ParticleFilter<BiasedPose, Vec<Particle<BiasedPose, f64>>, StdRng>;
 
 /// The models the filters use, and the truth's motion.
 #[derive(Clone, Debug)]
@@ -484,7 +480,7 @@ impl Filters {
         // The prior covariance is diagonal, so its square root is elementwise.
         let bias_root = bias_covariance.map(f64::sqrt);
         let mut conditionals = Vec::with_capacity(PARTICLES);
-        let mut augmented: ParticleVec<BiasedPose> = Vec::with_capacity(PARTICLES);
+        let mut augmented: Vec<Particle<BiasedPose, f64>> = Vec::with_capacity(PARTICLES);
         for _ in 0..PARTICLES {
             let pose = start.boxplus(&Vector3::new(
                 position_deviation * standard_normal(rng),

@@ -9,7 +9,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 authors = ["James Brodovsky"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -30,7 +30,6 @@ rust-version = "1.100"
 # nalgebra is part of the public API (state, covariance and Jacobian types), so it is
 # pinned to one minor version: two copies in one build cannot exchange matrices.
 nalgebra = { version = "0.35", default-features = false }
-approx = { version = "0.5", default-features = false }
 num-traits = { version = "0.2", default-features = false }
 # Sampling takes the caller's `rand_core::Rng`; the core never constructs an RNG.
 rand_core = { version = "0.10", default-features = false }
@@ -79,8 +78,8 @@ unimplemented = "deny"
 # `v[i]` and `v[a..b]` panic when out of bounds; use `.get()` and return an error.
 indexing_slicing = "deny"
 # Integer arithmetic that can overflow, and operators on types that can panic. Float scalars
-# (`T`) and nalgebra matrices are allowed in clippy.toml: `Dyn` shapes are checked up front and
-# reported as `FilterError::DimensionMismatch` instead.
+# (`T`) and nalgebra matrices are allowed in clippy.toml: every shape is a compile-time constant, so
+# a mismatched operation does not compile.
 arithmetic_side_effects = "deny"
 # Every pub fn returning Result documents its failures under `# Errors`.
 missing_errors_doc = "deny"

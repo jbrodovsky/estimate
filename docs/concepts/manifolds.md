@@ -16,10 +16,10 @@ they are just $+$ and $-$.
 ## Dimensions
 
 `Manifold` has associated types `Scalar` and `Dim`, so filter signatures read `Ekf<X>` rather
-than `Ekf<T, D, X>`. `Dim` is either:
-
-- `Const<N>`: stack-allocated, `no_std`, no allocation
-- `Dyn`: heap-backed (`alloc`), with the size supplied at runtime by `tangent_dim(&self)`
+than `Ekf<T, D, X>`. `Dim` is a dimension known at compile time, `Const<N>` (`U1`, `U2`, … for
+short), so everything is stack-allocated and works under `no_std`. nalgebra's run-time dimension
+`Dyn` does not compile here. See
+[Dimensions are part of the type](models.md#dimensions-are-part-of-the-type).
 
 ## Provided manifolds
 
@@ -50,8 +50,7 @@ where
     DefaultAllocator: Allocator<Self::Dim>,
 {
     type Scalar: RealField;
-    type Dim: Dim;
-    fn tangent_dim(&self) -> usize;                     // n
+    type Dim: DimName;                                  // n, as Const<N>
     fn boxplus(&self, delta: &Tangent<Self>) -> Self;   // x ⊞ δ
     fn boxminus(&self, base: &Self) -> Tangent<Self>;   // y ⊟ x, called as y.boxminus(&x)
 }

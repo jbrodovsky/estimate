@@ -46,9 +46,6 @@
 //! impl Manifold for Heading {
 //!     type Scalar = f64;
 //!     type Dim = U1;
-//!     fn tangent_dim(&self) -> usize {
-//!         1
-//!     }
 //!     /// θ ⊞ δ = wrap(θ + δ)
 //!     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
 //!         Self(wrap(self.0 + delta.x))
@@ -69,7 +66,7 @@
 use core::borrow::Borrow;
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
+use nalgebra::{DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 /// A tangent vector $\delta \in \mathbb{R}^n$ of the manifold `X`.
 ///
@@ -87,9 +84,6 @@ use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 /// # impl Manifold for Circle {
 /// #     type Scalar = f64;
 /// #     type Dim = U1;
-/// #     fn tangent_dim(&self) -> usize {
-/// #         1
-/// #     }
 /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
 /// #         Self(wrap(self.0 + delta.x))
 /// #     }
@@ -100,7 +94,7 @@ use nalgebra::{DefaultAllocator, Dim, OMatrix, OVector, RealField};
 /// use estimate::manifold::Tangent;
 ///
 /// let delta: Tangent<Circle> = Vector1::new(0.25);
-/// assert_eq!(delta.nrows(), Circle(0.0).tangent_dim());
+/// assert_eq!(Circle(0.0).boxplus(&delta).0, 0.25);
 /// ```
 pub type Tangent<X> = OVector<<X as Manifold>::Scalar, <X as Manifold>::Dim>;
 
@@ -121,9 +115,8 @@ pub type Tangent<X> = OVector<<X as Manifold>::Scalar, <X as Manifold>::Dim>;
 /// hold for $\lVert\delta\rVert$ inside the injectivity radius ($\lVert\delta\rVert < \pi$ on
 /// $SO(2)$ and $SO(3)$), where $\boxminus$ undoes $\boxplus$.
 ///
-/// `Dim` is `Const<N>` for a stack-allocated tangent space or `Dyn` (with `alloc`) for one sized
-/// at runtime; [`tangent_dim`](Manifold::tangent_dim) gives $n$ in both cases. Every tangent
-/// vector passed to or returned from $\boxplus$ and $\boxminus$ has exactly $n$ rows.
+/// The dimension is part of the type: `Dim` is `Const<N>`, `X::Dim::DIM` is $n$, and a tangent
+/// vector with any other number of rows does not compile. Everything lives on the stack.
 ///
 /// # Testing an implementation
 ///
@@ -151,9 +144,6 @@ pub type Tangent<X> = OVector<<X as Manifold>::Scalar, <X as Manifold>::Dim>;
 /// impl Manifold for Circle {
 ///     type Scalar = f64;
 ///     type Dim = U1;
-///     fn tangent_dim(&self) -> usize {
-///         1
-///     }
 ///     /// θ ⊞ δ = wrap(θ + δ)
 ///     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
 ///         Self(wrap(self.0 + delta.x))
@@ -170,6 +160,27 @@ pub type Tangent<X> = OVector<<X as Manifold>::Scalar, <X as Manifold>::Dim>;
 /// axioms::check(&start, &end, &Vector1::new(0.5), 1e-12)?;
 /// # Ok::<(), axioms::AxiomViolation<f64>>(())
 /// ```
+///
+/// A dimension that is only known at run time is not supported, so nalgebra's `Dyn` is rejected:
+///
+/// ```compile_fail,E0277
+/// use estimate::manifold::Manifold;
+/// use estimate::nalgebra::{Dyn, OVector};
+///
+/// #[derive(Clone)]
+/// struct Track(OVector<f64, Dyn>);
+///
+/// impl Manifold for Track {
+///     type Scalar = f64;
+///     type Dim = Dyn;
+///     fn boxplus(&self, delta: &OVector<f64, Dyn>) -> Self {
+///         Self(&self.0 + delta)
+///     }
+///     fn boxminus(&self, base: &Self) -> OVector<f64, Dyn> {
+///         &self.0 - &base.0
+///     }
+/// }
+/// ```
 pub trait Manifold: Clone
 where
     DefaultAllocator: Allocator<Self::Dim>,
@@ -177,42 +188,8 @@ where
     /// Scalar type of the tangent space, e.g. `f32` or `f64`.
     type Scalar: RealField;
 
-    /// Tangent dimension n: `Const<N>` or `Dyn`.
-    type Dim: Dim;
-
-    /// The tangent dimension $n$ of this state.
-    ///
-    /// # Returns
-    ///
-    /// `N` for `Dim = Const<N>`, or the runtime size for `Dyn`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use core::f64::consts::PI;
-    /// # use estimate::manifold::Manifold;
-    /// # use estimate::nalgebra::{U1, Vector1};
-    /// # #[derive(Clone, Debug)]
-    /// # struct Circle(f64);
-    /// # fn wrap(angle: f64) -> f64 {
-    /// #     (angle + PI).rem_euclid(2.0 * PI) - PI
-    /// # }
-    /// # impl Manifold for Circle {
-    /// #     type Scalar = f64;
-    /// #     type Dim = U1;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         1
-    /// #     }
-    /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
-    /// #         Self(wrap(self.0 + delta.x))
-    /// #     }
-    /// #     fn boxminus(&self, base: &Self) -> Vector1<f64> {
-    /// #         Vector1::new(wrap(self.0 - base.0))
-    /// #     }
-    /// # }
-    /// assert_eq!(Circle(0.5).tangent_dim(), 1);
-    /// ```
-    fn tangent_dim(&self) -> usize;
+    /// The tangent dimension $n$, as `Const<N>` (`U1`, `U2`, … for short).
+    type Dim: DimName;
 
     /// $x \boxplus \delta$: move from $x$ along the tangent vector $\delta$.
     ///
@@ -222,7 +199,7 @@ where
     ///
     /// # Arguments
     ///
-    /// * `delta` - The tangent vector $\delta$, with [`tangent_dim`](Manifold::tangent_dim) rows.
+    /// * `delta` - The tangent vector $\delta$, with $n$ rows.
     ///
     /// # Returns
     ///
@@ -242,9 +219,6 @@ where
     /// # impl Manifold for Circle {
     /// #     type Scalar = f64;
     /// #     type Dim = U1;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         1
-    /// #     }
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
@@ -276,7 +250,7 @@ where
     ///
     /// # Returns
     ///
-    /// The tangent vector $y \boxminus x$, with [`tangent_dim`](Manifold::tangent_dim) rows.
+    /// The tangent vector $y \boxminus x$, with $n$ rows.
     ///
     /// # Examples
     ///
@@ -292,9 +266,6 @@ where
     /// # impl Manifold for Circle {
     /// #     type Scalar = f64;
     /// #     type Dim = U1;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         1
-    /// #     }
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
@@ -407,13 +378,6 @@ pub enum MeanError {
     NotConverged,
     /// A tangent step was NaN or $\pm\infty$.
     NonFinite,
-    /// A `Dyn` point does not have the tangent dimension of the starting point.
-    DimensionMismatch {
-        /// The tangent dimension of the starting point.
-        expected: usize,
-        /// The tangent dimension of the point.
-        found: usize,
-    },
 }
 
 impl core::fmt::Display for MeanError {
@@ -421,9 +385,6 @@ impl core::fmt::Display for MeanError {
         match self {
             Self::NotConverged => write!(f, "iteration did not converge"),
             Self::NonFinite => write!(f, "non-finite value encountered"),
-            Self::DimensionMismatch { expected, found } => {
-                write!(f, "dimension mismatch: expected {expected}, found {found}")
-            }
         }
     }
 }
@@ -459,8 +420,7 @@ impl core::error::Error for MeanError {}
 /// # Errors
 ///
 /// [`MeanError::NotConverged`] if the step is still larger than the tolerance after
-/// `options.max_iterations` steps, [`MeanError::NonFinite`] if a step is NaN or $\pm\infty$, and
-/// [`MeanError::DimensionMismatch`] if a `Dyn` point has a different dimension from `start`.
+/// `options.max_iterations` steps, and [`MeanError::NonFinite`] if a step is NaN or $\pm\infty$.
 /// Each converts into the [`FilterError`](crate::FilterError) variant of the same name, so `?`
 /// works inside a filter.
 ///
@@ -487,19 +447,11 @@ where
     I: IntoIterator<Item = (P, T)> + Clone,
     DefaultAllocator: Allocator<X::Dim>,
 {
-    let dim = start.tangent_dim();
     let mut mean = start.clone();
     for _ in 0..options.max_iterations {
         let mut step = mean.boxminus(&mean);
         for (point, weight) in points.clone() {
-            let point = point.borrow();
-            if point.tangent_dim() != dim {
-                return Err(MeanError::DimensionMismatch {
-                    expected: dim,
-                    found: point.tangent_dim(),
-                });
-            }
-            step += point.boxminus(&mean) * weight;
+            step += point.borrow().boxminus(&mean) * weight;
         }
         if !step.iter().all(T::is_finite) {
             return Err(MeanError::NonFinite);
@@ -550,9 +502,6 @@ where
 /// # impl Manifold for Circle {
 /// #     type Scalar = f64;
 /// #     type Dim = U1;
-/// #     fn tangent_dim(&self) -> usize {
-/// #         1
-/// #     }
 /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
 /// #         Self(wrap(self.0 + delta.x))
 /// #     }
@@ -575,8 +524,8 @@ pub mod axioms {
 
     use core::fmt;
 
+    use nalgebra::DefaultAllocator;
     use nalgebra::allocator::Allocator;
-    use nalgebra::{DefaultAllocator, Dim};
 
     use super::{Manifold, Tangent};
 
@@ -592,13 +541,6 @@ pub mod axioms {
     /// ```
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum AxiomViolation<T> {
-        /// A tangent vector had the wrong number of rows.
-        TangentDim {
-            /// The state's [`Manifold::tangent_dim`].
-            expected: usize,
-            /// Rows of the tangent vector given to or returned by $\boxplus$ or $\boxminus$.
-            found: usize,
-        },
         /// $(x \boxplus \delta) \boxminus x \neq \delta$: residual $r_1$ exceeded the tolerance.
         BoxplusBoxminus {
             /// The residual $r_1 = \lVert (x \boxplus \delta) \boxminus x - \delta \rVert$.
@@ -618,9 +560,6 @@ pub mod axioms {
     impl<T: fmt::Display> fmt::Display for AxiomViolation<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
-                Self::TangentDim { expected, found } => {
-                    write!(f, "tangent vector has {found} rows, expected tangent_dim = {expected}")
-                }
                 Self::BoxplusBoxminus { residual, tolerance } => {
                     write!(f, "(x ⊞ δ) ⊟ x ≠ δ: residual {residual} > tolerance {tolerance}")
                 }
@@ -632,68 +571,6 @@ pub mod axioms {
     }
 
     impl<T: fmt::Debug + fmt::Display> core::error::Error for AxiomViolation<T> {}
-
-    /// Checks that a tangent vector $\delta$ has $n$ = `x.tangent_dim()` rows.
-    ///
-    /// Only a `Dyn` manifold can get this wrong: a `Const<N>` tangent vector always has $N$ rows.
-    ///
-    /// # Arguments
-    ///
-    /// * `base` - The state whose tangent space $\delta$ should belong to.
-    /// * `delta` - The tangent vector $\delta$ to check.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` if $\delta$ has $n$ rows.
-    ///
-    /// # Errors
-    ///
-    /// [`AxiomViolation::TangentDim`] if it does not.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use estimate::manifold::Manifold;
-    /// # use estimate::nalgebra::{DVector, Dyn};
-    /// # #[derive(Clone, Debug)]
-    /// # struct Position(DVector<f64>);
-    /// # impl Manifold for Position {
-    /// #     type Scalar = f64;
-    /// #     type Dim = Dyn;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         self.0.len()
-    /// #     }
-    /// #     fn boxplus(&self, delta: &DVector<f64>) -> Self {
-    /// #         Self(&self.0 + delta)
-    /// #     }
-    /// #     fn boxminus(&self, base: &Self) -> DVector<f64> {
-    /// #         &self.0 - &base.0
-    /// #     }
-    /// # }
-    /// use estimate::manifold::axioms::{AxiomViolation, check_tangent_dim};
-    ///
-    /// let position = Position(DVector::zeros(3));
-    /// assert_eq!(check_tangent_dim(&position, &DVector::zeros(3)), Ok(()));
-    /// assert_eq!(
-    ///     check_tangent_dim(&position, &DVector::zeros(2)),
-    ///     Err(AxiomViolation::TangentDim { expected: 3, found: 2 }),
-    /// );
-    /// ```
-    pub fn check_tangent_dim<X: Manifold>(base: &X, delta: &Tangent<X>) -> Result<(), AxiomViolation<X::Scalar>>
-    where
-        DefaultAllocator: Allocator<X::Dim>,
-    {
-        let dimension = base.tangent_dim();
-        let rows = delta.nrows();
-        if rows == dimension {
-            Ok(())
-        } else {
-            Err(AxiomViolation::TangentDim {
-                expected: dimension,
-                found: rows,
-            })
-        }
-    }
 
     /// Checks the first axiom, $(x \boxplus \delta) \boxminus x = \delta$, for one sample.
     ///
@@ -713,9 +590,7 @@ pub mod axioms {
     ///
     /// # Errors
     ///
-    /// [`AxiomViolation::TangentDim`] if $\delta$ or $(x \boxplus \delta) \boxminus x$ has the
-    /// wrong size, and [`AxiomViolation::BoxplusBoxminus`] if $r_1$ exceeds `tolerance` or is not a
-    /// number.
+    /// [`AxiomViolation::BoxplusBoxminus`] if $r_1$ exceeds `tolerance` or is not a number.
     ///
     /// # Examples
     ///
@@ -731,9 +606,6 @@ pub mod axioms {
     /// # impl Manifold for Circle {
     /// #     type Scalar = f64;
     /// #     type Dim = U1;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         1
-    /// #     }
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
@@ -757,10 +629,8 @@ pub mod axioms {
     where
         DefaultAllocator: Allocator<X::Dim>,
     {
-        check_tangent_dim(base, delta)?;
         let moved = base.boxplus(delta);
         let recovered = moved.boxminus(base);
-        check_tangent_dim(base, &recovered)?;
         let residual = recovered.metric_distance(delta);
         if residual <= tolerance {
             Ok(())
@@ -787,7 +657,6 @@ pub mod axioms {
     ///
     /// # Errors
     ///
-    /// [`AxiomViolation::TangentDim`] if a tangent vector has the wrong size, and
     /// [`AxiomViolation::BoxminusBoxplus`] if $r_2$ exceeds `tolerance` or is not a number.
     ///
     /// # Examples
@@ -804,9 +673,6 @@ pub mod axioms {
     /// # impl Manifold for Circle {
     /// #     type Scalar = f64;
     /// #     type Dim = U1;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         1
-    /// #     }
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
@@ -829,10 +695,8 @@ pub mod axioms {
         DefaultAllocator: Allocator<X::Dim>,
     {
         let delta = target.boxminus(base);
-        check_tangent_dim(base, &delta)?;
         let reached = base.boxplus(&delta);
         let miss = reached.boxminus(target);
-        check_tangent_dim(target, &miss)?;
         let residual = miss.norm();
         if residual <= tolerance {
             Ok(())
@@ -846,8 +710,6 @@ pub mod axioms {
     /// ```math
     /// (x \boxplus \delta) \boxminus x = \delta, \qquad x \boxplus (y \boxminus x) = y
     /// ```
-    ///
-    /// For `Dim = Const<N>`, also checks that `tangent_dim` reports $N$.
     ///
     /// # Arguments
     ///
@@ -878,9 +740,6 @@ pub mod axioms {
     /// # impl Manifold for Circle {
     /// #     type Scalar = f64;
     /// #     type Dim = U1;
-    /// #     fn tangent_dim(&self) -> usize {
-    /// #         1
-    /// #     }
     /// #     fn boxplus(&self, delta: &Vector1<f64>) -> Self {
     /// #         Self(wrap(self.0 + delta.x))
     /// #     }
@@ -902,27 +761,12 @@ pub mod axioms {
     where
         DefaultAllocator: Allocator<X::Dim>,
     {
-        if let Some(dimension) = X::Dim::try_to_usize() {
-            for state in [base, target] {
-                let found = state.tangent_dim();
-                if found != dimension {
-                    return Err(AxiomViolation::TangentDim {
-                        expected: dimension,
-                        found,
-                    });
-                }
-            }
-        }
         check_boxplus_boxminus(base, delta, tolerance.clone())?;
         check_boxminus_boxplus(base, target, tolerance)
     }
 
     #[cfg(test)]
     mod tests {
-        // Tests run with `std` even when the crate is built `no_std`.
-        #[cfg(not(feature = "std"))]
-        extern crate std;
-
         use core::f64::consts::PI;
         use std::string::ToString;
 
@@ -949,9 +793,6 @@ pub mod axioms {
         impl Manifold for Circle {
             type Scalar = f64;
             type Dim = U1;
-            fn tangent_dim(&self) -> usize {
-                1
-            }
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(wrap(self.0 + delta.x))
             }
@@ -968,9 +809,6 @@ pub mod axioms {
         impl Manifold for ZeroMinus {
             type Scalar = f64;
             type Dim = U1;
-            fn tangent_dim(&self) -> usize {
-                1
-            }
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(self.0 + delta.x)
             }
@@ -987,29 +825,8 @@ pub mod axioms {
         impl Manifold for DoublePlus {
             type Scalar = f64;
             type Dim = U1;
-            fn tangent_dim(&self) -> usize {
-                1
-            }
             fn boxplus(&self, delta: &Vector1<f64>) -> Self {
                 Self(self.0 + 2.0 * delta.x)
-            }
-            fn boxminus(&self, base: &Self) -> Vector1<f64> {
-                Vector1::new(self.0 - base.0)
-            }
-        }
-
-        /// Reports the wrong tangent dimension for a `Const` manifold.
-        #[derive(Clone, Debug)]
-        struct WrongDim(f64);
-
-        impl Manifold for WrongDim {
-            type Scalar = f64;
-            type Dim = U1;
-            fn tangent_dim(&self) -> usize {
-                2
-            }
-            fn boxplus(&self, delta: &Vector1<f64>) -> Self {
-                Self(self.0 + delta.x)
             }
             fn boxminus(&self, base: &Self) -> Vector1<f64> {
                 Vector1::new(self.0 - base.0)
@@ -1044,12 +861,6 @@ pub mod axioms {
         }
 
         #[test]
-        fn wrong_const_dim_is_reported() {
-            let outcome = check(&WrongDim(0.0), &WrongDim(1.0), &Vector1::new(0.5), 1e-9);
-            assert_eq!(outcome, Err(AxiomViolation::TangentDim { expected: 1, found: 2 }));
-        }
-
-        #[test]
         fn nan_residual_is_a_violation() {
             let outcome = check_boxplus_boxminus(&Circle(0.0), &Vector1::new(f64::NAN), 1e-9);
             assert!(
@@ -1071,51 +882,6 @@ pub mod axioms {
             };
             assert!(violation.to_string().starts_with("x ⊞ (y ⊟ x) ≠ y"));
         }
-
-        #[cfg(feature = "alloc")]
-        mod dynamic {
-            use nalgebra::{DVector, Dyn};
-
-            use super::*;
-
-            /// $\mathbb{R}^n$ with $n$ chosen at runtime, as a `Dyn` manifold.
-            #[derive(Clone, Debug)]
-            struct Line(DVector<f64>);
-
-            impl Manifold for Line {
-                type Scalar = f64;
-                type Dim = Dyn;
-                fn tangent_dim(&self) -> usize {
-                    self.0.len()
-                }
-                fn boxplus(&self, delta: &DVector<f64>) -> Self {
-                    Self(&self.0 + delta)
-                }
-                fn boxminus(&self, base: &Self) -> DVector<f64> {
-                    &self.0 - &base.0
-                }
-            }
-
-            fn sample(dimension: usize) -> impl Strategy<Value = DVector<f64>> {
-                proptest::collection::vec(-10.0..10.0_f64, dimension).prop_map(DVector::from_vec)
-            }
-
-            proptest! {
-                #[test]
-                fn dyn_line_satisfies_axioms(
-                    (base, target, recovered) in (1_usize..8).prop_flat_map(|dimension| (sample(dimension), sample(dimension), sample(dimension)))
-                ) {
-                    check(&Line(base), &Line(target), &recovered, 1e-9)?;
-                }
-            }
-
-            #[test]
-            fn wrong_dyn_delta_is_reported_not_panicked() {
-                let base = Line(DVector::zeros(3));
-                let residual = check(&base, &base, &DVector::zeros(2), 1e-9);
-                assert_eq!(residual, Err(AxiomViolation::TangentDim { expected: 3, found: 2 }));
-            }
-        }
     }
 }
 
@@ -1125,18 +891,11 @@ pub mod axioms {
 /// x \boxplus \delta = x + \delta, \qquad y \boxminus x = y - x
 /// ```
 ///
-/// One blanket impl on `nalgebra::OVector<T, D>` covers `SVector<T, N>` (stack-allocated,
-/// `no_std`) and `DVector<T>` (heap-allocated, with the `alloc` feature), for any `T: RealField`
-/// (`f32`, `f64`). A vector state needs no wrapper type: the state is its own tangent vector.
+/// One blanket impl on `nalgebra::OVector<T, D>` covers every `SVector<T, N>`, for any
+/// `T: RealField` (`f32`, `f64`). A vector state needs no wrapper type: the state is its own tangent vector.
 ///
 /// The axioms hold up to floating-point rounding, about one ULP of the operands: $1 + 10^{-17}$
 /// rounds to $1$, so $(x \boxplus \delta) \boxminus x$ need not equal $\delta$ exactly.
-///
-/// # Dimensions
-///
-/// For `DVector`, a $\delta$ whose length differs from $x$'s makes nalgebra's `+` and `-` panic.
-/// Matching lengths is the caller's job (the `Manifold` signature decision in `docs/design.md`);
-/// [`axioms::check_tangent_dim`] reports a mismatch as an error in tests.
 ///
 /// # Examples
 ///
@@ -1149,30 +908,19 @@ pub mod axioms {
 /// assert_eq!(delta, Vector3::new(3.0, 4.0, 0.0));
 /// assert_eq!(start.boxplus(&delta), end);
 /// axioms::check(&start, &end, &delta, 1e-12)?;
-///
-/// # #[cfg(feature = "alloc")]
-/// # {
-/// // The same impl serves a state sized at runtime.
-/// use estimate::nalgebra::DVector;
-/// let state = DVector::from_vec(vec![1.0, 2.0]);
-/// assert_eq!(state.tangent_dim(), 2);
-/// # }
 /// # Ok::<(), axioms::AxiomViolation<f64>>(())
 /// ```
 pub mod euclidean {
-    use super::{Allocator, DefaultAllocator, Dim, Manifold, OMatrix, OVector, RealField, Tangent};
+    use super::{Allocator, DefaultAllocator, DimName, Manifold, OMatrix, OVector, RealField, Tangent};
 
     impl<T, D> Manifold for OVector<T, D>
     where
         T: RealField,
-        D: Dim,
+        D: DimName,
         DefaultAllocator: Allocator<D>,
     {
         type Scalar = T;
         type Dim = D;
-        fn tangent_dim(&self) -> usize {
-            self.nrows()
-        }
         /// $x \boxplus \delta = x + \delta$.
         fn boxplus(&self, delta: &Tangent<Self>) -> Self {
             self + delta
@@ -1182,12 +930,11 @@ pub mod euclidean {
             self - base
         }
         /// $G = I$: translation does not change the tangent space.
-        fn reset_jacobian(&self, correction: &Tangent<Self>) -> Option<OMatrix<T, D, D>>
+        fn reset_jacobian(&self, _correction: &Tangent<Self>) -> Option<OMatrix<T, D, D>>
         where
             DefaultAllocator: Allocator<D, D>,
         {
-            let (rows, _) = correction.shape_generic();
-            Some(OMatrix::identity_generic(rows, rows))
+            Some(OMatrix::<T, D, D>::identity())
         }
     }
     #[cfg(test)]
@@ -1311,64 +1058,6 @@ pub mod euclidean {
             let (start, end) = (Vector3::new(1.0, 2.0, 3.0), Vector3::new(4.0, 6.0, 3.0));
             assert_eq!(end.boxminus(&start), Vector3::new(3.0, 4.0, 0.0));
             assert_eq!(start.boxplus(&Vector3::new(3.0, 4.0, 0.0)), end);
-            assert_eq!(start.tangent_dim(), 3);
-        }
-
-        #[cfg(feature = "alloc")]
-        mod dynamic {
-            use nalgebra::{DVector, Scalar};
-            use proptest::prelude::*;
-
-            use super::{axioms, element};
-
-            /// Largest tangent dimension $n$ sampled; $n$ is drawn from $[1, n_{\max}]$.
-            const MAX_DIM: usize = 16;
-
-            /// A vector in $\mathbb{R}^n$ whose $n$ elements are each drawn from `element`.
-            fn dvector_variable<S>(element: S, dimension: usize) -> impl Strategy<Value = DVector<S::Value>>
-            where
-                S: Strategy,
-                S::Value: Scalar,
-            {
-                proptest::collection::vec(element, dimension).prop_map(DVector::from_vec)
-            }
-
-            /// One axiom proptest per `name: scalar;` row, on `DVector<scalar>` with $n$ drawn at
-            /// runtime, so $x$, $y$ and $\delta$ share one $n$; at [`ulp_tolerance`].
-            macro_rules! dvector_axioms {
-                ($($name:ident: $scalar:ty;)*) => {
-                    proptest! {
-                        $(
-                            #[test]
-                            fn $name(
-                                (state, other, delta) in (1..=MAX_DIM).prop_flat_map(|dimension| (
-                                    dvector_variable(element::<$scalar>(), dimension),
-                                    dvector_variable(element::<$scalar>(), dimension),
-                                    dvector_variable(element::<$scalar>(), dimension),
-                                ))
-                            ) {
-                                let tolerance = ulp_tolerance!($scalar, state, other, delta);
-                                axioms::check(&state, &other, &delta, tolerance)?;
-                            }
-                        )*
-                    }
-                };
-            }
-
-            dvector_axioms! {
-                rn_f32: f32;
-                rn_f64: f64;
-            }
-
-            #[test]
-            fn mismatched_delta_is_reported_not_panicked() {
-                let state = DVector::<f64>::zeros(3);
-                let outcome = axioms::check(&state, &state, &DVector::zeros(2), 1e-9);
-                assert_eq!(
-                    outcome,
-                    Err(axioms::AxiomViolation::TangentDim { expected: 3, found: 2 })
-                );
-            }
         }
     }
 }
@@ -1615,9 +1304,6 @@ pub mod so2 {
     impl<T: RealField> Manifold for So2<T> {
         type Scalar = T;
         type Dim = U1;
-        fn tangent_dim(&self) -> usize {
-            1
-        }
         /// $x \boxplus \delta = x \cdot \operatorname{Exp}(\delta)$, renormalized.
         fn boxplus(&self, delta: &Tangent<Self>) -> Self {
             let mut rotation = self.rotation.clone() * UnitComplex::new(delta.x.clone());
@@ -2180,9 +1866,6 @@ pub mod so3 {
     impl<T: RealField, P: Perturbation> Manifold for So3<T, P> {
         type Scalar = T;
         type Dim = U3;
-        fn tangent_dim(&self) -> usize {
-            3
-        }
         /// $x \boxplus \delta = x \cdot \operatorname{Exp}(\delta)$ (right) or
         /// $\operatorname{Exp}(\delta) \cdot x$ (left), renormalized.
         fn boxplus(&self, delta: &Tangent<Self>) -> Self {
@@ -2471,22 +2154,6 @@ mod mean_tests {
                 &MeanOptions::default()
             ),
             Err(MeanError::NonFinite)
-        );
-    }
-
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn dyn_dimension_mismatch_is_reported() {
-        use nalgebra::DVector;
-        let start = DVector::<f64>::zeros(2);
-        let points = [(DVector::zeros(3), 1.0)];
-        assert_eq!(
-            weighted_mean(
-                &start,
-                &points.iter().map(|(point, weight)| (point, *weight)),
-                &MeanOptions::default()
-            ),
-            Err(MeanError::DimensionMismatch { expected: 2, found: 3 })
         );
     }
 }

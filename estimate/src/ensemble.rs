@@ -22,9 +22,8 @@
 //! the serial ensemble adjustment Kalman filter (deterministic).
 //!
 //! - **Storage** follows the particle filter's: any `S: AsRef<[X]> + AsMut<[X]> + Clone`, a
-//!   fixed-size array ([`EnsembleArray`]) without an allocator or a `Vec` ([`EnsembleVec`]) with
-//!   `alloc`. The update never allocates: $P_{xz}$ ($n \times m$) and $S$ ($m \times m$) are
-//!   built by rank-one updates.
+//!   fixed-size array ([`EnsembleArray`]) without an allocator, or a caller's own `Vec<X>`. The
+//!   update never allocates: $P_{xz}$ ($n \times m$) and $S$ ($m \times m$) are built by rank-one updates.
 //! - **Cost** per update is $O(N n m + m^3)$ plus $O(N)$ evaluations of $h$ per mean iteration
 //!   (perturbed observations) or per observed component (adjustment); $h$ is re-evaluated rather
 //!   than cached, so nothing is allocated.
@@ -62,7 +61,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DefaultAllocator, Dim, OMatrix, OVector, RealField, U1};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 use rand_core::Rng;
 
 use crate::FilterError;
@@ -84,20 +83,6 @@ use crate::model::{GaussianMeasurement, SampleProcess, semidefinite_cholesky, st
 /// assert_eq!(members.len(), 3);
 /// ```
 pub type EnsembleArray<X, const N: usize> = [X; N];
-
-/// Ensemble members in a `Vec`, sized at run time (needs `alloc`).
-///
-/// # Examples
-///
-/// ```
-/// use estimate::ensemble::EnsembleVec;
-/// use estimate::nalgebra::Vector1;
-///
-/// let members: EnsembleVec<Vector1<f64>> = (0..20).map(|index| Vector1::new(f64::from(index))).collect();
-/// assert_eq!(members.len(), 20);
-/// ```
-#[cfg(feature = "alloc")]
-pub type EnsembleVec<X> = alloc::vec::Vec<X>;
 
 /// How an [`EnsembleKalmanFilter`] turns the ensemble statistics into updated members.
 ///
@@ -213,8 +198,7 @@ where
     /// # Errors
     ///
     /// [`FilterError::Degenerate`] with fewer than two members (the sample covariance needs
-    /// $N - 1 > 0$), [`FilterError::DimensionMismatch`] if `Dyn` members disagree in dimension,
-    /// and [`FilterError::NonFinite`] for a NaN or infinite member.
+    /// $N - 1 > 0$), and [`FilterError::NonFinite`] for a NaN or infinite member.
     ///
     /// # Examples
     ///
@@ -232,15 +216,11 @@ where
     /// ```
     pub fn new(members: S, rng: R) -> Result<Self, FilterError> {
         let slice = members.as_ref();
-        let dim = slice
-            .first()
-            .map(Manifold::tangent_dim)
-            .ok_or(FilterError::Degenerate)?;
         if slice.len() < 2 {
             return Err(FilterError::Degenerate);
         }
         for member in slice {
-            check_state(member, dim)?;
+            check_state(member)?;
         }
         Ok(Self {
             members,
@@ -466,9 +446,7 @@ where
         let members = self.members.as_ref();
         let mean = members_mean(members, &self.mean_options)?;
         let sample_weight = unbiased_weight::<T>(members.len())?;
-        let zero = mean.boxminus(&mean);
-        let (rows, _) = zero.shape_generic();
-        let mut covariance = OMatrix::<T, X::Dim, X::Dim>::zeros_generic(rows, rows);
+        let mut covariance = OMatrix::<T, X::Dim, X::Dim>::zeros();
         for member in members {
             let anomaly = member.boxminus(&mean);
             covariance.ger(sample_weight.clone(), &anomaly, &anomaly, T::one());
@@ -517,17 +495,15 @@ where
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
         let mut moved = self.members.clone();
         for member in moved.as_mut() {
-            let dim = member.tangent_dim();
             let next = model.sample(member, input, &mut self.rng)?;
-            check_state(&next, dim)?;
+            check_state(&next)?;
             *member = next;
         }
         if self.inflation > T::one() {
             let mean = members_mean(moved.as_ref(), &self.mean_options)?;
             for member in moved.as_mut() {
-                let dim = member.tangent_dim();
                 let inflated = mean.boxplus(&(member.boxminus(&mean) * self.inflation.clone()));
-                check_state(&inflated, dim)?;
+                check_state(&inflated)?;
                 *member = inflated;
             }
         }
@@ -558,37 +534,21 @@ where
         let member_weight = T::one() / count_as_scalar(members.len())?;
         let prior_mean = members_mean(members, &self.mean_options)?;
         let first_prediction = model.observe(&prior_mean);
-        let measurement_dim = first_prediction.tangent_dim();
-        // A `Dyn` measurement of the wrong length would make ⊟ panic, so check first.
-        if measurement.tangent_dim() != measurement_dim {
-            return Err(FilterError::DimensionMismatch {
-                expected: measurement_dim,
-                found: measurement.tangent_dim(),
-            });
-        }
         let predictions = members
             .iter()
             .map(|member| (model.observe(member), member_weight.clone()));
         let predicted_mean = weighted_mean(&first_prediction, &predictions, &self.mean_options)?;
         let measurement_noise = model.measurement_noise(&prior_mean);
-        check_square(&measurement_noise, measurement_dim)?;
+        if !measurement_noise.iter().all(T::is_finite) {
+            return Err(FilterError::NonFinite);
+        }
 
         // P_xz = Σ aᵢ ζᵢᵀ / (N − 1), S = Σ ζᵢ ζᵢᵀ / (N − 1) + R.
-        let (state_rows, _) = prior_mean.boxminus(&prior_mean).shape_generic();
-        let (measurement_rows, _) = predicted_mean.boxminus(&predicted_mean).shape_generic();
-        let mut cross_covariance =
-            OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros_generic(state_rows, measurement_rows);
+        let mut cross_covariance = OMatrix::<T, X::Dim, <H::Z as Manifold>::Dim>::zeros();
         let mut innovation_covariance = measurement_noise.clone();
         for member in members {
             let anomaly = member.boxminus(&prior_mean);
-            let prediction = model.observe(member);
-            if prediction.tangent_dim() != measurement_dim {
-                return Err(FilterError::DimensionMismatch {
-                    expected: measurement_dim,
-                    found: prediction.tangent_dim(),
-                });
-            }
-            let measurement_anomaly = prediction.boxminus(&predicted_mean);
+            let measurement_anomaly = model.observe(member).boxminus(&predicted_mean);
             cross_covariance.ger(sample_weight.clone(), &anomaly, &measurement_anomaly, T::one());
             innovation_covariance.ger(
                 sample_weight.clone(),
@@ -603,16 +563,13 @@ where
         let mut updated = self.members.clone();
         match self.analysis {
             Analysis::PerturbedObservations => {
-                let noise_root = semidefinite_cholesky(&measurement_noise, measurement_dim)?;
+                let noise_root = semidefinite_cholesky(&measurement_noise)?;
                 for member in updated.as_mut() {
-                    let dim = member.tangent_dim();
                     let perturbation =
-                        OVector::<T, <H::Z as Manifold>::Dim>::from_fn_generic(measurement_rows, U1, |_, _| {
-                            standard_normal(&mut self.rng)
-                        });
+                        OVector::<T, <H::Z as Manifold>::Dim>::from_fn(|_, _| standard_normal(&mut self.rng));
                     let residual = measurement.boxminus(&model.observe(member)) + &noise_root * perturbation;
                     let next = member.boxplus(&(gain.kalman_gain() * residual));
-                    check_state(&next, dim)?;
+                    check_state(&next)?;
                     *member = next;
                 }
             }
@@ -662,7 +619,7 @@ where
             .filter(T::is_finite)
             .ok_or(FilterError::NonFinite)
     };
-    for component in 0..measurement.tangent_dim() {
+    for component in 0..<H::Z as Manifold>::Dim::DIM {
         let mut observed_mean = T::zero();
         for member in members.iter() {
             observed_mean += observed(member, component)? * member_weight.clone();
@@ -687,9 +644,8 @@ where
         for member in members.iter_mut() {
             let value = observed(member, component)?;
             let increment = posterior_mean.clone() + shrink.clone() * (value.clone() - observed_mean.clone()) - value;
-            let dim = member.tangent_dim();
             let next = member.boxplus(&(&regression * increment));
-            check_state(&next, dim)?;
+            check_state(&next)?;
             *member = next;
         }
     }
@@ -725,36 +681,11 @@ fn count_as_scalar<T: RealField>(count: usize) -> Result<T, FilterError> {
     T::from_usize(count).ok_or(FilterError::NonFinite)
 }
 
-/// Checks a square `Dyn` matrix's size and finiteness.
-fn check_square<T: RealField, M: Dim>(matrix: &OMatrix<T, M, M>, dim: usize) -> Result<(), FilterError>
-where
-    DefaultAllocator: Allocator<M, M>,
-{
-    let (rows, columns) = matrix.shape();
-    if rows != dim || columns != dim {
-        return Err(FilterError::DimensionMismatch {
-            expected: dim,
-            found: if rows == dim { columns } else { rows },
-        });
-    }
-    if matrix.iter().all(T::is_finite) {
-        Ok(())
-    } else {
-        Err(FilterError::NonFinite)
-    }
-}
-
-/// A member's dimension and finiteness.
-fn check_state<T: RealField, X: Manifold<Scalar = T>>(state: &X, dim: usize) -> Result<(), FilterError>
+/// A member must be finite.
+fn check_state<T: RealField, X: Manifold<Scalar = T>>(state: &X) -> Result<(), FilterError>
 where
     DefaultAllocator: Allocator<X::Dim>,
 {
-    if state.tangent_dim() != dim {
-        return Err(FilterError::DimensionMismatch {
-            expected: dim,
-            found: state.tangent_dim(),
-        });
-    }
     if state.boxminus(state).iter().all(T::is_finite) {
         Ok(())
     } else {
@@ -1039,14 +970,6 @@ mod tests {
             assert_eq!(filter.members(), before.as_slice());
         }
         // Construction checks.
-        let dynamic = [
-            nalgebra::DVector::from_element(2, 0.0),
-            nalgebra::DVector::from_element(3, 0.0),
-        ];
-        assert!(matches!(
-            EnsembleKalmanFilter::new(dynamic, Pcg64Mcg::new(0)).err(),
-            Some(FilterError::DimensionMismatch { .. })
-        ));
         assert_eq!(
             EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(f64::NAN)], Pcg64Mcg::new(0)).err(),
             Some(FilterError::NonFinite)
@@ -1056,18 +979,6 @@ mod tests {
             EnsembleKalmanFilter::new(empty, Pcg64Mcg::new(0)).err(),
             Some(FilterError::Degenerate)
         );
-        // A `Dyn` measurement of the wrong length.
-        let members = [
-            nalgebra::DVector::from_element(1, 0.0),
-            nalgebra::DVector::from_element(1, 1.0),
-        ];
-        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(0)).unwrap();
-        let sensor =
-            LinearMeasurement::new(nalgebra::DMatrix::identity(1, 1), nalgebra::DMatrix::identity(1, 1)).unwrap();
-        assert!(matches!(
-            filter.update(&sensor, &nalgebra::DVector::from_element(2, 0.0)),
-            Err(FilterError::DimensionMismatch { .. })
-        ));
     }
 
     /// With a deterministic process, inflation scales the spread by γ² per predict.

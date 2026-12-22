@@ -204,15 +204,9 @@ Each model is a struct holding its parameters, a base trait that names its types
 capability trait per thing a filter may ask of it. [Models](../concepts/models.md) explains why
 they are layered that way; this section is the code for each.
 
-Code that depends on how the state is stored is shown in two tabs. **Fixed size** is the default
-and what the example program runs: the state is a stack-allocated `Vector4<f64>`, sizes are
-checked by the compiler, and the code works under `no_std`. **Dynamic** is the same model on a
-heap-allocated `DVector<f64>`, for programs that only learn the state's size at run time. The
-dynamic versions are compiled too, and a test (`estimate-examples/tests/tracking_dynamic.rs`)
-checks that they give the same estimates. See
-[Fixed and dynamic dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when to
-choose which. A tracking state always has four entries, so here the fixed form is the right one,
-and the dynamic tab is there to show what changes.
+A tracking state always has four entries, so the state is a stack-allocated `Vector4<f64>`, its size
+is checked by the compiler, and the code works under `no_std`. See
+[Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 ### The process model
 
@@ -222,21 +216,9 @@ nonlinear model would need. `ProcessModel` names the input, here the time step $
 is $Q(\Delta t)$, both from [the process model above](#process-model). `LinearizeProcess` gives
 the EKF its Jacobian, which for a linear model is $F$ itself:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate-examples/src/tracking.rs:constant_velocity"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate-examples/src/tracking.rs:constant_velocity_dynamic"
-    ```
-
-In the dynamic tab, `ConstantVelocity` is the same struct with the three traits implemented a
-second time, for `DVector<f64>`. The model has to check the state's length itself, since the
-compiler no longer can.
+```rust
+--8<-- "estimate-examples/src/tracking.rs:constant_velocity"
+```
 
 `transition` returns the noise-free prediction. The noise is never added by the model; it is
 described by $Q$, and the filter adds $Q$ to its covariance in `predict`.
@@ -278,17 +260,9 @@ measurement type. `GaussianMeasurement` is $h$ and $R$ from
 [the radar model above](#range-bearing-radar). `LinearizeMeasurement` is the analytic $H$;
 leaving that impl empty would use finite differences instead:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate-examples/src/tracking.rs:radar"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate-examples/src/tracking.rs:radar_dynamic"
-    ```
+```rust
+--8<-- "estimate-examples/src/tracking.rs:radar"
+```
 
 `observation_jacobian` is the one model method that returns a `Result`. The bearing is undefined
 at the radar itself, and the model reports that as an error rather than returning a NaN.
@@ -297,17 +271,9 @@ at the radar itself, and the model reports that as an error rather than returnin
 
 The example builds the three models once, from the [scenario](#scenario)'s constants:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate-examples/examples/tracking.rs:models"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate-examples/tests/tracking_dynamic.rs:models"
-    ```
+```rust
+--8<-- "estimate-examples/examples/tracking.rs:models"
+```
 
 ### The filters
 
@@ -327,17 +293,9 @@ $$
 The KF and the EKF are the same type and make the same calls; only the measurement model handed
 to `update` differs:
 
-=== "Fixed size (embedded)"
-
-    ```rust
-    --8<-- "estimate-examples/examples/tracking.rs:filters"
-    ```
-
-=== "Dynamic (OS)"
-
-    ```rust
-    --8<-- "estimate-examples/tests/tracking_dynamic.rs:filters"
-    ```
+```rust
+--8<-- "estimate-examples/examples/tracking.rs:filters"
+```
 
 `update` returns a report with the innovation $y$, the NIS $y^\top S^{-1} y$ and the
 log-likelihood of the reading, which the example passes to the harness for the consistency checks.

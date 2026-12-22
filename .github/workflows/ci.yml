@@ -35,30 +35,14 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    name: clippy (${{ matrix.name }})
+    name: clippy
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: default
-            flags: ""
-          # The examples need std. Cargo unifies features across the workspace, so estimate-examples
-          # is excluded here or it would turn std back on.
-          - name: no_std
-            flags: --exclude estimate-examples --no-default-features
-          - name: no_std + alloc
-            flags: --exclude estimate-examples --no-default-features --features alloc
-          - name: no_std + libm
-            flags: --exclude estimate-examples --no-default-features --features libm
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup toolchain install && rustup show
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: clippy-${{ matrix.name }}
-      - run: cargo clippy --workspace --all-targets ${{ matrix.flags }}
+      - run: cargo clippy --workspace --all-targets
 
   test:
     name: test
@@ -146,8 +130,9 @@ jobs:
       - name: Install pinned toolchain
         run: rustup toolchain install && rustup show
       - uses: Swatinem/rust-cache@v2
-      # No std on the target, so any accidental std use in the core fails to link here.
-      - run: cargo build -p estimate --no-default-features --features libm --target thumbv7em-none-eabihf
+      # No std on the target, so any accidental std use in the core fails to build here.
+      - run: cargo clippy -p estimate --target thumbv7em-none-eabihf
+      - run: cargo build -p estimate --target thumbv7em-none-eabihf
       # The battery example's model, filter and firmware, linted as the target sees them: the
       # clippy job only builds the firmware's host half.
       - run: cargo clippy -p estimate-battery-firmware --target thumbv7em-none-eabihf

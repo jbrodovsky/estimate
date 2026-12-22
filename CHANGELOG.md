@@ -101,6 +101,18 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Changed
 
+- **Breaking:** the crate is `#![no_std]` unconditionally and has no Cargo features (#102). Float
+  math comes from `libm`, or from the platform when another crate in the build enables nalgebra's
+  `std`. Migrate: drop `default-features` and `features` from the `estimate` dependency.
+- **Breaking:** `Manifold::Dim`, and every generic dimension in the API, is bounded by nalgebra's
+  `DimName` instead of `Dim` (#102), so a mismatched shape is always a compile error. Migrate: write
+  `D: DimName` in generic code. `FilterError::DimensionMismatch` now reports only sizes known at run
+  time: cell indices and buffer lengths.
+- The Lorenz-96 models in `estimate-examples` are generic over the state dimension `N`, and
+  `EveryOther<M>` checks its own at compile time. `--dimension` is gone; the examples run at
+  $n = 40$, and `--scaling` still covers 20 to 160. The estimates are unchanged. A
+  cycle is faster at small $n$, but the tangent-linear EKF is about 1.5 times slower at $n = 160$:
+  nalgebra uses its blocked matrix product only for run-time sizes.
 - The battery example's `no_std` model and filters moved from the unpublished `estimate-battery`
   crate to `estimate_examples::battery`, and its firmware to `estimate-examples/firmware`.
   `estimate-examples` has a default `std` feature, which the firmware turns off, and its simulator
@@ -112,26 +124,30 @@ minor version bump (0.x) may contain breaking changes.
   their models in each file's header. `estimate_examples::tracking::ConstantVelocity` is the
   constant-velocity process written out trait by trait; `tracking` and `tracking_ukf` use it, with
   bit-identical results.
-- User guide: code that depends on how the state is stored is shown in two linked tabs, "Fixed
-  size (embedded)" (the default: stack-allocated, `no_std`) and "Dynamic (OS)" (`DVector`, needs
-  `alloc`), on Getting started, Models, tracking and Lorenz-96. Both tabs are compiled and
-  tested. To support them, `ConstantVelocity` and `Radar` also implement the model traits for
-  `DVector<f64>`, and `Lorenz96` for every `SVector<f64, N>`. The other example pages say why they
-  are fixed-size only.
 - **Breaking:** `manifold::weighted_mean` returns the new `manifold::MeanError` instead of
   `FilterError`, so `manifold.rs` imports nothing from the rest of the crate and stays cheap to
-  split into its own crate. `MeanError` has the three variants `weighted_mean` could already
-  raise (`NotConverged`, `NonFinite`, `DimensionMismatch`), and `From<MeanError> for FilterError`
+  split into its own crate. `MeanError` has the two variants `weighted_mean` can
+  raise (`NotConverged` and `NonFinite`), and `From<MeanError> for FilterError`
   maps each onto the variant of the same name, so `?` inside a filter is unchanged. Code that
   matched on the `FilterError` returned by `weighted_mean` matches on `MeanError` instead.
 - `fusion::Rollback` keeps a filter snapshot only for stored predicts, not for updates, which
   never needed one: a late measurement always restarts at a predict. An update no longer clones
   the filter, a replay clones it once per predict instead of once per step, and a filter that
-  keeps its data on the heap (`ParticleVec`) holds heap memory for the stored predicts alone:
+  keeps its data on the heap (a `Vec` of particles) holds heap memory for the stored predicts alone:
   15 particle sets instead of 120 in `epidemic_delayed`.
 
 ### Removed
 
+- **Breaking:** support for run-time dimensions, nalgebra's `Dyn`, `DVector` and `DMatrix` (#102).
+  Migrate: use `SVector<f64, N>` and `SMatrix<f64, N, M>`, with `N` a const generic where a model
+  serves several sizes. Gone with it:
+  - the `std`, `alloc` and `libm` features;
+  - `gaussian::EkfDyn`: name the state, `Ekf<SVector<f64, N>>`;
+  - `Manifold::tangent_dim`: delete it from your impls, and read the dimension as `X::Dim::DIM`;
+  - `manifold::axioms::check_tangent_dim` and `AxiomViolation::TangentDim`;
+  - the aliases `particle::ParticleVec<X>`, `ensemble::EnsembleVec<X>` and
+    `discrete::HistogramVec<T>`: write `Vec<Particle<X, f64>>`, `Vec<X>` and `Vec<T>`, which work as
+    storage as before.
 - `estimate-derive`, an empty, unpublished placeholder. `#[derive(Manifold)]` is still planned.
 
 ### Fixed

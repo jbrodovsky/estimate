@@ -276,20 +276,18 @@ How the model above maps onto the crate.
 | Landmark range and bearing | `estimate_examples::navigation::Landmark`, a `GaussianMeasurement` with `Z = RangeBearing`, an $\mathbb{R} \times SO(2)$ manifold, and the default (central-difference) `LinearizeMeasurement` |
 | Map and range finder | `estimate_examples::navigation::Map` (walls and rectangular obstacles, with a ray caster) and `RangeFinder<B>`, a `Likelihood` only, with `expected_ranges` and a matching `scan` |
 | Grid | `estimate_examples::navigation::Grid` (cells over the room and a ring of heading bins), `GridMotion` (the `Unicycle` as a `TransitionDensity<usize>` with a `Neighbourhood` stencil that wraps in heading) and `GridRangeFinder<B>` (the beam model as a `Likelihood<usize>`, from ranges cast once) |
-| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, ParticleVec<Pose>, StdRng>` for global localization; `discrete::HistogramFilter` over a `HistogramVec` for grid localization, and over a `HistogramArray` for the 1-D corridor; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases; `fusion::Rollback` and `fusion::DelayedHorizon` around the `Ekf<Pose>` for delayed GNSS, through a `fusion::Models` impl |
+| Filter | `gaussian::Ekf<Pose>` (the same type as `Kf`); `gaussian::Ukf<Pose>` for landmarks; `particle::ParticleFilter<Pose, Vec<Particle<Pose, f64>>, StdRng>` for global localization; `discrete::HistogramFilter` over a `Vec<f64>` for grid localization, and over a `HistogramArray` for the 1-D corridor; `rao_blackwell::RaoBlackwellizedParticleFilter` with a `Kf<Vector2<f64>>` per particle for the biases; `fusion::Rollback` and `fusion::DelayedHorizon` around the `Ekf<Pose>` for delayed GNSS, through a `fusion::Models` impl |
 | Truth, NEES/NIS, CSV | the [example harness](harness.md); NEES uses $\boxminus$, so heading error wraps correctly |
 
 ## Code
 
-!!! note "Fixed size only"
+!!! note "Dimensions"
     The pose is a product manifold with a three-dimensional tangent space, so every state and
-    covariance here is fixed-size and stack-allocated. Sensors that report at different times or
-    rates (GNSS, compass, landmarks) are fused by calling `update` once per reading, each with
-    its own fixed-size measurement model; a mixed measurement stream does not need dynamically
-    sized vectors. Particle and grid storage is a separate choice from the state dimension: an
-    array works without an allocator, a `Vec` needs `alloc`. See [Fixed and dynamic
-    dimensions](../concepts/models.md#fixed-and-dynamic-dimensions) for when a dynamic state is
-    the right choice.
+    covariance here is stack-allocated. Sensors that report at different times or rates (GNSS,
+    compass, landmarks) are fused by calling `update` once per reading, each with its own
+    measurement model and size. Particle and grid storage is a separate choice from the state
+    dimension: an array on a microcontroller, a `Vec` here. See
+    [Dimensions are part of the type](../concepts/models.md#dimensions-are-part-of-the-type).
 
 The example is `estimate-examples/examples/navigation.rs`; the state and the models are in the
 `estimate_examples::navigation` module, so the later navigation examples

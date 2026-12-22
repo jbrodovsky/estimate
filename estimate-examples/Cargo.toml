@@ -14,11 +14,10 @@ publish = false
 default = ["std"]
 # The harness and every example module but `battery`. Without it the crate is `no_std`: the battery
 # model and filters alone, as the firmware in `firmware/` compiles them.
-std = ["estimate/std", "nalgebra/std", "dep:num-traits", "dep:plotters", "dep:rand", "dep:rand_distr"]
+std = ["nalgebra/std", "dep:num-traits", "dep:plotters", "dep:rand", "dep:rand_distr"]
 
 [dependencies]
-# `libm` supplies the float math on the firmware's target.
-estimate = { path = "../estimate", default-features = false, features = ["libm"] }
+estimate = { path = "../estimate" }
 nalgebra.workspace = true
 # f64 counts to the u64 the binomial sampler takes, without `as` (epidemic).
 num-traits = { workspace = true, optional = true }

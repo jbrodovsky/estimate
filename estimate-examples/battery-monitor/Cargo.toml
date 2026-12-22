@@ -20,7 +20,7 @@ bench = false
 [dependencies]
 # The I2C trait, so that the sensor driver runs on any chip, and on the host against a simulated one.
 embedded-hal = "1.0"
-estimate = { path = "../../estimate", default-features = false, features = ["libm"] }
+estimate = { path = "../../estimate" }
 estimate-examples = { path = "..", default-features = false }
 nalgebra.workspace = true
 

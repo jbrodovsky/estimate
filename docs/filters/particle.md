@@ -34,8 +34,8 @@ concentrates the weight on few particles; more particles or a broader likelihood
   and random number generator `R`.
 - **Model capabilities:** `SampleProcess` and `Likelihood`. Every Gaussian model provides both for
   free, so an EKF model runs here unchanged.
-- **Storage:** a fixed-size `ParticleArray<X, N>` with no allocator, or a `ParticleVec<X>` with
-  `alloc`.
+- **Storage:** a fixed-size `ParticleArray<X, N>`, or anything else that can be viewed as a slice,
+  such as your own `Vec<Particle<X, f64>>` on a desktop.
 - **Randomness:** the filter owns its `R: rand_core::Rng`; seed it for reproducible runs.
 - **Weights** are stored as $\log w^i$ and normalized with log-sum-exp, so long runs never
   underflow.

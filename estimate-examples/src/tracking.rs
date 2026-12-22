@@ -54,7 +54,7 @@ use estimate::model::{
     GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, LinearizeMeasurement, LinearizeProcess,
     MeasurementModel, ProcessModel,
 };
-use nalgebra::{DMatrix, DVector, Dyn, Matrix2, Matrix2x4, Matrix4, OMatrix, SMatrix, U0, U2, U4, Vector2, Vector4};
+use nalgebra::{Matrix2, Matrix2x4, Matrix4, SMatrix, U0, U2, U4, Vector2, Vector4};
 
 /// The nearly-constant-velocity process: white-noise acceleration, discretized exactly.
 ///
@@ -207,68 +207,6 @@ impl LinearizeProcess<Vector4<f64>> for ConstantVelocity {
 }
 // --8<-- [end:constant_velocity]
 
-// The same model on a heap-allocated state. Implementing the traits a second time, for
-// `DVector<f64>`, is all it takes: the state is the traits' type parameter, so one model struct
-// can serve both. This is the "Dynamic" tab on the tracking page.
-// --8<-- [start:constant_velocity_dynamic]
-impl ProcessModel<DVector<f64>> for ConstantVelocity {
-    type Input = f64;
-}
-
-impl GaussianProcess<DVector<f64>> for ConstantVelocity {
-    /// $f(x, \Delta t) = F(\Delta t)\, x$. A `DVector` has no named components, so the
-    /// dynamic model is written as the matrix product.
-    fn transition(&self, state: &DVector<f64>, time_step: &f64) -> DVector<f64> {
-        // The compiler cannot check the length, so the model does. A NaN result makes the
-        // filter report `FilterError::NonFinite`.
-        if state.len() != 4 {
-            return DVector::from_element(state.len(), f64::NAN);
-        }
-        dynamic_transition_matrix(*time_step) * state
-    }
-
-    /// $Q(\Delta t)$, as a 4-by-4 `DMatrix`.
-    fn process_noise(&self, _state: &DVector<f64>, time_step: &f64) -> DMatrix<f64> {
-        let position = time_step.powi(3) / 3.0 * self.acceleration_density;
-        let cross = time_step.powi(2) / 2.0 * self.acceleration_density;
-        let velocity = time_step * self.acceleration_density;
-        #[rustfmt::skip]
-        let entries = [
-            position, 0.0,      cross,    0.0,
-            0.0,      position, 0.0,      cross,
-            cross,    0.0,      velocity, 0.0,
-            0.0,      cross,    0.0,      velocity,
-        ];
-        DMatrix::from_row_slice(4, 4, &entries)
-    }
-}
-
-impl LinearizeProcess<DVector<f64>> for ConstantVelocity {
-    /// $F(\Delta t)$, as a 4-by-4 `DMatrix`.
-    fn transition_jacobian(&self, state: &DVector<f64>, time_step: &f64) -> Result<DMatrix<f64>, FilterError> {
-        if state.len() != 4 {
-            return Err(FilterError::DimensionMismatch {
-                expected: 4,
-                found: state.len(),
-            });
-        }
-        Ok(dynamic_transition_matrix(*time_step))
-    }
-}
-
-/// $F(\Delta t) = \begin{bmatrix} I_2 & \Delta t\, I_2 \\ 0 & I_2 \end{bmatrix}$ as a `DMatrix`.
-fn dynamic_transition_matrix(time_step: f64) -> DMatrix<f64> {
-    #[rustfmt::skip]
-    let entries = [
-        1.0, 0.0, time_step, 0.0,
-        0.0, 1.0, 0.0,       time_step,
-        0.0, 0.0, 1.0,       0.0,
-        0.0, 0.0, 0.0,       1.0,
-    ];
-    DMatrix::from_row_slice(4, 4, &entries)
-}
-// --8<-- [end:constant_velocity_dynamic]
-
 /// A Cartesian position sensor: $z = H x + v$, linear and Gaussian, so the KF on it is exact.
 ///
 /// ```math
@@ -346,10 +284,6 @@ pub struct RangeBearing {
 impl Manifold for RangeBearing {
     type Scalar = f64;
     type Dim = U2;
-
-    fn tangent_dim(&self) -> usize {
-        2
-    }
 
     /// $(r, b) \boxplus \delta = (r + \delta_r,\ b \boxplus \delta_b)$.
     fn boxplus(&self, delta: &Vector2<f64>) -> Self {
@@ -465,65 +399,6 @@ impl LinearizeMeasurement<Vector4<f64>> for Radar {
     }
 }
 // --8<-- [end:radar]
-
-// The radar on a heap-allocated state. The measurement stays a fixed-size `RangeBearing`: fixed
-// and dynamic sizes mix, and $H$ is then 2 rows by a run-time number of columns.
-// --8<-- [start:radar_dynamic]
-impl Radar {
-    /// The target's position relative to the radar, $\Delta = p - s$, or `None` if the state
-    /// does not have four entries.
-    fn dynamic_offset(&self, state: &DVector<f64>) -> Option<Vector2<f64>> {
-        let &[position_x, position_y, _, _] = state.as_slice() else {
-            return None;
-        };
-        Some(Vector2::new(position_x, position_y) - self.position)
-    }
-}
-
-impl MeasurementModel<DVector<f64>> for Radar {
-    type Z = RangeBearing;
-}
-
-impl GaussianMeasurement<DVector<f64>> for Radar {
-    /// $h(x) = (\lVert \Delta \rVert,\ \operatorname{atan2}(\Delta_y, \Delta_x))$.
-    fn observe(&self, state: &DVector<f64>) -> RangeBearing {
-        // A state of the wrong length gives a NaN reading, which the filter reports as an error.
-        let offset = self
-            .dynamic_offset(state)
-            .unwrap_or_else(|| Vector2::from_element(f64::NAN));
-        RangeBearing {
-            range: offset.norm(),
-            bearing: So2::from_radians(offset.y.atan2(offset.x)),
-        }
-    }
-
-    /// $R = \operatorname{diag}(\sigma_r^2, \sigma_b^2)$: fixed-size, like the measurement.
-    fn measurement_noise(&self, _state: &DVector<f64>) -> Matrix2<f64> {
-        Matrix2::new(self.range_deviation.powi(2), 0.0, 0.0, self.bearing_deviation.powi(2))
-    }
-}
-
-impl LinearizeMeasurement<DVector<f64>> for Radar {
-    /// The analytic $H$, 2 rows by `state.len()` columns.
-    fn observation_jacobian(&self, state: &DVector<f64>) -> Result<OMatrix<f64, U2, Dyn>, FilterError> {
-        let offset = self.dynamic_offset(state).ok_or(FilterError::DimensionMismatch {
-            expected: 4,
-            found: state.len(),
-        })?;
-        let range_squared = offset.norm_squared();
-        let range = range_squared.sqrt();
-        if !(range > 0.0 && range.is_finite()) {
-            return Err(FilterError::NonFinite);
-        }
-        #[rustfmt::skip]
-        let entries = [
-            offset.x / range,          offset.y / range,         0.0, 0.0,
-            -offset.y / range_squared, offset.x / range_squared, 0.0, 0.0,
-        ];
-        Ok(OMatrix::<f64, U2, Dyn>::from_row_slice(&entries))
-    }
-}
-// --8<-- [end:radar_dynamic]
 
 #[cfg(test)]
 mod tests {

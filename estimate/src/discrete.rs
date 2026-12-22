@@ -21,7 +21,7 @@
 //!   each target cell. The default is every cell (dense); a grid model that only moves to nearby
 //!   cells returns a stencil and the cost drops from $O(n^2)$ to $O(n \cdot \text{stencil})$.
 //! - **Storage** is any `AsRef<[T]> + AsMut<[T]> + Clone`: a fixed-size array
-//!   ([`HistogramArray`]) with no allocator, or a `Vec` ([`HistogramVec`]) with `alloc`.
+//!   ([`HistogramArray`]) with no allocator, or, on a desktop, the caller's own `Vec`.
 //!
 //! # Examples
 //!
@@ -67,7 +67,7 @@
 use core::marker::PhantomData;
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, Dim, OMatrix, RealField};
+use nalgebra::{DefaultAllocator, DimName, OMatrix, RealField};
 
 use crate::FilterError;
 use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
@@ -84,19 +84,6 @@ use crate::model::{Likelihood, ProcessModel, TransitionDensity};
 /// assert_eq!(uniform.len(), 4);
 /// ```
 pub type HistogramArray<T, const N: usize> = [T; N];
-
-/// Heap histogram storage, sized at run time (needs the `alloc` feature).
-///
-/// # Examples
-///
-/// ```
-/// use estimate::discrete::HistogramVec;
-///
-/// let uniform: HistogramVec<f64> = vec![0.0; 100];
-/// assert_eq!(uniform.len(), 100);
-/// ```
-#[cfg(feature = "alloc")]
-pub type HistogramVec<T> = alloc::vec::Vec<T>;
 
 /// The cells a transition can come from: the support of $p(j \mid \cdot, u)$, cell by cell.
 ///
@@ -184,14 +171,14 @@ pub trait Neighbourhood: ProcessModel<usize> {
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransitionMatrix<T: RealField, N: Dim>
+pub struct TransitionMatrix<T: RealField, N: DimName>
 where
     DefaultAllocator: Allocator<N, N>,
 {
     log_probabilities: OMatrix<T, N, N>,
 }
 
-impl<T: RealField, N: Dim> TransitionMatrix<T, N>
+impl<T: RealField, N: DimName> TransitionMatrix<T, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -207,9 +194,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NonFinite`] for a negative, NaN or infinite entry,
-    /// [`FilterError::Degenerate`] for a column that sums to zero (a cell with nowhere to go), and
-    /// [`FilterError::DimensionMismatch`] for a `Dyn` matrix that is not square.
+    /// [`FilterError::NonFinite`] for a negative, NaN or infinite entry, and
+    /// [`FilterError::Degenerate`] for a column that sums to zero (a cell with nowhere to go).
     ///
     /// # Examples
     ///
@@ -223,13 +209,6 @@ where
     /// assert_eq!(TransitionMatrix::new(Matrix2::new(1.0, -1.0, 0.0, 2.0)), Err(FilterError::NonFinite));
     /// ```
     pub fn new(probabilities: OMatrix<T, N, N>) -> Result<Self, FilterError> {
-        let cell_count = probabilities.nrows();
-        if probabilities.ncols() != cell_count {
-            return Err(FilterError::DimensionMismatch {
-                expected: cell_count,
-                found: probabilities.ncols(),
-            });
-        }
         if !probabilities
             .iter()
             .all(|probability| probability.is_finite() && *probability >= T::zero())
@@ -268,14 +247,14 @@ where
     }
 }
 
-impl<T: RealField, N: Dim> ProcessModel<usize> for TransitionMatrix<T, N>
+impl<T: RealField, N: DimName> ProcessModel<usize> for TransitionMatrix<T, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
     type Input = ();
 }
 
-impl<T: RealField, N: Dim> TransitionDensity<usize> for TransitionMatrix<T, N>
+impl<T: RealField, N: DimName> TransitionDensity<usize> for TransitionMatrix<T, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -293,7 +272,7 @@ where
     }
 }
 
-impl<T: RealField, N: Dim> Neighbourhood for TransitionMatrix<T, N> where DefaultAllocator: Allocator<N, N> {}
+impl<T: RealField, N: DimName> Neighbourhood for TransitionMatrix<T, N> where DefaultAllocator: Allocator<N, N> {}
 
 /// What a histogram filter update reports: $\log p(z_k \mid z_{1:k-1})$.
 ///
@@ -342,7 +321,7 @@ impl<T: RealField> UpdateReport for HistogramReport<T> {
 
 /// The histogram / grid filter: an exact Bayes filter over a finite set of cells.
 ///
-/// `T` is the scalar type and `S` holds $\log p(j)$ for every cell: [`HistogramArray`], [`HistogramVec`], or any
+/// `T` is the scalar type and `S` holds $\log p(j)$ for every cell: [`HistogramArray`], `Vec<T>`, or any
 /// `AsRef<[T]> + AsMut<[T]> + Clone`. It implements [`Predict<P>`](Predict) for every
 /// `P: TransitionDensity<usize> + Neighbourhood` and [`Update<H>`](Update) for every
 /// `H: Likelihood<usize>`. The belief is the log-probability vector, normalized after every step.

@@ -50,10 +50,10 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use estimate::ensemble::{Analysis, EnsembleKalmanFilter, EnsembleVec};
+use estimate::ensemble::{Analysis, EnsembleKalmanFilter};
 use estimate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use estimate::model::GaussianMeasurement;
-use estimate::particle::{Particle, ParticleFilter, ParticleVec};
+use estimate::particle::{Particle, ParticleFilter};
 use estimate_examples::epidemic::{
     CaseCounts, Day, ExpectedCases, Outbreak, Parameters, Positive, Scenario, SeirChain, SeirFlow, log_space_belief,
     positive_compartments, reproduction_interval, weighted_quantiles,
@@ -369,9 +369,9 @@ impl Row {
 }
 
 /// An ensemble Kalman filter on the positive reals: its members in a `Vec`, and a seeded generator.
-type Ensemble = EnsembleKalmanFilter<Positive<5>, EnsembleVec<Positive<5>>, StdRng>;
+type Ensemble = EnsembleKalmanFilter<Positive<5>, Vec<Positive<5>>, StdRng>;
 /// The particle filter of `epidemic`, on the chain-binomial state $(S, E, I, R, \beta, C)$.
-type Particles = ParticleFilter<Vector6<f64>, ParticleVec<Vector6<f64>>, StdRng>;
+type Particles<R = StdRng> = ParticleFilter<Vector6<f64>, Vec<Particle<Vector6<f64>, f64>>, R>;
 /// Per member or particle, its expected reported cases on each forecast day, and its weight.
 type Trajectories = Vec<(Vec<f64>, f64)>;
 
@@ -420,7 +420,7 @@ impl Filters {
         let draws = (0..MEMBERS)
             .map(|_| scenario.draw_initial(parameters, rng))
             .collect::<Result<Vec<_>, _>>()?;
-        let members: EnsembleVec<Positive<5>> = draws.iter().map(positive_compartments).collect::<Result<_, _>>()?;
+        let members: Vec<Positive<5>> = draws.iter().map(positive_compartments).collect::<Result<_, _>>()?;
         // The two ensemble filters differ only in the analysis, the way `update` moves the members.
         let enkf = EnsembleKalmanFilter::new(members.clone(), StdRng::from_rng(rng))?
             .with_analysis(Analysis::PerturbedObservations)
@@ -429,7 +429,7 @@ impl Filters {
             .with_analysis(Analysis::Adjustment)
             .with_inflation(INFLATION)?;
         // --8<-- [end:ensembles]
-        let particles: ParticleVec<Vector6<f64>> = draws.iter().copied().map(Particle::new).collect();
+        let particles: Vec<Particle<Vector6<f64>, f64>> = draws.iter().copied().map(Particle::new).collect();
         let particle = ParticleFilter::new(particles, StdRng::from_rng(rng))?;
         Ok(Self { enkf, eakf, particle })
     }
@@ -635,9 +635,7 @@ fn equally_weighted(trajectories: Vec<Vec<f64>>) -> Trajectories {
 }
 
 /// The particle filter's states and normalized weights.
-fn weighted_particles<R: rand::Rng>(
-    filter: &ParticleFilter<Vector6<f64>, ParticleVec<Vector6<f64>>, R>,
-) -> Vec<(Vector6<f64>, f64)> {
+fn weighted_particles<R: rand::Rng>(filter: &Particles<R>) -> Vec<(Vector6<f64>, f64)> {
     filter
         .belief()
         .iter()

@@ -7,8 +7,8 @@ This page records the decisions that shape the code.
 1. **Jacobians:** central finite differences of F = ∂[f(x ⊞ δ, u) ⊟ f(x, u)]/∂δ by default, as a
    default trait method; override with analytic Jacobians.
 2. **Manifold dimension:** associated types (`type Scalar`, `type Dim`), not trait parameters.
-   Keeps filter signatures to `Ekf<X>` instead of `Ekf<T, D, X>`. `Dim` may be `Const<N>` or `Dyn`;
-   a `tangent_dim(&self)` method supplies the runtime size for `Dyn`.
+   Keeps filter signatures to `Ekf<X>` instead of `Ekf<T, D, X>`. `Dim: DimName` is
+   `Const<N>`; `Dyn` was allowed through v0.3 (see 30).
 3. **Time / delayed fusion:** the filter math stays discrete-time; time enters via the model's
    `Input`. Delayed and out-of-sequence measurements are handled in `fusion` as wrappers over
    any filter. Rollback (snapshot history + re-predict) first; delayed-horizon (EKF2-style) as an
@@ -24,8 +24,8 @@ This page records the decisions that shape the code.
    callers who need it gate themselves using the `UpdateReport`. New variants (UKF mean not
    converging, measurement older than the rollback horizon) land with the issue that returns them.
 8. **`Manifold` signature:** `boxplus(&self, δ) -> Self` and `boxminus(&self, base) -> Tangent<Self>`,
-   with `y.boxminus(&x)` reading y ⊟ x. Both are infallible: tangent vectors always have
-   `tangent_dim()` rows, and callers (filters) uphold that. `Tangent<X>` aliases
+   with `y.boxminus(&x)` reading y ⊟ x. Both are infallible: a tangent vector's
+   dimension is in its type. `Tangent<X>` aliases
    `OVector<X::Scalar, X::Dim>`. The trait carries `where DefaultAllocator: Allocator<Self::Dim>`;
    Rust does not imply that bound, so generic code restates it — one more reason users see
    `Ekf<X>` aliases rather than raw bounds. The trait requires `Clone`.
@@ -42,8 +42,7 @@ This page records the decisions that shape the code.
     (v0.2) the trait also has `from_dense`, `square_root` ($L L^\top = P$) and
     `update_from_gain` ($P \leftarrow P - K S K^\top$), and `Gain::from_cross_covariance`
     builds $K = P_{xz} S^{-1}$ by Cholesky solve.
-    `Dyn` shapes are checked and returned as `DimensionMismatch`, since the
-    `arithmetic_side_effects` allowlist (clippy.toml) no longer catches them.
+    Shapes are compile-time, so nothing checks them at run time.
 
 11. **Model traits:** `ProcessModel<X> { Input }` and `MeasurementModel<X> { Z }` put no bound on
     `X` (histogram states are not manifolds). `GaussianProcess<X: Manifold>` gives
@@ -52,8 +51,7 @@ This page records the decisions that shape the code.
     the innovation is $z \boxminus h(x)$. These are infallible (plain math; filters check outputs
     for non-finite values). `LinearizeProcess::transition_jacobian` ($F$) and
     `LinearizeMeasurement::observation_jacobian` ($H$) return `Result` and default to central
-    differences with an absolute step $\varepsilon^{1/3}$; the dimensions come from
-    $x \boxminus x$, so `Dyn` needs no size conversion. Names describe the quantity, not the
+    differences with an absolute step $\varepsilon^{1/3}$. Names describe the quantity, not the
     symbol (James, 2026-12-08); docs give the symbol alongside.
 
 12. **Filter traits:** `Predict<P: ProcessModel<Self::State>>` and
@@ -75,7 +73,7 @@ This page records the decisions that shape the code.
       unchanged-on-`Err` contract so a failed replay can restore the pre-replay filter.
 
 13. **One Kalman filter:** `gaussian::KalmanFilter<X, C>` is the KF, EKF and ESKF. `Kf<X>` and
-    `Ekf<X>` are aliases of it with `C = Dense`, and `EkfDyn = Ekf<DVector<f64>>` (alloc). There is
+    `Ekf<X>` are aliases of it with `C = Dense`. There is
     no linear-only code path: `model::LinearProcess` / `LinearMeasurement` implement the
     linearization traits with their exact matrices. The covariance reset $P \leftarrow G P G^\top$
     is opt-in (`with_covariance_reset`), off by default. $G$ comes from the provided
@@ -101,9 +99,7 @@ This page records the decisions that shape the code.
     bias), the per-step NEES swings even when the filter is right on average; those examples
     check that the mean NEES is inside its bounds instead, after the filter has converged from
     its prior if that takes time (attitude, battery). The examples need `std`
-    (`estimate-examples`' default feature), so the `no_std` clippy jobs pass
-    `--exclude estimate-examples`; otherwise Cargo's feature unification turns `std` back on for
-    the whole workspace.
+    (`estimate-examples`' default feature).
 17. **Docs hosting:** the user guide deploys to GitHub Pages from `.github/workflows/docs.yml` on
     every push to `main` (Pages source: GitHub Actions). The API reference is docs.rs once the
     crate is published. `estimate.rs` (decision 7) can be pointed at Pages later as a custom
@@ -138,8 +134,8 @@ This page records the decisions that shape the code.
     `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
     blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
 21. **Particle filter:** `particle::ParticleFilter<X, S, R>`. Storage `S` is any
-    `AsRef<[Particle<X, T>]> + AsMut<…> + Clone` (`ParticleArray<X, N>` without alloc,
-    `ParticleVec<X>` with it); a `Particle` is a public `(state, log_weight)` pair, reusable by the
+    `AsRef<[Particle<X, T>]> + AsMut<…> + Clone` (`ParticleArray<X, N>`, or the
+    caller's own `Vec<Particle<X, T>>`); a `Particle` is a public `(state, log_weight)` pair, reusable by the
     EnKF and RBPF. The filter **owns** its RNG `R: rand_core::Rng`, since `Predict`/`Update` take
     none; on `Err` the particles are unchanged but the RNG has advanced. Log weights stay
     normalized (log-sum-exp). Resampling is a `#[non_exhaustive]` enum, all $O(N)$ (multinomial
@@ -177,7 +173,7 @@ This page records the decisions that shape the code.
     `None` under an improper prior, where `log_marginal_likelihood()` returns $0$.
 25. **Rollback:** `fusion::Rollback<F, M, Time, const N: usize>` wraps any `F: Clone` with a
     ring of `N` entries `(time, step)`, where a predict also holds the filter before it, so it
-    builds without `alloc`. Updates hold no snapshot: an update shares its time with the step
+    never allocates. Updates hold no snapshot: an update shares its time with the step
     before it (or, as the oldest entry, with the horizon), so a late measurement always restarts
     at a predict.
     **Time** is a user type `Time: PartialOrd + Copy`. A late measurement must be stamped with a
@@ -193,11 +189,11 @@ This page records the decisions that shape the code.
     one restore and one replay from the oldest, applying each as the replay passes its time
     (equal times in the order given), and ends exactly where `update` one at a time in that
     order would. It is atomic, checks every stamp before fusing any, and takes a slice
-    (`Measurement: Clone`) because ordering and storing need two passes and there is no `alloc`.
+    (`Measurement: Clone`) because ordering and storing need two passes and the core never allocates.
 26. **Delayed horizon:** `fusion::DelayedHorizon<F, M, Time, const D: usize, const K: usize>`
     runs `F` (an `Estimate` with a `Manifold` state) `D` steps behind: a `D`-slot ring of
     `(time, input, output state)` and `K` unordered measurement slots (arrival-ordered), no
-    snapshots and no `alloc`. The output predictor needs the narrow capability
+    snapshots and no allocation. The output predictor needs the narrow capability
     `fusion::PropagateEstimate<F>: Models<F>`, $f(\hat x, u)$ on a point estimate. Whenever the
     delayed filter changes, $e = \hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d)$
     and every stored output state (and the present one) moves by $\boxplus\, \tau e$,
@@ -207,7 +203,7 @@ This page records the decisions that shape the code.
     `Ring<E, N>`.
 27. **EnKF:** `ensemble::EnsembleKalmanFilter<X, S, R>` in its own `ensemble` module. Members
     are `S: AsRef<[X]> + AsMut<[X]> + Clone` (the particle filter's storage axis without
-    weights: `EnsembleArray`, `EnsembleVec`); the filter owns its RNG. `Predict` needs only
+    weights: `EnsembleArray`, or the caller's own `Vec<X>`); the filter owns its RNG. `Predict` needs only
     `SampleProcess`, `Update` only `GaussianMeasurement`, and the report is `GaussianReport`
     from $\mathcal{N}(\bar z, S)$. `#[non_exhaustive] enum Analysis { PerturbedObservations,
     Adjustment }` shares predict and storage; the EAKF is serial after whitening by
@@ -239,6 +235,20 @@ This page records the decisions that shape the code.
     image in Renode, since QEMU's STM32 boards have no I2C sensor to talk to. Three models in
     `renode/board.cs` are ours: the INA226, which Renode lacks, and the I2C controller and TIM2,
     whose Renode versions fail polled reads and lose simultaneous compare events (1.17.1).
+30. **No `Dyn`, no Cargo features (#102):** the core is unconditionally `#![no_std]`, and every
+    dimension is a `DimName`, which nalgebra's `Dyn` does not implement, so a run-time size is
+    rejected by the compiler rather than by a check. Chosen by James, 2026-12-21. `Dyn` was meant
+    for heap-backed research filters, but no example needed it: Lorenz-96 used it only for a
+    `--dimension` flag. It cost a shape check in every filter step, the `std` and `alloc` features
+    and their CI matrix, and a second version of the code in the user guide. `libm` is always on,
+    since `RealField` needs float math from somewhere; if another crate turns nalgebra's `std` on,
+    the platform's is used. Gone with it: `Manifold::tangent_dim` (use `X::Dim::DIM`), `EkfDyn`, and
+    the `ParticleVec`, `EnsembleVec` and `HistogramVec` aliases. Storage stays generic, so a
+    caller's `Vec` still works: collection sizes are not dimensions.
+    `FilterError::DimensionMismatch` remains for those run-time sizes and cell indices. A model for
+    several dimensions is generic over `N` (`estimate_examples::lorenz96`). The cost is
+    in large states: nalgebra uses its blocked matrix product only for `Dyn` sizes, and an
+    $n \times n$ matrix now needs stack. Python bindings will have to compile a set of dimensions.
 
 ## Constraints
 

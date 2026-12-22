@@ -1,7 +1,7 @@
 //! Lorenz-96 with an ensemble Kalman filter of $N = 20$ members, fewer than the $n = 40$ variables.
 //!
 //! The perfect-model twin experiment of the `lorenz96` example (every other variable observed with
-//! $\sigma_o = 1$ every $\Delta t = 0.05$, `Dyn` dimensions), assimilated by the EnKF from
+//! $\sigma_o = 1$ every $\Delta t = 0.05$), assimilated by the EnKF from
 //! `estimate::ensemble` with multiplicative inflation $\lambda$ after every forecast. The same
 //! data go to the EnKF without inflation, which diverges, and to the EKF and UKF baselines of the
 //! `lorenz96` example. See `docs/examples/lorenz96.md`.
@@ -19,14 +19,11 @@
 //! | `TangentLinear` | the same, with an analytic $F$ | `ProcessModel`, `GaussianProcess`, `LinearizeProcess` | EKF: `predict` |
 //! | `EveryOther` | $z = H x + v$, every other variable | `MeasurementModel`, `GaussianMeasurement`, `LinearizeMeasurement` | every filter: `update` |
 //!
-//! # Dynamic dimensions
+//! # Dimensions
 //!
-//! Like `lorenz96`, this example sizes its state at run time (`--dimension N`), so the state is a
-//! `DVector<f64>` and every matrix a `DMatrix<f64>`. They are heap-allocated and need the
-//! library's `alloc` feature, which the default `std` feature turns on. Every example outside the
-//! Lorenz-96 pair uses fixed dimensions (`Vector4<f64>`, `Const<N>`), which live on the stack and
-//! work without an allocator. With `Dyn` sizes a wrongly sized vector or matrix is a
-//! `FilterError::DimensionMismatch` at run time, not a compile error.
+//! Like `lorenz96`, every dimension is part of a type: `DIMENSION` = 40 and `OBSERVED` = 20 for the
+//! experiments, and `N` and `M` type parameters in the cost sweep. The ensemble size is not: it is
+//! the length of the storage, here a `Vec` of members, so `--sweep` can vary it at run time.
 //!
 //! # How this file is laid out
 //!
@@ -61,19 +58,21 @@ use std::time::{Duration, Instant};
 
 use estimate::FilterError;
 use estimate::covariance::{Covariance, Dense};
-use estimate::ensemble::{Analysis, EnsembleKalmanFilter, EnsembleVec};
+use estimate::ensemble::{Analysis, EnsembleKalmanFilter};
 use estimate::filter::{Estimate, Filter, Predict, Update};
 use estimate::gaussian::{Ekf, Gaussian, GaussianReport, Ukf};
 use estimate::model::ProcessModel;
 use estimate_examples::figure::{Color, Figure};
 use estimate_examples::lorenz96::{Climatology, EveryOther, Lorenz96, Sampled, Skill, TangentLinear};
 use estimate_examples::{Csv, MonteCarlo, Options, Simulator, Summary};
-use nalgebra::{DMatrix, DVector, Dyn};
+use nalgebra::{Const, SMatrix, SVector};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
-/// The state dimension $n$ unless `--dimension` says otherwise.
-const DEFAULT_DIMENSION: usize = 40;
+/// The state dimension $n$. The cost sweep of `--scaling` also runs others.
+const DIMENSION: usize = 40;
+/// The measurement dimension $m = n / 2$: every other variable is observed.
+const OBSERVED: usize = 20;
 /// The observation noise $\sigma_o$.
 const OBSERVATION_DEVIATION: f64 = 1.0;
 /// The ensembles of the default run, $(N, \lambda)$: $N = 20$ tuned and without inflation, and
@@ -100,19 +99,26 @@ const DIVERGENCE_FACTOR: f64 = 2.0;
 const SWEEP_MEMBERS: [usize; 5] = [15, 20, 25, 30, 40];
 /// The inflations of the sweep.
 const SWEEP_INFLATIONS: [f64; 6] = [1.0, 1.02, 1.05, 1.08, 1.1, 1.15];
-/// The dimensions of the cost sweep.
-const SCALING_DIMENSIONS: [usize; 4] = [20, 40, 80, 160];
+/// The stack of the thread the cost sweep runs in. An $n \times n$ matrix is an array on the stack,
+/// 200 KB at $n = 160$, and a filter's step holds dozens of them at once.
+const SCALING_STACK_BYTES: usize = 256 << 20;
 /// Cycles timed per filter and dimension in the cost sweep, after `SCALING_WARM_UP`.
 const SCALING_CYCLES: u32 = 50;
 /// Cycles run before timing starts in the cost sweep.
 const SCALING_WARM_UP: u32 = 10;
 
 /// The EnKF here: members in a `Vec`, a seeded generator.
-type Enkf = EnsembleKalmanFilter<DVector<f64>, EnsembleVec<DVector<f64>>, StdRng>;
+type Enkf<const N: usize> = EnsembleKalmanFilter<SVector<f64, N>, Vec<SVector<f64, N>>, StdRng>;
+/// The state of the experiments.
+type State = SVector<f64, DIMENSION>;
+/// The covariance of the experiments' states.
+type StateCovariance = SMatrix<f64, DIMENSION, DIMENSION>;
+/// The measurement of the experiments.
+type Measurement = SVector<f64, OBSERVED>;
 /// The belief the Gaussian baselines hold.
-type Belief = Gaussian<DVector<f64>, Dense<f64, Dyn>>;
+type Belief = Gaussian<State, Dense<f64, Const<DIMENSION>>>;
 /// The measurement model.
-type Sensor = EveryOther;
+type Sensor = EveryOther<OBSERVED>;
 
 /// The Gaussian baselines, printed after the ensembles.
 const BASELINE_NAMES: [&str; 2] = ["EKF (TLM)", "UKF"];
@@ -126,11 +132,9 @@ type SweepRow = (usize, Vec<f64>);
 struct Arguments {
     /// `--seed`, `--runs`, `--steps` and `--figure`.
     options: Options,
-    /// `--dimension N`: the state dimension $n$.
-    dimension: usize,
     /// `--sweep`: also run the $N \times \lambda$ grid.
     sweep: bool,
-    /// `--scaling`: also time a cycle for each of `SCALING_DIMENSIONS`.
+    /// `--scaling`: also time a cycle for $n = 20, 40, 80, 160$.
     scaling: bool,
 }
 
@@ -138,23 +142,13 @@ impl Arguments {
     /// Splits this example's flags from the harness's, then parses the harness's.
     fn from_env(defaults: Options) -> Result<Self, Box<dyn Error>> {
         let mut harness = Vec::new();
-        let (mut dimension, mut sweep, mut scaling) = (DEFAULT_DIMENSION, false, false);
-        let mut arguments = std::env::args().skip(1);
-        while let Some(argument) = arguments.next() {
+        let (mut sweep, mut scaling) = (false, false);
+        for argument in std::env::args().skip(1) {
             match argument.as_str() {
                 "--sweep" => sweep = true,
                 "--scaling" => scaling = true,
-                "--dimension" => {
-                    let value = arguments.next().ok_or("--dimension needs a value")?;
-                    dimension = value
-                        .parse()
-                        .map_err(|_| format!("--dimension {value}: not a number"))?;
-                }
                 _ => harness.push(argument),
             }
-        }
-        if dimension < 4 {
-            return Err("--dimension must be at least 4, the width of the Lorenz-96 stencil".into());
         }
         let mut options = Options::parse_from(harness, defaults)?;
         if let Ok(seed) = std::env::var("ESTIMATE_SEED") {
@@ -162,7 +156,6 @@ impl Arguments {
         }
         Ok(Self {
             options,
-            dimension,
             sweep,
             scaling,
         })
@@ -201,14 +194,14 @@ const fn models() -> Models {
 #[derive(Clone, Debug)]
 struct Run {
     /// The prior mean: $x_0$ plus $\mathcal{N}(0, I)$.
-    prior_mean: DVector<f64>,
+    prior_mean: State,
     /// $x_k$ and $z_k$ for $k = 1, \dots, K$.
-    cycles: Vec<(DVector<f64>, DVector<f64>)>,
+    cycles: Vec<(State, Measurement)>,
 }
 
 /// Simulates `runs` runs of the perfect-model twin experiment.
 fn simulate(
-    climatology: &Climatology,
+    climatology: &Climatology<DIMENSION>,
     sensor: Sensor,
     runs: u32,
     steps: u32,
@@ -217,13 +210,13 @@ fn simulate(
     let truth_model = Lorenz96::standard(0.0);
     let mut simulated = Vec::new();
     for start in climatology.starts.iter().take(usize::try_from(runs)?) {
-        let prior_mean = start + DVector::from_fn(start.len(), |_, _| simulator.standard_normal());
-        let mut truth = start.clone();
+        let prior_mean = start + State::from_fn(|_, _| simulator.standard_normal());
+        let mut truth = *start;
         let mut cycles = Vec::new();
         for _ in 0..steps {
             truth = truth_model.flow(&truth);
             let measurement = simulator.measure(&sensor, &truth)?;
-            cycles.push((truth.clone(), measurement));
+            cycles.push((truth, measurement));
         }
         simulated.push(Run { prior_mean, cycles });
     }
@@ -232,12 +225,12 @@ fn simulate(
 
 // --8<-- [start:ensemble]
 /// $N$ members drawn from the prior $\mathcal{N}(\hat x_0, P_0)$.
-fn draw_members(
-    prior_mean: &DVector<f64>,
-    prior_covariance: &DMatrix<f64>,
+fn draw_members<const N: usize>(
+    prior_mean: &SVector<f64, N>,
+    prior_covariance: &SMatrix<f64, N, N>,
     count: usize,
     simulator: &mut Simulator,
-) -> Result<EnsembleVec<DVector<f64>>, FilterError> {
+) -> Result<Vec<SVector<f64, N>>, FilterError> {
     (0..count)
         .map(|_| Ok(prior_mean + simulator.tangent_noise(prior_mean, prior_covariance)?))
         .collect()
@@ -247,7 +240,7 @@ fn draw_members(
 ///
 /// The analysis is the deterministic ensemble adjustment Kalman filter (EAKF), which has less
 /// sampling noise than perturbed observations at small $N$.
-fn ensemble(members: EnsembleVec<DVector<f64>>, inflation: f64, seed: u64) -> Result<Enkf, FilterError> {
+fn ensemble<const N: usize>(members: Vec<SVector<f64, N>>, inflation: f64, seed: u64) -> Result<Enkf<N>, FilterError> {
     EnsembleKalmanFilter::new(members, StdRng::seed_from_u64(seed))?
         .with_analysis(Analysis::Adjustment)
         .with_inflation(inflation)
@@ -256,7 +249,7 @@ fn ensemble(members: EnsembleVec<DVector<f64>>, inflation: f64, seed: u64) -> Re
 
 /// The trace of the members' sample covariance, $\frac{1}{N-1} \sum_i \lVert x^i - \bar x \rVert^2$,
 /// without forming the $n \times n$ matrix.
-fn ensemble_trace(members: &[DVector<f64>], mean: &DVector<f64>) -> f64 {
+fn ensemble_trace(members: &[State], mean: &State) -> f64 {
     let count = f64::from(u32::try_from(members.len()).unwrap_or(u32::MAX));
     members.iter().map(|member| (member - mean).norm_squared()).sum::<f64>() / (count - 1.0)
 }
@@ -286,7 +279,13 @@ impl Metrics {
     }
 
     /// Records the error, the covariance trace and the innovation.
-    fn record(&mut self, step: usize, error: &DVector<f64>, covariance_trace: f64, report: &GaussianReport<f64, Dyn>) {
+    fn record(
+        &mut self,
+        step: usize,
+        error: &State,
+        covariance_trace: f64,
+        report: &GaussianReport<f64, Const<OBSERVED>>,
+    ) {
         self.harness.record_innovation(step, report);
         self.skill.record(error, covariance_trace);
         if let Some(slot) = self.squared_error_per_step.get_mut(step) {
@@ -296,10 +295,10 @@ impl Metrics {
 
     /// The harness row, with the RMSE column filled in from the skill: the harness's RMSE is
     /// over the whole state vector, $\sqrt{n}$ times the per-variable RMSE.
-    fn summary(&self, name: &str, dimension: usize) -> Summary {
+    fn summary(&self, name: &str) -> Summary {
         let mut summary = self.harness.summary(name);
         if summary.rmse.is_nan() {
-            summary.rmse = self.skill.rmse() * f64::from(u32::try_from(dimension).unwrap_or(u32::MAX)).sqrt();
+            summary.rmse = self.skill.rmse() * f64::from(u32::try_from(DIMENSION).unwrap_or(u32::MAX)).sqrt();
         }
         summary
     }
@@ -307,10 +306,10 @@ impl Metrics {
 
 /// Runs one cycle of an EnKF, timed into its metrics, and records it once burn-in is over.
 fn assimilate_ensemble(
-    filter: &mut Enkf,
+    filter: &mut Enkf<DIMENSION>,
     process: &Sampled,
     sensor: Sensor,
-    (truth, measurement): &(DVector<f64>, DVector<f64>),
+    (truth, measurement): &(State, Measurement),
     scored_step: Option<usize>,
     metrics: &mut Metrics,
 ) -> Result<(), FilterError> {
@@ -325,7 +324,7 @@ fn assimilate_ensemble(
     // --8<-- [end:cycle]
     if let Some(step) = scored_step {
         let mean = filter.estimate()?;
-        metrics.record(step, &(truth - &mean), ensemble_trace(filter.members(), &mean), &report);
+        metrics.record(step, &(truth - mean), ensemble_trace(filter.members(), &mean), &report);
     }
     Ok(())
 }
@@ -336,13 +335,15 @@ fn assimilate_gaussian<P, F>(
     filter: &mut F,
     process: &P,
     sensor: Sensor,
-    (truth, measurement): &(DVector<f64>, DVector<f64>),
+    (truth, measurement): &(State, Measurement),
     scored_step: Option<usize>,
     metrics: &mut Metrics,
 ) -> Result<(), FilterError>
 where
-    P: ProcessModel<DVector<f64>, Input = ()>,
-    F: Filter<State = DVector<f64>, Belief = Belief> + Predict<P> + Update<Sensor, Report = GaussianReport<f64, Dyn>>,
+    P: ProcessModel<State, Input = ()>,
+    F: Filter<State = State, Belief = Belief>
+        + Predict<P>
+        + Update<Sensor, Report = GaussianReport<f64, Const<OBSERVED>>>,
 {
     let report = metrics.harness.time(|| {
         filter.predict(process, &())?;
@@ -363,7 +364,7 @@ where
 /// run, scored after burn-in. A run that fails (a non-finite member) counts as diverged: NaN.
 fn ensemble_rmse(
     runs: &[Run],
-    prior_covariance: &DMatrix<f64>,
+    prior_covariance: &StateCovariance,
     sensor: Sensor,
     members: usize,
     inflation: f64,
@@ -384,7 +385,7 @@ fn ensemble_rmse(
             }
             if step >= burn_in {
                 let mean = filter.estimate()?;
-                skill.record(&(truth - &mean), ensemble_trace(filter.members(), &mean));
+                skill.record(&(truth - mean), ensemble_trace(filter.members(), &mean));
             }
         }
     }
@@ -394,18 +395,18 @@ fn ensemble_rmse(
 /// The filters of one run: the ensembles of `ENSEMBLES`, then the two Gaussian baselines.
 struct Filters {
     /// One EnKF per entry of `ENSEMBLES`.
-    ensembles: Vec<Enkf>,
+    ensembles: Vec<Enkf<DIMENSION>>,
     /// The EKF, run with the tangent-linear Jacobian.
-    ekf: Ekf<DVector<f64>>,
+    ekf: Ekf<State>,
     /// The UKF.
-    ukf: Ukf<DVector<f64>>,
+    ukf: Ukf<State>,
 }
 
 impl Filters {
     /// Starts every filter from the same prior $\mathcal{N}(\hat x_0, P_0)$.
     fn new(
-        prior_mean: &DVector<f64>,
-        prior_covariance: &DMatrix<f64>,
+        prior_mean: &State,
+        prior_covariance: &StateCovariance,
         seed: u64,
         simulator: &mut Simulator,
     ) -> Result<Self, FilterError> {
@@ -415,12 +416,12 @@ impl Filters {
         let draw = draw_members(prior_mean, prior_covariance, largest_ensemble, simulator)?;
         let ensembles = ENSEMBLES
             .iter()
-            .map(|&(members, inflation)| ensemble(draw.iter().take(members).cloned().collect(), inflation, seed))
+            .map(|&(members, inflation)| ensemble(draw.iter().take(members).copied().collect(), inflation, seed))
             .collect::<Result<Vec<_>, _>>()?;
         // The Gaussian baselines hold the prior as a mean and an n × n covariance.
-        let prior = Dense::new(prior_covariance.clone())?;
-        let ekf = Ekf::new(prior_mean.clone(), prior.clone())?;
-        let ukf = Ukf::new(prior_mean.clone(), prior)?;
+        let prior = Dense::new(*prior_covariance)?;
+        let ekf = Ekf::new(*prior_mean, prior.clone())?;
+        let ukf = Ukf::new(*prior_mean, prior)?;
         // --8<-- [end:filters]
         Ok(Self { ensembles, ekf, ukf })
     }
@@ -431,7 +432,7 @@ impl Filters {
     fn cycle(
         &mut self,
         models: &Models,
-        cycle: &(DVector<f64>, DVector<f64>),
+        cycle: &(State, Measurement),
         scored_step: Option<usize>,
         metrics: &mut [Metrics],
     ) -> Result<(), Box<dyn Error>> {
@@ -467,9 +468,9 @@ impl Filters {
     }
 
     /// The CSV row of one cycle: the time, then every filter's per-variable RMSE.
-    fn row(&self, time: f64, truth: &DVector<f64>) -> Result<Vec<f64>, Box<dyn Error>> {
+    fn row(&self, time: f64, truth: &State) -> Result<Vec<f64>, Box<dyn Error>> {
         let count = f64::from(u32::try_from(truth.len())?);
-        let rmse = |estimate: &DVector<f64>| ((truth - estimate).norm_squared() / count).sqrt();
+        let rmse = |estimate: &State| ((truth - estimate).norm_squared() / count).sqrt();
         let mut row = vec![time];
         for filter in &self.ensembles {
             // An ensemble's estimate is the mean of its members.
@@ -488,7 +489,7 @@ fn assimilate(
     runs: &[Run],
     names: &[String],
     models: &Models,
-    prior_covariance: &DMatrix<f64>,
+    prior_covariance: &StateCovariance,
     seed_and_burn_in: (u64, u32),
     simulator: &mut Simulator,
 ) -> Result<Vec<Metrics>, Box<dyn Error>> {
@@ -519,10 +520,10 @@ fn assimilate(
 }
 
 /// Prints the harness table, then the Lorenz-96 skill table, one row per filter.
-fn print_tables(names: &[String], metrics: &[Metrics], dimension: usize) {
+fn print_tables(names: &[String], metrics: &[Metrics]) {
     println!("{}", Summary::HEADER);
     for (name, filter_metrics) in names.iter().zip(metrics) {
-        println!("{}", filter_metrics.summary(name, dimension));
+        println!("{}", filter_metrics.summary(name));
     }
     println!("{SKILL_HEADER}");
     for (name, filter_metrics) in names.iter().zip(metrics) {
@@ -542,21 +543,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         steps: 1100,
         figure: false,
     })?;
-    let Arguments { options, dimension, .. } = arguments;
+    let options = arguments.options;
     let burn_in = options.steps / BURN_IN_DIVISOR;
     let models = models();
     let sensor = models.sensor;
     // The truths and measurements are simulated once, so every filter sees the same data.
     let mut simulator = Simulator::new(options.seed);
-    let climatology = Climatology::new(&Lorenz96::standard(0.0), dimension, options.runs, &mut simulator)?;
+    let climatology = Climatology::new(&Lorenz96::standard(0.0), options.runs, &mut simulator)?;
     let runs = simulate(&climatology, sensor, options.runs, options.steps, &mut simulator)?;
-    // P₀ = I: the prior mean is the truth plus N(0, I), and the filters are told so. The matrix
-    // is sized at run time, from `--dimension`.
-    let prior_covariance = DMatrix::identity(dimension, dimension);
+    // P₀ = I: the prior mean is the truth plus N(0, I), and the filters are told so.
+    let prior_covariance = StateCovariance::identity();
     println!(
-        "Lorenz-96, perfect model, n = {dimension}, {} observed with σ_o = {OBSERVATION_DEVIATION}; {} runs of {} \
+        "Lorenz-96, perfect model, n = {DIMENSION}, {OBSERVED} observed with σ_o = {OBSERVATION_DEVIATION}; {} runs of {} \
          cycles, the first {burn_in} not scored; climatological spread {:.2}",
-        dimension.div_ceil(2),
         options.runs,
         options.steps,
         climatology.covariance.diagonal().mean().sqrt(),
@@ -576,7 +575,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (options.seed, burn_in),
         &mut simulator,
     )?;
-    print_tables(&names, &metrics, dimension);
+    print_tables(&names, &metrics);
 
     let sweep = if arguments.sweep {
         Some(sweep(&runs, &prior_covariance, sensor, burn_in, options.seed)?)
@@ -584,7 +583,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         None
     };
     let scaling = if arguments.scaling {
-        Some(scaling(options.seed)?)
+        // Box<dyn Error> cannot cross threads, so the message does.
+        let seed = options.seed;
+        let sweep = std::thread::Builder::new()
+            .stack_size(SCALING_STACK_BYTES)
+            .spawn(move || scaling(seed).map_err(|error| error.to_string()))?;
+        Some(sweep.join().map_err(|_| "the cost sweep panicked")??)
     } else {
         None
     };
@@ -593,7 +597,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("figure: {}", path.display());
         }
     }
-    check(&metrics, dimension, options.steps)
+    check(&metrics, options.steps)
 }
 
 /// The header of the skill table.
@@ -617,7 +621,7 @@ fn print_skill(name: &str, skill: &Skill, runtime: Option<Duration>) {
 /// The $N \times \lambda$ sweep: the EAKF's time-averaged RMSE for each pair, on the same runs.
 fn sweep(
     runs: &[Run],
-    prior_covariance: &DMatrix<f64>,
+    prior_covariance: &StateCovariance,
     sensor: Sensor,
     burn_in: u32,
     seed: u64,
@@ -651,14 +655,14 @@ fn sweep(
 /// The time per cycle of one filter at one dimension, in microseconds.
 ///
 /// `cycle` runs one predict and update on the measurement it is given.
-fn time_per_cycle(
-    mut cycle: impl FnMut(&DVector<f64>) -> Result<(), FilterError>,
-    truth: &DVector<f64>,
-    sensor: Sensor,
+fn time_per_cycle<const N: usize, const M: usize>(
+    mut cycle: impl FnMut(&SVector<f64, M>) -> Result<(), FilterError>,
+    truth: &SVector<f64, N>,
+    sensor: EveryOther<M>,
     simulator: &mut Simulator,
 ) -> Result<f64, Box<dyn Error>> {
     let truth_model = Lorenz96::standard(0.0);
-    let mut truth = truth.clone();
+    let mut truth = *truth;
     let mut elapsed = Duration::ZERO;
     for step in 0..SCALING_WARM_UP.saturating_add(SCALING_CYCLES) {
         truth = truth_model.flow(&truth);
@@ -672,85 +676,97 @@ fn time_per_cycle(
     Ok(elapsed.as_secs_f64() * 1e6 / f64::from(SCALING_CYCLES))
 }
 
-/// The cost sweep: microseconds per cycle of each filter for each of `SCALING_DIMENSIONS`.
+/// The cost sweep: microseconds per cycle of each filter for $n = 20, 40, 80, 160$.
 ///
 /// The EnKF is timed with both analyses: the adjustment filter used everywhere else here, and
 /// perturbed observations, whose update costs $O(N n m + m^3)$.
 fn scaling(seed: u64) -> Result<Vec<ScalingRow>, Box<dyn Error>> {
-    let (members, inflation) = SCALING_ENSEMBLE;
+    let (members, _) = SCALING_ENSEMBLE;
     println!("time per cycle (µs) as n grows, perfect model, {SCALING_CYCLES} cycles each; EnKF N = {members}");
     println!("    n  EnKF (EAKF)    EnKF (PO)    EKF (FD)   EKF (TLM)         UKF");
+    // The dimension is a type parameter, so each row is its own instantiation.
+    let rows = vec![
+        scaling_row::<20, 10>(seed)?,
+        scaling_row::<40, 20>(seed)?,
+        scaling_row::<80, 40>(seed)?,
+        scaling_row::<160, 80>(seed)?,
+    ];
+    println!();
+    Ok(rows)
+}
+
+/// One row of the cost sweep: every filter timed at the state dimension `N`.
+fn scaling_row<const N: usize, const M: usize>(seed: u64) -> Result<ScalingRow, Box<dyn Error>> {
+    let (members, inflation) = SCALING_ENSEMBLE;
     let Models {
         ensemble_process,
         baseline_process,
-        sensor,
+        ..
     } = models();
-    let mut rows = Vec::new();
-    for dimension in SCALING_DIMENSIONS {
-        let mut simulator = Simulator::new(seed);
-        let climatology = Climatology::new(&Lorenz96::standard(0.0), dimension, 1, &mut simulator)?;
-        let truth = climatology.starts.first().cloned().ok_or("no initial truth")?;
-        let prior_covariance = DMatrix::identity(dimension, dimension);
-        let prior = Dense::new(prior_covariance.clone())?;
-        let draw = draw_members(&truth, &prior_covariance, members, &mut simulator)?;
-        let mut adjustment = ensemble(draw.clone(), inflation, seed)?;
-        let mut perturbed = ensemble(draw, inflation, seed)?.with_analysis(Analysis::PerturbedObservations);
-        let mut ekf = Ekf::new(truth.clone(), prior.clone())?;
-        let mut ekf_tangent_linear = Ekf::new(truth.clone(), prior.clone())?;
-        let mut ukf = Ukf::new(truth.clone(), prior)?;
-        let times = [
-            time_per_cycle(
-                |measurement| {
-                    adjustment.predict(&ensemble_process, &())?;
-                    adjustment.update(&sensor, measurement).map(drop)
-                },
-                &truth,
-                sensor,
-                &mut simulator,
-            )?,
-            time_per_cycle(
-                |measurement| {
-                    perturbed.predict(&ensemble_process, &())?;
-                    perturbed.update(&sensor, measurement).map(drop)
-                },
-                &truth,
-                sensor,
-                &mut simulator,
-            )?,
-            time_per_cycle(
-                |measurement| {
-                    ekf.predict(&baseline_process, &())?;
-                    ekf.update(&sensor, measurement).map(drop)
-                },
-                &truth,
-                sensor,
-                &mut simulator,
-            )?,
-            time_per_cycle(
-                |measurement| {
-                    ekf_tangent_linear.predict(&TangentLinear(baseline_process), &())?;
-                    ekf_tangent_linear.update(&sensor, measurement).map(drop)
-                },
-                &truth,
-                sensor,
-                &mut simulator,
-            )?,
-            time_per_cycle(
-                |measurement| {
-                    ukf.predict(&baseline_process, &())?;
-                    ukf.update(&sensor, measurement).map(drop)
-                },
-                &truth,
-                sensor,
-                &mut simulator,
-            )?,
-        ];
-        let [eakf, po, fd, tlm, unscented] = times;
-        println!("{dimension:5} {eakf:12.1} {po:12.1} {fd:11.1} {tlm:11.1} {unscented:11.1}");
-        rows.push((dimension, times));
-    }
-    println!();
-    Ok(rows)
+    let sensor = EveryOther::<M> {
+        deviation: OBSERVATION_DEVIATION,
+    };
+    let mut simulator = Simulator::new(seed);
+    let climatology = Climatology::<N>::new(&Lorenz96::standard(0.0), 1, &mut simulator)?;
+    let truth = climatology.starts.first().copied().ok_or("no initial truth")?;
+    let prior_covariance = SMatrix::<f64, N, N>::identity();
+    let prior = Dense::new(prior_covariance)?;
+    let draw = draw_members(&truth, &prior_covariance, members, &mut simulator)?;
+    let mut adjustment = ensemble(draw.clone(), inflation, seed)?;
+    let mut perturbed = ensemble(draw, inflation, seed)?.with_analysis(Analysis::PerturbedObservations);
+    let mut ekf = Ekf::new(truth, prior.clone())?;
+    let mut ekf_tangent_linear = Ekf::new(truth, prior.clone())?;
+    let mut ukf = Ukf::new(truth, prior)?;
+    let times = [
+        time_per_cycle(
+            |measurement| {
+                adjustment.predict(&ensemble_process, &())?;
+                adjustment.update(&sensor, measurement).map(drop)
+            },
+            &truth,
+            sensor,
+            &mut simulator,
+        )?,
+        time_per_cycle(
+            |measurement| {
+                perturbed.predict(&ensemble_process, &())?;
+                perturbed.update(&sensor, measurement).map(drop)
+            },
+            &truth,
+            sensor,
+            &mut simulator,
+        )?,
+        time_per_cycle(
+            |measurement| {
+                ekf.predict(&baseline_process, &())?;
+                ekf.update(&sensor, measurement).map(drop)
+            },
+            &truth,
+            sensor,
+            &mut simulator,
+        )?,
+        time_per_cycle(
+            |measurement| {
+                ekf_tangent_linear.predict(&TangentLinear(baseline_process), &())?;
+                ekf_tangent_linear.update(&sensor, measurement).map(drop)
+            },
+            &truth,
+            sensor,
+            &mut simulator,
+        )?,
+        time_per_cycle(
+            |measurement| {
+                ukf.predict(&baseline_process, &())?;
+                ukf.update(&sensor, measurement).map(drop)
+            },
+            &truth,
+            sensor,
+            &mut simulator,
+        )?,
+    ];
+    let [eakf, po, fd, tlm, unscented] = times;
+    println!("{N:5} {eakf:12.1} {po:12.1} {fd:11.1} {tlm:11.1} {unscented:11.1}");
+    Ok((N, times))
 }
 
 /// The figures: RMSE over time for every filter, the $N \times \lambda$ sweep with `--sweep`, and
@@ -845,7 +861,7 @@ fn figures(
 /// are noisy, so the $N = 25$ RMSE need only be below $\sigma_o$, and the $N = 20$ RMSE without
 /// inflation above the tuned one. The EnKF's NEES cannot be checked: the sample covariance of $N$
 /// members has rank at most $N - 1 < n$, so it has no inverse.
-fn check(metrics: &[Metrics], dimension: usize, steps: u32) -> Result<(), Box<dyn Error>> {
+fn check(metrics: &[Metrics], steps: u32) -> Result<(), Box<dyn Error>> {
     let [tuned, uninflated, larger, ..] = metrics else {
         return Err("one set of metrics per filter".into());
     };
@@ -860,7 +876,7 @@ fn check(metrics: &[Metrics], dimension: usize, steps: u32) -> Result<(), Box<dy
     if rmse.is_nan() || rmse >= rmse_limit * OBSERVATION_DEVIATION {
         return Err(format!("EnKF N = 25: RMSE {rmse:.3} is not below {rmse_limit} σ_o").into());
     }
-    let nis = larger.summary("", dimension).nis;
+    let nis = larger.summary("").nis;
     if long_run && (nis.fraction_inside.is_nan() || nis.fraction_inside < MINIMUM_FRACTION_INSIDE) {
         return Err(format!(
             "EnKF N = 25: NIS inside its bounds on {:.1}% of steps, below {:.0}%",

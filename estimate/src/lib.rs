@@ -2,8 +2,8 @@
 //!
 //! Filters only ever call the model's functions — $f(x)$, $h(x)$ and the noise models — and never
 //! know what problem they are solving. States live on manifolds, so the same filter code handles
-//! vectors, rotations and poses. Every filter is generic over [`nalgebra::Dim`]: `Const<N>` gives
-//! stack-allocated `no_std` filters, `Dyn` gives heap-backed research filters.
+//! vectors, rotations and poses. Every dimension is part of the type (`Const<N>`), so mismatched
+//! shapes do not compile, and the crate is `no_std` and never allocates.
 //!
 //! Layers, each depending only on the ones above it in this list:
 //!
@@ -66,13 +66,11 @@
 //!
 //! The [`gaussian`] module explains why the same [`Kf`](gaussian::Kf) is also the EKF, and
 //! [`manifold`] shows how to give a filter a state that is not a vector.
-// Tests link `std` so they can assert on `to_string()` and friends in every feature
-// combination. The library itself stays `no_std`: the non-test lib target and the bare-metal
-// CI build check that.
-#![cfg_attr(not(any(feature = "std", test)), no_std)]
+#![no_std]
 
-#[cfg(feature = "alloc")]
-extern crate alloc;
+// Tests assert on `to_string()` and collect into `Vec`; the library itself never links `std`.
+#[cfg(test)]
+extern crate std;
 
 pub mod covariance;
 pub mod discrete;

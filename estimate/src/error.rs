@@ -76,7 +76,10 @@ pub enum FilterError {
     Degenerate,
     /// The measurement failed the validation gate and was rejected.
     Gated,
-    /// A `Dyn`-sized vector or matrix does not match the expected dimension.
+    /// An index or a buffer length does not match the expected size.
+    ///
+    /// Vector and matrix shapes are checked by the compiler; this reports the sizes that are only
+    /// known at run time, such as a histogram's cell index or bin count.
     DimensionMismatch {
         /// The dimension the filter expected (usually the state's tangent dimension).
         expected: usize,
@@ -133,7 +136,6 @@ impl From<MeanError> for FilterError {
         match error {
             MeanError::NotConverged => Self::NotConverged,
             MeanError::NonFinite => Self::NonFinite,
-            MeanError::DimensionMismatch { expected, found } => Self::DimensionMismatch { expected, found },
         }
     }
 }
@@ -142,6 +144,7 @@ impl From<MeanError> for FilterError {
 mod tests {
     use super::FilterError;
     use core::error::Error;
+    use std::string::ToString;
 
     const ALL: [FilterError; 9] = [
         FilterError::NotPositiveDefinite,
