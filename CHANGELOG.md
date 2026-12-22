@@ -24,6 +24,7 @@ minor version bump (0.x) may contain breaking changes.
   belief by how well the current is known.
 - `just doctor` lists the developer tools you have and what the missing ones are for.
 - `just serve` serves the user guide locally.
+- The user guide's pages are wide enough for 120-column code (#101).
 - The crate's `homepage` is the user guide on GitHub Pages; `www.estimate.rs` never resolved (#97).
 
 ### Added
