@@ -1,8 +1,10 @@
 //! Models for tests that run on any manifold and in either scalar.
 
+use core::convert::Infallible;
+
 use nalgebra::allocator::Allocator;
 use nalgebra::{DefaultAllocator, DimName, OVector, RealField, U3, Vector1, Vector2, Vector3};
-use rand_core::Rng;
+use rand_core::{Rng, TryRng};
 
 use crate::covariance::Dense;
 use crate::manifold::so2::So2;
@@ -125,4 +127,24 @@ where
     DefaultAllocator: Allocator<N, N>,
 {
     Dense::new(nalgebra::OMatrix::<T, N, N>::identity() * scalar::<T>(variance)).unwrap()
+}
+
+/// A random number generator stuck on one 64-bit output.
+#[derive(Clone, Copy, Debug)]
+pub struct StuckRng(pub u64);
+
+impl TryRng for StuckRng {
+    type Error = Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(u32::try_from(self.0 >> 32).unwrap())
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(self.0)
+    }
+    fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Infallible> {
+        for (byte, value) in destination.iter_mut().zip(self.0.to_le_bytes().into_iter().cycle()) {
+            *byte = value;
+        }
+        Ok(())
+    }
 }
