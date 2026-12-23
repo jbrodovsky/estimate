@@ -217,12 +217,19 @@ where
         }
         let mut log_probabilities = probabilities;
         for mut column in log_probabilities.column_iter_mut() {
-            let total = column.sum();
-            if total <= T::zero() {
+            // log T_{ji} = (log a_{ji} − log m) − log Σ_k a_{ki} / m, with m = max_k a_{ki}. The scaled
+            // sum is in [1, n], so it cannot overflow.
+            let largest = column
+                .iter()
+                .fold(T::zero(), |largest, entry| largest.max(entry.clone()));
+            if largest <= T::zero() {
                 return Err(FilterError::Degenerate);
             }
-            let log_total = total.ln();
-            column.apply(|entry| *entry = entry.clone().ln() - log_total.clone());
+            let scaled_sum = column
+                .iter()
+                .fold(T::zero(), |sum, entry| sum + entry.clone() / largest.clone());
+            let (log_largest, log_scaled_sum) = (largest.ln(), scaled_sum.ln());
+            column.apply(|entry| *entry = (entry.clone().ln() - log_largest.clone()) - log_scaled_sum.clone());
         }
         Ok(Self { log_probabilities })
     }
@@ -660,10 +667,14 @@ impl<T: RealField> LogSumExp<T> {
 }
 
 /// Normalizes log-probabilities in place and returns $\log \sum_j p(j)$.
+///
+/// ```math
+/// \log p(j) \leftarrow (\log p(j) - m) - \log \textstyle\sum_i e^{\log p(i) - m}, \qquad m = \max_i \log p(i)
+/// ```
+///
+/// $m$ is subtracted first, on its own. Next to a large $m$ the log of the sum rounds away, and the
+/// probabilities would each become one.
 fn normalize<T: RealField>(log_probabilities: &mut [T]) -> Result<T, FilterError> {
-    if log_probabilities.is_empty() {
-        return Err(FilterError::Degenerate);
-    }
     let mut sum = LogSumExp::default();
     for log_probability in log_probabilities.iter() {
         if is_nan_or_positive_infinity(log_probability) {
@@ -671,15 +682,13 @@ fn normalize<T: RealField>(log_probabilities: &mut [T]) -> Result<T, FilterError
         }
         sum.add(log_probability.clone());
     }
-    let log_total = sum.total();
-    if !log_total.is_finite() {
-        // Every cell is −∞: the measurement is impossible under every cell.
-        return Err(FilterError::Degenerate);
-    }
+    // None: there are no cells, or the measurement is impossible under every cell.
+    let largest = sum.largest.ok_or(FilterError::Degenerate)?;
+    let log_scaled_sum = sum.scaled_sum.ln();
     for log_probability in log_probabilities.iter_mut() {
-        *log_probability -= log_total.clone();
+        *log_probability = (log_probability.clone() - largest.clone()) - log_scaled_sum.clone();
     }
-    Ok(log_total)
+    Ok(largest + log_scaled_sum)
 }
 
 /// NaN or $+\infty$: not a usable log-probability ($-\infty$ is, as probability zero).
@@ -964,5 +973,76 @@ mod tests {
         let empty: [f64; 0] = [];
         assert_eq!(HistogramFilter::new(empty), Err(FilterError::Degenerate));
         assert_eq!(HistogramFilter::new([f64::NAN]), Err(FilterError::NonFinite));
+    }
+
+    #[test]
+    fn equal_cells_stay_equal_at_any_magnitude() {
+        // ln 4 is lost next to these: neighbouring floats are 8, 16 and 1.5e284 apart.
+        for magnitude in [-1e8_f32, 1e8] {
+            let filter = HistogramFilter::new([magnitude; 4]).unwrap();
+            for cell in 0..4 {
+                assert!((filter.probability(cell).unwrap() - 0.25).abs() < 1e-7, "{filter:?}");
+            }
+        }
+        for magnitude in [-1e17_f64, 1e300] {
+            let filter = HistogramFilter::new([magnitude, f64::NEG_INFINITY, magnitude]).unwrap();
+            assert!((filter.probability(0).unwrap() - 0.5).abs() < 1e-15, "{filter:?}");
+            assert_eq!(filter.probability(1), Ok(0.0));
+        }
+    }
+
+    /// The same log-likelihood in every cell.
+    struct Constant(f32);
+    impl MeasurementModel<usize> for Constant {
+        type Z = ();
+    }
+    impl Likelihood<usize> for Constant {
+        type Scalar = f32;
+        fn log_likelihood(&self, _cell: &usize, _z: &()) -> Result<f32, FilterError> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_very_unlikely_measurement_keeps_the_probabilities_normalized() {
+        let mut filter = HistogramFilter::new([0.0_f32; 4]).unwrap();
+        let report = filter.update(&Constant(-1e8), &()).unwrap();
+        assert!((report.log_marginal_likelihood() + 1e8).abs() <= 8.0, "{report:?}");
+        for cell in 0..4 {
+            assert!((filter.probability(cell).unwrap() - 0.25).abs() < 1e-7, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn transition_columns_are_normalized_at_any_scale() {
+        // The f64 sum of the first column overflows, and so does the f32 one.
+        let matrix = TransitionMatrix::new(Matrix2::new(1e308_f64, 1.0, 1e308, 0.0)).unwrap();
+        assert!((matrix.log_transition(&0, &0, &()).unwrap() - 0.5_f64.ln()).abs() < 1e-15);
+        assert!((matrix.log_transition(&1, &0, &()).unwrap() - 0.5_f64.ln()).abs() < 1e-15);
+        assert_eq!(matrix.log_transition(&0, &1, &()), Ok(0.0));
+        assert_eq!(matrix.log_transition(&1, &1, &()), Ok(f64::NEG_INFINITY));
+        let matrix = TransitionMatrix::new(Matrix2::new(f32::MAX, 0.0, f32::MAX, 1.0)).unwrap();
+        assert!((matrix.log_transition(&0, &0, &()).unwrap() - 0.5_f32.ln()).abs() < 1e-7);
+
+        // Down to the smallest subnormal, whose reciprocal overflows.
+        for scale in [5e-324, 1e-300, 1e-10, 1.0, 1e10, 2e307] {
+            let matrix = TransitionMatrix::new(Matrix2::new(scale, 3.0 * scale, 3.0 * scale, scale)).unwrap();
+            for (next, cell, probability) in [(0, 0, 0.25_f64), (1, 0, 0.75), (0, 1, 0.75), (1, 1, 0.25)] {
+                let log_transition = matrix.log_transition(&next, &cell, &()).unwrap();
+                assert!(
+                    (log_transition - probability.ln()).abs() < 1e-12,
+                    "{scale}: {log_transition}"
+                );
+            }
+        }
+
+        // A ratio below the smallest float still has a finite logarithm.
+        let matrix = TransitionMatrix::new(Matrix2::new(1e300, 0.0, 1e-300, 1.0)).unwrap();
+        let log_ratio = matrix.log_transition(&1, &0, &()).unwrap();
+        assert!((log_ratio + 600.0 * 10.0_f64.ln()).abs() < 1e-9, "{log_ratio}");
+        assert_eq!(
+            TransitionMatrix::new(Matrix2::new(0.0, 1.0, 0.0, 1.0)),
+            Err(FilterError::Degenerate)
+        );
     }
 }

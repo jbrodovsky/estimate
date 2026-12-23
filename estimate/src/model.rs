@@ -1319,8 +1319,13 @@ fn random_53_bits<R: Rng + ?Sized>(rng: &mut R) -> f64 {
 }
 
 /// A uniform draw on $[0, 1)$ with 53 random bits.
+///
+/// The draws nearest one would round up to it in `f32`. They become the largest `T` below one,
+/// $1 - \epsilon / 2$, which in `f64` is the largest draw anyway.
 pub(crate) fn uniform<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
-    nalgebra::convert(random_53_bits(rng) / 9_007_199_254_740_992.0)
+    let draw: T = nalgebra::convert(random_53_bits(rng) / 9_007_199_254_740_992.0);
+    let half_epsilon = T::default_epsilon() * nalgebra::convert(0.5);
+    draw.min(T::one() - half_epsilon)
 }
 
 /// A uniform draw on $(0, 1]$ with 53 random bits, so its logarithm is always finite.
@@ -1580,13 +1585,15 @@ mod tests {
 
     use super::{
         GaussianMeasurement, GaussianProcess, Likelihood, LinearMeasurement, LinearProcess, LinearizeMeasurement,
-        LinearizeProcess, MeasurementModel, ProcessModel, SampleProcess, TransitionDensity,
+        LinearizeProcess, MeasurementModel, ProcessModel, SampleProcess, TransitionDensity, standard_normal, uniform,
+        uniform_open_closed,
     };
     use crate::FilterError;
     use crate::filter::{Filter, Update};
     use crate::manifold::so3::{Right, So3};
     use crate::manifold::{Manifold, Tangent};
     use crate::particle::{Particle, ParticleFilter};
+    use crate::test_models::{StuckRng, scalar};
 
     /// A nonlinear process on $\mathbb{R}^2$: $f(x) = [x_0 + \sin(x_1) \Delta t,\ x_0 x_1]$.
     struct Nonlinear;
@@ -2252,5 +2259,31 @@ mod tests {
             .sum();
         assert!((total - 1.0).abs() < 1e-12);
         assert_eq!(Sticky.log_likelihood(&1, &true), Ok(0.8_f64.ln()));
+    }
+
+    /// The least and greatest draws of `uniform` and `uniform_open_closed`.
+    fn extreme_draws<T: RealField>() -> [T; 4] {
+        [
+            uniform(&mut StuckRng(0)),
+            uniform(&mut StuckRng(u64::MAX)),
+            uniform_open_closed(&mut StuckRng(0)),
+            uniform_open_closed(&mut StuckRng(u64::MAX)),
+        ]
+    }
+
+    #[test]
+    fn uniform_draws_stay_in_their_half_open_intervals() {
+        let two_to_the_minus_53 = f64::EPSILON / 2.0;
+        assert_eq!(
+            extreme_draws::<f64>(),
+            [0.0, 1.0 - two_to_the_minus_53, two_to_the_minus_53, 1.0]
+        );
+        // 1 − 2⁻⁵³ rounds to 1 in `f32`, whose largest value below one is 1 − 2⁻²⁴.
+        assert_eq!(
+            extreme_draws::<f32>(),
+            [0.0, 1.0 - f32::EPSILON / 2.0, scalar(two_to_the_minus_53), 1.0]
+        );
+        assert!(standard_normal::<f32, _>(&mut StuckRng(0)).is_finite());
+        assert!(standard_normal::<f32, _>(&mut StuckRng(u64::MAX)).is_finite());
     }
 }
