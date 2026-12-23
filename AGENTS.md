@@ -10,8 +10,9 @@
   `estimate::nalgebra::...`. clippy resolves the `arithmetic-side-effects-allowed` paths in
   clippy.toml only through a crate's own `nalgebra` dependency, so matrix equations written
   through the re-export are flagged.
-- No copyleft dependencies, dev-dependencies included: no GPL, LGPL, AGPL or MPL. `just deny` checks it.
-  Never add a copyleft license or an exception to deny.toml unless James approves it.
+- No GPL, LGPL or AGPL dependencies, dev-dependencies included. MPL-2.0 is the one copyleft license
+  allowed, for crates used unmodified. `just deny` checks the licenses. Never add another copyleft license or
+  an exception to deny.toml unless James approves it.
 - Toolchain is pinned in rust-toolchain.toml; keep `rust-version` and clippy's `msrv` in sync.
 - See docs/design.md before changing a public trait.
 - Read the README for project philosophy and design guide
