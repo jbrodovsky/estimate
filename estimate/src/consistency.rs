@@ -67,8 +67,9 @@ use nalgebra::allocator::Allocator;
 use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 use crate::FilterError;
+use crate::covariance::{squared_mahalanobis, symmetrize};
 use crate::manifold::{Manifold, Tangent};
-use crate::model::StateMatrix;
+use crate::model::{StateMatrix, check_finite};
 
 /// The normalized estimation error squared (NEES) of one estimate.
 ///
@@ -82,7 +83,8 @@ use crate::model::StateMatrix;
 /// # Arguments
 ///
 /// * `estimate` - The estimate $\hat x$.
-/// * `covariance` - Its covariance $P$, in the tangent space at $\hat x$, $n \times n$.
+/// * `covariance` - Its covariance $P$, in the tangent space at $\hat x$, $n \times n$. It is
+///   symmetrized, as [`Dense::new`](crate::covariance::Dense::new) does.
 /// * `truth` - The true state $x$.
 ///
 /// # Returns
@@ -131,7 +133,8 @@ where
 ///
 /// * `projection` - The projection $J$, $k \times n$, with linearly independent rows.
 /// * `estimate` - The estimate $\hat x$.
-/// * `covariance` - Its covariance $P$, in the tangent space at $\hat x$, $n \times n$.
+/// * `covariance` - Its covariance $P$, in the tangent space at $\hat x$, $n \times n$. It is
+///   symmetrized, as [`Dense::new`](crate::covariance::Dense::new) does.
 /// * `truth` - The true state $x$.
 ///
 /// # Returns
@@ -176,9 +179,11 @@ where
         + Allocator<K, X::Dim>
         + Allocator<X::Dim, K>,
 {
-    let error = projection * truth.boxminus(estimate);
-    let error_covariance = projection * covariance * projection.transpose();
-    normalized_square(&error, &error_covariance)
+    let error: Tangent<X> = truth.boxminus(estimate);
+    // Checked before projecting: a projection with no rows would drop a NaN.
+    check_finite(projection.iter().chain(error.iter()).chain(covariance.iter()))?;
+    let projected_covariance = projection * covariance * projection.transpose();
+    normalized_square(&(projection * error), &projected_covariance)
 }
 
 /// The $p$-quantile of $\chi^2_k$: the value a $\chi^2_k$ sample stays below with probability $p$.
@@ -475,7 +480,7 @@ impl<T: RealField> Default for RunningMean<T> {
     }
 }
 
-/// $e^\top \Sigma^{-1} e$, by a Cholesky solve.
+/// $e^\top \Sigma^{-1} e$, with $\Sigma$ symmetrized.
 fn normalized_square<T: RealField, D: DimName>(
     error: &OVector<T, D>,
     covariance: &OMatrix<T, D, D>,
@@ -483,16 +488,9 @@ fn normalized_square<T: RealField, D: DimName>(
 where
     DefaultAllocator: Allocator<D> + Allocator<D, D>,
 {
-    if !error.iter().chain(covariance.iter()).all(T::is_finite) {
-        return Err(FilterError::NonFinite);
-    }
-    let factor = Cholesky::new(covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
-    let square = error.dot(&factor.solve(error));
-    if square.is_finite() {
-        Ok(square)
-    } else {
-        Err(FilterError::NonFinite)
-    }
+    check_finite(error.iter().chain(covariance.iter()))?;
+    let cholesky = Cholesky::new(symmetrize(covariance)).ok_or(FilterError::NotPositiveDefinite)?;
+    squared_mahalanobis(error, &cholesky).ok_or(FilterError::NonFinite)
 }
 
 /// Halvings of the bracket in [`chi_squared_quantile`]; it usually runs out of scalars first.
@@ -613,7 +611,9 @@ mod tests {
     use core::cmp::Ordering;
     use core::f64::consts::PI;
 
-    use nalgebra::{Matrix1, Matrix2, Matrix2x3, Matrix3, RealField, SMatrix, U2, U3, Vector1, Vector2, Vector3};
+    use nalgebra::{
+        Matrix1, Matrix2, Matrix2x3, Matrix3, OMatrix, RealField, SMatrix, U0, U2, U3, Vector1, Vector2, Vector3,
+    };
     use proptest::prelude::*;
 
     use super::{FilterError, Manifold, RunningMean, chi_squared_bounds, chi_squared_quantile, nees, projected_nees};
@@ -781,6 +781,57 @@ mod tests {
         let twice = Matrix2::new(1.0, 0.0, 1.0, 0.0);
         let value = projected_nees(&twice, &estimate, &Matrix2::identity(), &truth);
         assert_eq!(value, Err(FilterError::NotPositiveDefinite));
+    }
+
+    /// $P^{-1} e$ overflows here, but the NEES does not: it is $e^2 / P$, near the largest float.
+    #[test]
+    fn nees_is_finite_where_the_weighted_error_overflows() {
+        let double = nees(&Vector1::new(0.0), &Matrix1::new(1e-315_f64), &Vector1::new(1e-4)).unwrap();
+        assert!((double / 1e307 - 1.0).abs() < 1e-6, "{double}");
+        let single = nees(&Vector1::new(0.0), &Matrix1::new(1e-42_f32), &Vector1::new(0.01)).unwrap();
+        assert!((single / 1e38 - 1.0).abs() < 1e-2, "{single}");
+        let projected = projected_nees(
+            &Matrix1::new(1.0),
+            &Vector1::new(0.0),
+            &Matrix1::new(1e-315_f64),
+            &Vector1::new(1e-4),
+        );
+        assert_eq!(projected, Ok(double));
+
+        // The NEES itself is past the largest float.
+        let beyond = nees(&Vector1::new(0.0), &Matrix1::new(1e-315_f64), &Vector1::new(1.0));
+        assert_eq!(beyond, Err(FilterError::NonFinite));
+    }
+
+    /// Both triangles of $P$ count, as in [`Dense::new`].
+    #[test]
+    fn nees_symmetrizes_the_covariance() {
+        let (estimate, truth) = (Vector2::new(0.0, 0.0), Vector2::new(1.0, -2.0));
+        let lopsided = Matrix2::new(2.0, 0.5, 0.0, 1.0);
+        let expected = nees(&estimate, &Dense::new(lopsided).unwrap().dense(), &truth).unwrap();
+        for covariance in [lopsided, lopsided.transpose()] {
+            assert_eq!(nees(&estimate, &covariance, &truth), Ok(expected));
+            let projected = projected_nees(&Matrix2::identity(), &estimate, &covariance, &truth);
+            assert_eq!(projected, Ok(expected));
+        }
+    }
+
+    /// With no rows in $J$ there is no error to measure, but bad inputs are still reported.
+    #[test]
+    fn projected_nees_checks_its_inputs_when_the_projection_is_empty() {
+        let empty = OMatrix::<f64, U0, U2>::zeros();
+        let zero = Vector2::new(0.0, 0.0);
+        let value = |estimate: Vector2<f64>, covariance: Matrix2<f64>, truth: Vector2<f64>| {
+            projected_nees(&empty, &estimate, &covariance, &truth)
+        };
+        assert_eq!(value(zero, Matrix2::identity(), zero), Ok(0.0));
+        for bad in [f64::NAN, f64::INFINITY] {
+            let point = Vector2::new(bad, 0.0);
+            let covariance = Matrix2::new(1.0, bad, 0.0, 1.0);
+            assert_eq!(value(point, Matrix2::identity(), zero), Err(FilterError::NonFinite));
+            assert_eq!(value(zero, Matrix2::identity(), point), Err(FilterError::NonFinite));
+            assert_eq!(value(zero, covariance, zero), Err(FilterError::NonFinite));
+        }
     }
 
     #[test]

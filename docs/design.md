@@ -39,7 +39,10 @@ This page records the decisions that shape the code.
     ($S$, $K$ by Cholesky solve, never $S^{-1}$) and update (Joseph form in `Dense`); filters
     never read or write $P$ except through it, and `dense()` is for reports only. `Gain` keeps
     the Cholesky factor of $S$ so NIS and $\log p(z_k \mid z_{1:k-1})$ need no second
-    factorization. Square-root and UD forms fit without forming $P$. For sigma-point filters
+    factorization. Every squared distance $e^\top \Sigma^{-1} e$ (NIS, NEES, the Gaussian
+    likelihood) is $\lVert L^{-1} e \rVert^2$ from one triangular solve: it is never negative and
+    overflows only if its value does (#134).
+    Square-root and UD forms fit without forming $P$. For sigma-point filters
     (v0.2) the trait also has `from_dense`, `square_root` ($L L^\top = P$) and
     `update_from_gain` ($P \leftarrow P - K S K^\top$), and `Gain::from_cross_covariance`
     builds $K = P_{xz} S^{-1}$ by Cholesky solve.
@@ -131,7 +134,8 @@ This page records the decisions that shape the code.
     their RNG as a type parameter. Blanket impls exist only where exact:
     `GaussianProcess → SampleProcess` ($f(x, u) \boxplus L\xi$, with an in-house Box–Muller draw
     and a Cholesky factor that tolerates a positive semi-definite $Q$) and
-    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
+    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$; a finite residual whose squared
+    distance overflows has likelihood zero, $-\infty$, and does not fail the filter, #125). No blanket
     `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
     blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
     The factor of $Q$ takes a pivot for zero within $16 n \varepsilon$ of its own $Q_{ii}$, that is, on

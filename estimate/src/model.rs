@@ -113,7 +113,7 @@ use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField}
 use rand_core::Rng;
 
 use crate::FilterError;
-use crate::covariance::symmetrize;
+use crate::covariance::{squared_mahalanobis, symmetrize};
 use crate::manifold::{Manifold, Tangent};
 
 /// The process (motion) model for state type `X`: names only the input type.
@@ -872,6 +872,10 @@ pub trait TransitionDensity<X>: ProcessModel<X> {
 /// \qquad r = z \boxminus h(x)
 /// ```
 ///
+/// $R$ is symmetrized first, as the Gaussian filters do with $S$. A finite residual so far out that
+/// $r^\top R^{-1} r$ overflows the scalar has a likelihood of zero: the result is $-\infty$, not an
+/// error, so one distant particle does not fail a particle filter's update.
+///
 /// A model with non-Gaussian noise (counts, outliers, several peaks) implements it directly.
 ///
 /// # Examples
@@ -928,7 +932,8 @@ pub trait Likelihood<X>: MeasurementModel<X> {
     /// # Errors
     ///
     /// For the Gaussian blanket impl, [`FilterError::NotPositiveDefinite`] if $R$ is not
-    /// positive definite, and [`FilterError::NonFinite`] if $h(x)$ or the result is NaN.
+    /// positive definite, and [`FilterError::NonFinite`] if $R$ or the residual $z \boxminus h(x)$
+    /// holds a NaN or $\pm\infty$, or if the result is a NaN or $+\infty$.
     ///
     /// # Examples
     ///
@@ -966,13 +971,16 @@ where
         check_finite(measurement_noise.iter())?;
         let residual = measurement.boxminus(&predicted);
         check_finite(residual.iter())?;
-        let cholesky = Cholesky::new(measurement_noise).ok_or(FilterError::NotPositiveDefinite)?;
-        let mahalanobis = residual.dot(&cholesky.solve(&residual));
+        let cholesky = Cholesky::new(symmetrize(&measurement_noise)).ok_or(FilterError::NotPositiveDefinite)?;
+        let Some(squared_distance) = squared_mahalanobis(&residual, &cholesky) else {
+            // The residual is finite, so its distance overflowed: exp(−½ rᵀ R⁻¹ r) is zero.
+            return Ok(nalgebra::convert(f64::NEG_INFINITY));
+        };
         let log_2pi = T::two_pi().ln();
         // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
         let m_log_2pi = (0..<H::Z as Manifold>::Dim::DIM).fold(T::zero(), |sum, _| sum + log_2pi.clone());
         let half: T = nalgebra::convert(0.5);
-        let log_likelihood = -half * (mahalanobis + cholesky.ln_determinant() + m_log_2pi);
+        let log_likelihood = -half * (squared_distance + cholesky.ln_determinant() + m_log_2pi);
         if log_likelihood.is_finite() {
             Ok(log_likelihood)
         } else {
@@ -1250,7 +1258,7 @@ where
 }
 
 /// `Ok` if every value is finite.
-fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Result<(), FilterError> {
+pub(crate) fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Result<(), FilterError> {
     if values.all(T::is_finite) {
         Ok(())
     } else {
@@ -1575,8 +1583,10 @@ mod tests {
         LinearizeProcess, MeasurementModel, ProcessModel, SampleProcess, TransitionDensity,
     };
     use crate::FilterError;
+    use crate::filter::{Filter, Update};
     use crate::manifold::so3::{Right, So3};
     use crate::manifold::{Manifold, Tangent};
+    use crate::particle::{Particle, ParticleFilter};
 
     /// A nonlinear process on $\mathbb{R}^2$: $f(x) = [x_0 + \sin(x_1) \Delta t,\ x_0 x_1]$.
     struct Nonlinear;
@@ -2097,6 +2107,118 @@ mod tests {
             Broken.log_likelihood(&Vector1::new(-1.0), &Vector1::new(0.0)),
             Err(FilterError::NonFinite)
         );
+    }
+
+    /// $R^{-1} r$ overflows here, but $r^\top R^{-1} r$ does not.
+    #[test]
+    fn gaussian_likelihood_is_finite_where_the_weighted_residual_overflows() {
+        let double = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-315_f64)).unwrap();
+        let log_likelihood = double.log_likelihood(&Vector1::new(0.0), &Vector1::new(1e-4)).unwrap();
+        assert!((log_likelihood / -0.5e307 - 1.0).abs() < 1e-6, "{log_likelihood}");
+        let single = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-42_f32)).unwrap();
+        let log_likelihood = single.log_likelihood(&Vector1::new(0.0), &Vector1::new(0.01)).unwrap();
+        assert!((log_likelihood / -0.5e38 - 1.0).abs() < 1e-2, "{log_likelihood}");
+    }
+
+    /// A finite residual whose squared distance is past the largest float has likelihood zero.
+    #[test]
+    fn gaussian_likelihood_of_an_impossibly_distant_measurement_is_zero() {
+        let single = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-20_f32)).unwrap();
+        assert_eq!(
+            single.log_likelihood(&Vector1::new(0.0), &Vector1::new(1e10)),
+            Ok(f32::NEG_INFINITY)
+        );
+        // L⁻¹ r overflows in its first row. The second row then computes ∞ − ∞, or 0 · ∞ when L is
+        // diagonal: both are NaN.
+        for correlated in [1e-151, 0.0] {
+            let measurement_noise = Matrix2::new(1e-300, correlated, correlated, 1.0);
+            let double = LinearMeasurement::new(Matrix2::identity(), measurement_noise).unwrap();
+            for measurement in [
+                Vector2::new(1e200, 1e200),
+                Vector2::new(-1e200, 0.0),
+                Vector2::new(1e10, 0.0),
+            ] {
+                assert_eq!(
+                    double.log_likelihood(&Vector2::zeros(), &measurement),
+                    Ok(f64::NEG_INFINITY),
+                    "{measurement_noise} {measurement}"
+                );
+            }
+        }
+    }
+
+    /// $-\infty$ is only for finite inputs: a NaN or $\pm\infty$ in $x$, $z$, $h(x)$ or $R$ is an error.
+    #[test]
+    fn gaussian_likelihood_of_non_finite_inputs_is_an_error() {
+        /// $h(x) = 0$ with $R = x$.
+        struct NoiseFromState;
+        impl MeasurementModel<Vector1<f64>> for NoiseFromState {
+            type Z = Vector1<f64>;
+        }
+        impl GaussianMeasurement<Vector1<f64>> for NoiseFromState {
+            fn observe(&self, _state: &Vector1<f64>) -> Vector1<f64> {
+                Vector1::new(0.0)
+            }
+            fn measurement_noise(&self, state: &Vector1<f64>) -> Matrix1<f64> {
+                Matrix1::new(state.x)
+            }
+        }
+
+        let sensor = LinearMeasurement::new(Matrix2::identity(), Matrix2::identity()).unwrap();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (point, zero) = (Vector2::new(0.0, bad), Vector2::zeros());
+            assert_eq!(sensor.log_likelihood(&point, &zero), Err(FilterError::NonFinite));
+            assert_eq!(sensor.log_likelihood(&zero, &point), Err(FilterError::NonFinite));
+            let state = Vector1::new(bad);
+            assert_eq!(
+                NoiseFromState.log_likelihood(&state, &Vector1::new(0.0)),
+                Err(FilterError::NonFinite)
+            );
+        }
+        // h(0) = ln 0 = −∞.
+        assert_eq!(
+            Broken.log_likelihood(&Vector1::new(0.0), &Vector1::new(0.0)),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    /// Both triangles of $R$ count, as in the Gaussian filters.
+    #[test]
+    fn gaussian_likelihood_symmetrizes_the_noise() {
+        let log_likelihood = |measurement_noise| {
+            LinearMeasurement::new(Matrix2::identity(), measurement_noise)?
+                .log_likelihood(&Vector2::zeros(), &Vector2::new(1.0, -2.0))
+        };
+        let expected = log_likelihood(Matrix2::new(2.0, 0.25, 0.25, 1.0)).unwrap();
+        assert_eq!(log_likelihood(Matrix2::new(2.0, 0.5, 0.0, 1.0)), Ok(expected));
+        assert_eq!(log_likelihood(Matrix2::new(2.0, 0.0, 0.5, 1.0)), Ok(expected));
+    }
+
+    /// One particle too far away to represent gets weight zero; it does not fail the update.
+    #[test]
+    fn particle_filter_drops_an_impossibly_distant_particle() {
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-20_f32)).unwrap();
+        let particles = [Particle::new(Vector1::new(1e10)), Particle::new(Vector1::new(0.0))];
+        let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_resample_threshold(0.0);
+        filter.update(&sensor, &Vector1::new(0.0)).unwrap();
+        assert_eq!(filter.belief()[0].log_weight, f32::NEG_INFINITY);
+        assert_eq!(filter.belief()[1].log_weight, 0.0);
+    }
+
+    /// When every particle is that far away the filter reports it, and keeps its particles.
+    #[test]
+    fn particle_filter_with_only_impossibly_distant_particles_is_degenerate() {
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-20_f32)).unwrap();
+        let particles = [Particle::new(Vector1::new(1e10)), Particle::new(Vector1::new(-2e10))];
+        let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(1)).unwrap();
+        let before = *filter.belief();
+        assert_eq!(
+            filter.update(&sensor, &Vector1::new(0.0)).unwrap_err(),
+            FilterError::Degenerate
+        );
+        assert_eq!(*filter.belief(), before);
     }
 
     #[test]

@@ -19,6 +19,19 @@ minor version bump (0.x) may contain breaking changes.
   readings, let what lies outside the range of $M$ into the covariance, and accepted an indefinite
   $M$, which is now `FilterError::NotPositiveDefinite`. No variance grows by more than the factor per
   observed direction, whatever rounding does to $M$ (#118).
+- A Gaussian measurement model's `Likelihood::log_likelihood` returns $-\infty$ when a finite residual
+  is so far out that its squared distance overflows, as documented, instead of `NonFinite`. One
+  distant particle no longer fails `ParticleFilter::update`: it gets weight zero. When every particle
+  is that far away, the update returns `Degenerate` (#125).
+- `Gain::nis`, `Gain::log_likelihood`, `nees`, `projected_nees` and the Gaussian
+  `Likelihood::log_likelihood` compute $e^\top \Sigma^{-1} e$ as $\lVert L^{-1} e \rVert^2$. They no longer
+  return `NonFinite` when only $\Sigma^{-1} e$ overflows, and they keep more digits when $\Sigma$ is
+  ill-conditioned (#134).
+- `nees`, `projected_nees` and the Gaussian `Likelihood::log_likelihood` symmetrize the covariance they
+  are given, as `Dense` does, instead of reading only its lower triangle. A symmetric covariance gives
+  the same result as before (#134).
+- `projected_nees` returns `NonFinite` for a NaN or infinite input also when the projection has no
+  rows (#134).
 
 ## [0.4.1] - 2026-12-22
 
