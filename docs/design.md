@@ -325,6 +325,15 @@ This page records the decisions that shape the code.
     - **A sliding window,** not an exponentially weighted mean: its $\chi^2_{W m}$ bounds are exact, and
       `W` scalars per stream are cheap. The sum is recomputed at each update, so a huge NIS leaves no
       rounding error behind when it drops out.
+    - **Equality is about behaviour (#133):** two monitors are equal if they hold the same values in the
+      same order between the same bounds, wherever those sit in the ring, so a reset monitor equals a
+      new one. The sum runs oldest first, so equal monitors also round alike.
+    - **A negative variance is corrupt (#133),** like a NaN, and is returned ahead of a large one.
+      Rounding is not: in a filter that knows something exactly, a variance of zero often comes out
+      slightly negative. The covariance has no scale to judge that by in the component's own units, but
+      the limit is one, so down to $-\sqrt{\varepsilon}$ times the limit squared counts as zero. An
+      unlimited component has no scale, and any negative variance there is corrupt. An infinite
+      variance is not: unlimited means unlimited.
     - The checks only observe, count updates and not time, and say `Undecided` until the window is full.
       The condition number of $P$ was rejected, since it depends on units.
 

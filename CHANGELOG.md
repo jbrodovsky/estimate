@@ -87,6 +87,12 @@ minor version bump (0.x) may contain breaking changes.
   compared the buffers slot by slot, so two wrappers with the same history could be unequal after
   measurements arrived in another order. The order among waiting measurements with the same time still
   counts, because they are fused in it.
+- `health::NisMonitor`: two monitors with the same NIS values in the window are equal wherever the
+  values sit in the ring, and a reset monitor equals a new one (#133). The average is summed oldest
+  first, so it can differ from before in the last digit.
+- `health::UncertaintyLimits::exceeded` returns a component with a negative or $-\infty$ variance, as it
+  does one with a NaN, instead of taking the variance for zero (#133). A negative variance that is zero
+  to rounding, relative to the component's limit, is still within it.
 
 ## [0.4.1] - 2026-12-22
 
