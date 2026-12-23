@@ -922,11 +922,18 @@ fn next_in_time_order<Z, Time: PartialOrd>(batch: &[(Z, Time)], previous: Option
 }
 
 /// A fixed-capacity ring buffer: `N` slots, oldest first, no allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 struct Ring<E, const N: usize> {
     slots: [Option<E>; N],
     start: usize,
     len: usize,
+}
+
+/// Equal when they hold the same entries in the same order, whichever slots those are in.
+impl<E: PartialEq, const N: usize> PartialEq for Ring<E, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
 }
 
 impl<E, const N: usize> Ring<E, N> {
@@ -1047,6 +1054,9 @@ where
     }
 }
 
+/// Equal when the filters, the models, the times and the stored steps are. How the measurements
+/// arrived does not matter, except that those with one stamp are stored, and replayed, in order of
+/// arrival.
 impl<F, M, Time, const N: usize> PartialEq for Rollback<F, M, Time, N>
 where
     F: PartialEq,
@@ -1199,11 +1209,43 @@ struct Pending<Time, I, X> {
 }
 
 /// A buffered measurement, with its arrival order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Buffered<Time, Z> {
     arrival: u64,
     time: Time,
     measurement: Z,
+}
+
+/// The buffered measurements stamped `time`, in the order the delayed filter will fuse them: the
+/// order they arrived in.
+fn waiting_at<'a, Time: PartialEq, Z>(
+    buffer: &'a [Option<Buffered<Time, Z>>],
+    time: &'a Time,
+) -> impl Iterator<Item = &'a Z> {
+    let next = move |previous: Option<u64>| {
+        buffer
+            .iter()
+            .flatten()
+            .filter(|buffered| buffered.time == *time && previous.is_none_or(|previous| buffered.arrival > previous))
+            .min_by_key(|buffered| buffered.arrival)
+    };
+    core::iter::successors(next(None), move |previous| next(Some(previous.arrival)))
+        .map(|buffered| &buffered.measurement)
+}
+
+/// Whether two buffers will be fused alike: the same measurements at each time, in the same order.
+/// The slots they are in and the order in which different times arrived make no difference to the
+/// filter.
+fn fused_alike<Time: PartialEq, Z: PartialEq>(
+    first: &[Option<Buffered<Time, Z>>],
+    second: &[Option<Buffered<Time, Z>>],
+) -> bool {
+    // With equal counts, `second` cannot hold a time that `first` does not.
+    first.iter().flatten().count() == second.iter().flatten().count()
+        && first
+            .iter()
+            .flatten()
+            .all(|buffered| waiting_at(first, &buffered.time).eq(waiting_at(second, &buffered.time)))
 }
 
 /// A delayed-horizon estimator: the filter runs `D` steps behind, an output predictor runs ahead.
@@ -1985,6 +2027,9 @@ where
     }
 }
 
+/// Equal when the filters, the models, the times, the outputs and what is waiting are. Waiting
+/// measurements are compared as the delayed filter will fuse them: in order of time, and in order
+/// of arrival among those with one stamp.
 impl<F, M, Time, const D: usize, const K: usize> PartialEq for DelayedHorizon<F, M, Time, D, K>
 where
     F: Filter + PartialEq,
@@ -2004,8 +2049,7 @@ where
             && self.delayed_output == other.delayed_output
             && self.correction_gain == other.correction_gain
             && self.inputs == other.inputs
-            && self.measurements == other.measurements
-            && self.arrivals == other.arrivals
+            && fused_alike(&self.measurements, &other.measurements)
     }
 }
 
@@ -3197,5 +3241,284 @@ mod tests {
             rollback.update(Reading::Position(5.2), 5).unwrap();
         }
         assert_eq!(rollback, expected);
+    }
+
+    // ---- Equality ----
+
+    /// The case of #132: the same history, once with an entry popped from the front of the buffer
+    /// and once without.
+    #[test]
+    fn rollbacks_with_the_same_history_are_equal() {
+        let start = Tracker::<2>::new(start_filter(), Tracking::new(), 0);
+        let fix = || Reading::Position(1.0);
+        let mut on_time = start.clone();
+        on_time.update(fix(), 0).unwrap();
+        on_time.predict(0.1, 1).unwrap();
+        on_time.predict(0.2, 2).unwrap();
+
+        let mut late = start;
+        late.predict(0.1, 1).unwrap();
+        late.predict(0.2, 2).unwrap();
+        assert_ne!(on_time, late);
+        late.update(fix(), 0).unwrap();
+        assert_eq!(on_time, late);
+
+        // The same filter with a history that reaches further back is not the same.
+        let mut longer = Tracker::<3>::new(start_filter(), Tracking::new(), 0);
+        longer.predict(0.1, 1).unwrap();
+        let mut shorter = Tracker::<3>::new(longer.filter().clone(), Tracking::new(), 1);
+        assert_eq!(longer.filter(), shorter.filter());
+        assert_ne!(longer, shorter);
+        for rollback in [&mut longer, &mut shorter] {
+            rollback.predict(0.2, 2).unwrap();
+        }
+        assert_ne!(longer, shorter);
+        // Once both histories are full of the same steps, it is.
+        for time in 3..=5 {
+            for rollback in [&mut longer, &mut shorter] {
+                rollback.predict(0.2, time).unwrap();
+            }
+        }
+        assert_eq!(longer, shorter);
+    }
+
+    /// Readings with one stamp are fused in the order they arrive, which a late reading before
+    /// them repeats, so their order is part of the history.
+    #[test]
+    fn rollbacks_differ_in_the_order_of_one_stamp() {
+        let mut start = Tracker::<8>::new(start_filter(), Tracking::new(), 0);
+        start.predict(0.1, 1).unwrap();
+        let (fix, range) = (Reading::Position(1.4), Reading::Range(1.5));
+        let mut fix_first = start.clone();
+        fix_first.update(fix.clone(), 1).unwrap();
+        fix_first.update(range.clone(), 1).unwrap();
+        let mut range_first = start;
+        range_first.update(range, 1).unwrap();
+        range_first.update(fix, 1).unwrap();
+        assert_ne!(fix_first, range_first);
+    }
+
+    /// Writes each reading into the state as one hexadecimal digit, exactly: the state spells out
+    /// which readings were fused, and in what order. Any larger reading is refused.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Ledger;
+
+    impl Models<Point<Vector1<f64>>> for Ledger {
+        type Input = ();
+        type Measurement = u8;
+        fn predict(&self, _point: &mut Point<Vector1<f64>>, _input: &()) -> Result<(), FilterError> {
+            Ok(())
+        }
+        fn update(&self, point: &mut Point<Vector1<f64>>, digit: &u8) -> Result<(), FilterError> {
+            if *digit > 15 {
+                return Err(FilterError::Gated);
+            }
+            point.0 = point.0.map(|state| (state / 16.0).add_scalar(f64::from(*digit)));
+            Ok(())
+        }
+    }
+
+    impl PropagateEstimate<Point<Vector1<f64>>> for Ledger {
+        fn propagate(&self, state: &Vector1<f64>, _input: &()) -> Result<Vector1<f64>, FilterError> {
+            Ok(*state)
+        }
+    }
+
+    type LedgerHorizon = DelayedHorizon<Point<Vector1<f64>>, Ledger, u32, 3, 8>;
+
+    /// A ledger at $t = 20$ with its last three steps waiting, made at `origin`, up to $t = 17$, and
+    /// given `refused` readings after its first step if it has time to drop them. It is the same
+    /// estimator for any `origin` and `refused`, with its entries in other slots.
+    fn delayed_ledger(origin: u32, refused: usize) -> LedgerHorizon {
+        let mut estimator = LedgerHorizon::new(Point(Some(Vector1::new(0.0))), Ledger, origin).unwrap();
+        let mut refused = if origin < 17 { refused } else { 0 };
+        for time in (1..=20).filter(|&time| time > origin) {
+            estimator.step((), time).unwrap();
+            for _ in 0..core::mem::take(&mut refused) {
+                estimator.measure(u8::MAX, time).unwrap();
+            }
+        }
+        estimator
+    }
+
+    #[test]
+    fn delayed_horizons_compare_waiting_measurements_as_they_will_be_fused() {
+        let deliver = |estimator: &LedgerHorizon, readings: &[(u8, u32)]| {
+            let mut estimator = estimator.clone();
+            for &(digit, stamp) in readings {
+                estimator.measure(digit, stamp).unwrap();
+            }
+            estimator
+        };
+        let start = delayed_ledger(17, 0);
+        assert_eq!((start.delayed_time(), start.time()), (17, 20));
+        let expected = deliver(&start, &[(1, 18), (2, 19), (3, 19)]);
+        for (origin, refused) in [(17, 0), (16, 0), (15, 3), (12, 1)] {
+            let other = delayed_ledger(origin, refused);
+            assert_eq!(start, other);
+            // Readings with different stamps are fused in order of time, however they arrive.
+            assert_eq!(expected, deliver(&other, &[(1, 18), (2, 19), (3, 19)]));
+            assert_eq!(expected, deliver(&other, &[(2, 19), (1, 18), (3, 19)]));
+            assert_eq!(expected, deliver(&other, &[(2, 19), (3, 19), (1, 18)]));
+            // Those with one stamp are fused in order of arrival, so their order matters.
+            assert_ne!(expected, deliver(&other, &[(1, 18), (3, 19), (2, 19)]));
+            // As do a reading's value and stamp, and how many slots are taken.
+            assert_ne!(expected, deliver(&other, &[(1, 18), (2, 19), (4, 19)]));
+            assert_ne!(expected, deliver(&other, &[(1, 18), (2, 19), (3, 20)]));
+            assert_ne!(expected, deliver(&other, &[(2, 19), (3, 19)]));
+            assert_ne!(deliver(&other, &[(2, 19), (3, 19)]), expected);
+            assert_ne!(expected, deliver(&other, &[(1, 18), (2, 19), (3, 19), (3, 19)]));
+        }
+    }
+
+    mod equality_properties {
+        use proptest::prelude::*;
+        use proptest::sample::Index;
+
+        use super::{
+            Ledger, LedgerHorizon, Point, Reading, Rollback, Tracker, Tracking, Vector1, delayed_ledger, start_filter,
+        };
+
+        /// A step: an acceleration, then the readings that arrive, each a range or a position, its
+        /// value, and how many steps late it is.
+        type Step = (f64, std::vec::Vec<(bool, f64, u32)>);
+
+        fn steps() -> impl Strategy<Value = std::vec::Vec<Step>> {
+            let reading = (any::<bool>(), 0.0..20.0_f64, 0..8_u32);
+            prop::collection::vec((-0.5..0.5_f64, prop::collection::vec(reading, 0..4)), 1..20)
+        }
+
+        /// Feeds late readings to one wrapper, stamped no earlier than its horizon, and to another
+        /// the same readings on time. They must be the same wrapper.
+        fn late_equals_on_time<const N: usize>(steps: &[Step]) -> Result<(), TestCaseError> {
+            let mut late = Tracker::<N>::new(start_filter(), Tracking::new(), 0);
+            let mut on_time = late.clone();
+            let mut readings: std::vec::Vec<(Reading, u32)> = std::vec::Vec::new();
+            for (time, (acceleration, arriving)) in (1..).zip(steps) {
+                prop_assert_eq!(late.predict(*acceleration, time), Ok(()));
+                for &(range, value, back) in arriving {
+                    let reading = if range {
+                        Reading::Range(value)
+                    } else {
+                        Reading::Position(value)
+                    };
+                    let stamp = time.saturating_sub(back).max(late.horizon());
+                    prop_assert_eq!(late.update(reading.clone(), stamp), Ok(()));
+                    readings.push((reading, stamp));
+                }
+            }
+            readings.sort_by_key(|&(_, stamp)| stamp);
+            let mut readings = readings.into_iter().peekable();
+            while let Some((reading, _)) = readings.next_if(|&(_, stamp)| stamp == 0) {
+                prop_assert_eq!(on_time.update(reading, 0), Ok(()));
+            }
+            for (time, (acceleration, _)) in (1..).zip(steps) {
+                prop_assert_eq!(on_time.predict(*acceleration, time), Ok(()));
+                while let Some((reading, _)) = readings.next_if(|&(_, stamp)| stamp == time) {
+                    prop_assert_eq!(on_time.update(reading, time), Ok(()));
+                }
+            }
+            prop_assert_eq!(late, on_time);
+            Ok(())
+        }
+
+        /// A digit and its stamp, one of the last three steps of a ledger.
+        type Digit = (u8, u32);
+
+        type Arrivals = std::vec::Vec<Digit>;
+
+        fn digit() -> impl Strategy<Value = Digit> {
+            (1..4_u8, 18..=20_u32)
+        }
+
+        /// Some digits in order of arrival, and the same ones in another order, with one of them
+        /// changed or not.
+        fn arrivals() -> impl Strategy<Value = (Arrivals, Arrivals)> {
+            let digits = prop::collection::vec(digit(), 0..=6);
+            let shuffled = digits.prop_flat_map(|digits| (Just(digits.clone()), Just(digits).prop_shuffle()));
+            let change = prop::option::of((any::<Index>(), digit()));
+            (shuffled, change).prop_map(|((digits, mut shuffled), change)| {
+                if let Some((index, digit)) = change
+                    && !shuffled.is_empty()
+                {
+                    *index.get_mut(&mut shuffled) = digit;
+                }
+                (digits, shuffled)
+            })
+        }
+
+        /// Whether two estimators do the same at every step until both have fused all they hold.
+        fn same_future(mut first: LedgerHorizon, mut second: LedgerHorizon) -> bool {
+            (21..=23).all(|time| {
+                first.step((), time) == second.step((), time)
+                    && first.filter() == second.filter()
+                    && first.output() == second.output()
+            })
+        }
+
+        type LedgerRollback = Rollback<Point<Vector1<f64>>, Ledger, u32, 9>;
+
+        /// A ledger at $t = 20$ with its last nine steps stored, made at `origin`, up to $t = 11$. It
+        /// is the same rollback for any `origin`, with its entries in other slots.
+        fn stored_ledger(origin: u32) -> LedgerRollback {
+            let mut rollback = LedgerRollback::new(Point(Some(Vector1::new(0.0))), Ledger, origin);
+            for time in (1..=20).filter(|&time| time > origin) {
+                rollback.predict((), time).unwrap();
+            }
+            rollback
+        }
+
+        /// Whether one more reading, at any time still in reach, gives the same filter.
+        fn same_replays(first: &LedgerRollback, second: &LedgerRollback) -> bool {
+            let replayed = |rollback: &LedgerRollback, time| {
+                let mut rollback = rollback.clone();
+                rollback.update(15, time).map(|()| rollback.filter().clone())
+            };
+            (0..=20).all(|time| replayed(first, time) == replayed(second, time))
+        }
+
+        proptest! {
+            /// Order of arrival leaves no trace in a rollback, whether or not steps fall off.
+            #[test]
+            fn a_late_rollback_equals_the_one_on_time(steps in steps()) {
+                late_equals_on_time::<2>(&steps)?;
+                late_equals_on_time::<5>(&steps)?;
+                late_equals_on_time::<128>(&steps)?;
+            }
+
+            /// Two rollbacks are equal exactly when no later reading can tell them apart: any order
+            /// of arrival that stores the same history is equal, and any other is not.
+            #[test]
+            fn rollbacks_are_equal_when_they_replay_alike(
+                origin in 0..=11_u32,
+                (digits, shuffled) in arrivals(),
+            ) {
+                let mut first = stored_ledger(11);
+                let mut second = stored_ledger(origin);
+                for (rollback, digits) in [(&mut first, digits), (&mut second, shuffled)] {
+                    for (digit, stamp) in digits {
+                        prop_assert_eq!(rollback.update(digit, stamp), Ok(()));
+                    }
+                }
+                prop_assert_eq!(first == second, same_replays(&first, &second));
+            }
+
+            /// The same for two delayed horizons, which are equal exactly when they go on alike.
+            #[test]
+            fn delayed_horizons_are_equal_when_they_go_on_alike(
+                (origin, refused) in (12..=17_u32, 0..=8_usize),
+                (digits, shuffled) in arrivals(),
+            ) {
+                let mut first = delayed_ledger(17, 0);
+                let mut second = delayed_ledger(origin, refused);
+                for (estimator, digits) in [(&mut first, digits), (&mut second, shuffled)] {
+                    for (digit, stamp) in digits {
+                        prop_assert_eq!(estimator.measure(digit, stamp), Ok(()));
+                    }
+                }
+                prop_assert_eq!(first == second, second == first);
+                prop_assert_eq!(first == second, same_future(first, second));
+            }
+        }
     }
 }

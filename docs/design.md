@@ -191,6 +191,7 @@ This page records the decisions that shape the code.
     (equal times in the order given), and ends exactly where `update` one at a time in that
     order would. It is atomic, checks every stamp before fusing any, and takes a slice
     (`Measurement: Clone`) because ordering and storing need two passes and the core never allocates.
+    `==` compares the stored steps in order, not the ring's slots (#132).
 26. **Delayed horizon:** `fusion::DelayedHorizon<F, M, Time, const D: usize, const K: usize>`
     runs `F` (an `Estimate` with a `Manifold` state) `D` steps behind: a `D`-slot ring of
     `(time, input, output state)` and `K` unordered measurement slots (arrival-ordered), no
@@ -208,6 +209,9 @@ This page records the decisions that shape the code.
       fails every `step`. `oldest_input_mut` lets the caller repair it. Only the caller knows what
       a sane input is; dropping it inside `step` would either break the contract or hide the error,
       and leave the filter without that step's motion and noise.
+    - **Equality** ignores slots and arrival numbers (#132). Waiting measurements compare in the
+      order they will be fused: by time, then by arrival among equal times, because updates do not
+      commute exactly.
 27. **EnKF:** `ensemble::EnsembleKalmanFilter<X, S, R>` in its own `ensemble` module. Members
     are `S: AsRef<[X]> + AsMut<[X]> + Clone` (the particle filter's storage axis without
     weights: `EnsembleArray`, or the caller's own `Vec<X>`); the filter owns its RNG. `Predict` needs only

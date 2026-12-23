@@ -57,6 +57,8 @@ Both wrappers live in `fusion` and work around any filter.
     - The delayed filter can still refuse an input $D$ steps later, for a NaN noise that
       `propagate` never sees. An error changes nothing, so that input stays first in line and every
       `step` fails until you repair or replace it through `oldest_input_mut()`.
+- **Equality** (`==`) compares what a wrapper holds, not the order it arrived in. Measurements with
+  the same time are the exception: they are fused in the order they arrive, so that order counts.
 
 ```rust
 --8<-- "estimate/tests/filters_guide.rs:rollback"
