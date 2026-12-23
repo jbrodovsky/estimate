@@ -27,6 +27,7 @@ doctor:
     check cargo needed "everything" "https://rustup.rs"
     check uv "for the docs" "just user-guide, just serve" "https://docs.astral.sh/uv/"
     check cargo-tarpaulin "for coverage" "just coverage" "cargo install cargo-tarpaulin"
+    check cargo-deny "for dependencies" "just deny, just audit" "cargo install cargo-deny"
     check size "for firmware" "just bare-metal" "your system's binutils package"
     check qemu-system-arm "for firmware" "just qemu" "apt install qemu-system-arm"
     check "${RENODE:-renode}" "for firmware" "just renode" "the linux-portable archive from https://github.com/renode/renode/releases"
@@ -34,7 +35,7 @@ doctor:
     exit "$missing"
 
 # Every CI job, in order.
-ci: fmt clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu renode
+ci: fmt deny clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu renode
 
 # rustfmt: check formatting.
 fmt:
@@ -43,6 +44,16 @@ fmt:
 # Apply formatting (not a CI job; the fix for a failing `fmt`).
 fmt-fix:
     cargo fmt --all
+
+# Rules and reasons are in deny.toml. Needs `cargo install cargo-deny`.
+# dependencies: no copyleft licenses, crates.io sources only, one copy of the shared crates.
+deny:
+    cargo deny --locked check bans licenses sources
+
+# Not in `just ci`: the Audit workflow runs it weekly and when dependencies change.
+# Security advisories, yanked versions and unmaintained direct dependencies.
+audit:
+    cargo deny --locked check advisories
 
 # clippy
 clippy:

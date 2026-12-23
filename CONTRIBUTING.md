@@ -32,6 +32,7 @@ and installs nothing.
 | [just](https://github.com/casey/just) | the recipes in the [`justfile`](justfile) | `cargo install just` |
 | [uv](https://docs.astral.sh/uv/) | the user guide: `just user-guide`, `just serve` | from its site |
 | [cargo-tarpaulin](https://github.com/xd009642/tarpaulin) | `just coverage` | `cargo install cargo-tarpaulin` |
+| [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | `just deny`, `just audit` | `cargo install cargo-deny` |
 | GNU `size` | firmware sizes in `just bare-metal` | binutils, for example `apt install binutils` |
 | [QEMU](https://www.qemu.org) | `just qemu`, the battery firmware on an emulated Cortex-M4F | `apt install --no-install-recommends qemu-system-arm` |
 | [Renode](https://renode.io) 1.17 | `just renode`, the battery monitor on an emulated board and sensor | the `linux-portable` archive from its [releases](https://github.com/renode/renode/releases), then put it on the `PATH` or name it in `RENODE` |
@@ -56,6 +57,7 @@ just ci
 | Recipe       | Checks                                                                 |
 | ------------ | ---------------------------------------------------------------------- |
 | `fmt`        | `rustfmt` formatting (fix with `just fmt-fix`)                         |
+| `deny`       | cargo-deny: no copyleft licenses, crates.io sources only ([`deny.toml`](deny.toml)) |
 | `clippy`     | clippy on every crate and target, with every warning an error          |
 | `test`       | unit tests, property tests and doctests                                |
 | `examples`   | every example with a short horizon; fails if NEES/NIS leave their bounds |
