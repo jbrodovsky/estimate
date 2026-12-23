@@ -1439,8 +1439,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] if $P$ has no Cholesky factor, and [`FilterError::NonFinite`]
-    /// for a NaN or infinite entry.
+    /// [`FilterError::NonFinite`] for a NaN or infinite entry, or if $P^{-1}$ or $P^{-1} x$ overflows,
+    /// and [`FilterError::NotPositiveDefinite`] if $P$ has no Cholesky factor.
     ///
     /// # Examples
     ///
@@ -1455,6 +1455,10 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn from_mean_and_covariance(mean: &OVector<T, N>, covariance: &OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        // An infinite variance has a Cholesky factor, and would come back as Y = 0.
+        if !mean.iter().chain(covariance.iter()).all(T::is_finite) {
+            return Err(FilterError::NonFinite);
+        }
         let cholesky = Cholesky::new(symmetrize(covariance.clone())).ok_or(FilterError::NotPositiveDefinite)?;
         Self::new(cholesky.solve(mean), cholesky.inverse())
     }
@@ -1506,7 +1510,8 @@ where
     /// # Errors
     ///
     /// [`FilterError::NotPositiveDefinite`] while $Y$ is singular: some direction of the state is
-    /// still unobserved.
+    /// still unobserved, or its information is within rounding of zero in any units.
+    /// [`FilterError::NonFinite`] if $x$ overflows.
     ///
     /// # Examples
     ///
@@ -1520,7 +1525,12 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn mean(&self) -> Result<OVector<T, N>, FilterError> {
-        Ok(self.cholesky()?.solve(&self.vector))
+        let mean = self.cholesky()?.solve(&self.vector);
+        if mean.iter().all(T::is_finite) {
+            Ok(mean)
+        } else {
+            Err(FilterError::NonFinite)
+        }
     }
 
     /// The covariance $P = Y^{-1}$, once $Y$ is positive definite.
@@ -1531,7 +1541,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] while $Y$ is singular.
+    /// [`FilterError::NotPositiveDefinite`] while $Y$ is singular, as for [`mean`](Self::mean), and
+    /// [`FilterError::NonFinite`] if $P$ overflows.
     ///
     /// # Examples
     ///
@@ -1543,40 +1554,256 @@ where
     /// # Ok::<(), estimate::FilterError>(())
     /// ```
     pub fn covariance(&self) -> Result<OMatrix<T, N, N>, FilterError> {
-        Ok(self.cholesky()?.inverse())
+        let covariance = self.cholesky()?.inverse();
+        if covariance.iter().all(T::is_finite) {
+            Ok(covariance)
+        } else {
+            Err(FilterError::NonFinite)
+        }
     }
 
-    /// The Cholesky factor of $Y$, refused unless every pivot clears $16 n \varepsilon \max_i Y_{ii}$.
+    /// The Cholesky factor of $Y$, refused unless $Y$ has full rank.
     ///
-    /// A singular $Y$ propagated through a prediction picks up rounding of order
-    /// $\varepsilon \lVert Y \rVert$ and can factor anyway, which would invent a mean for an
-    /// unobserved direction; the pivot threshold rejects it.
+    /// A singular $Y$ that has been through a prediction or a sum carries rounding error and can
+    /// factor anyway, which would invent a mean for an unobserved direction, so
+    /// [`InformationRoot`] judges the rank.
     fn cholesky(&self) -> Result<Cholesky<T, N>, FilterError> {
-        let state_dim = self.vector.nrows();
-        let diagonal =
-            |matrix: &OMatrix<T, N, N>, index: usize| matrix.get((index, index)).cloned().unwrap_or_else(T::zero);
-        let largest = (0..state_dim).fold(T::zero(), |largest, index| {
-            largest.max(diagonal(&self.matrix, index).abs())
-        });
-        let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
-        let tolerance = (0..state_dim).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
-        let cholesky = Cholesky::new(self.matrix.clone()).ok_or(FilterError::NotPositiveDefinite)?;
-        let factor = cholesky.l_dirty();
-        if (0..state_dim).all(|index| {
-            let pivot = diagonal(factor, index);
-            pivot.clone() * pivot > tolerance
-        }) {
-            Ok(cholesky)
+        if InformationRoot::new(&self.matrix, self.vector.clone())?.has_full_rank() {
+            Cholesky::new(self.matrix.clone()).ok_or(FilterError::NotPositiveDefinite)
         } else {
             Err(FilterError::NotPositiveDefinite)
         }
     }
 
-    /// The point a nonlinear model is linearized at: the mean, or the origin while $Y$ is singular
-    /// (exact for linear models).
+    /// The point a nonlinear model is linearized at: the mean, or the origin while there is none
+    /// ($Y$ is singular, or the mean overflows). The origin is exact for linear models.
     fn linearization_point(&self) -> OVector<T, N> {
         self.mean().unwrap_or_else(|_| self.vector.map(|_| T::zero()))
     }
+}
+
+/// An information-form belief as a least-squares problem, one column of $A$ and one entry of $b$
+/// per observed direction.
+///
+/// ```math
+/// Y = A A^\top, \qquad y = A b, \qquad
+/// -\log p(x) = \tfrac{1}{2} \lVert A^\top x - b \rVert^2 + \text{const}
+/// ```
+///
+/// $A$ has zero columns for the directions $Y$ knows nothing about.
+struct InformationRoot<T: RealField, N: DimName>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// $A$.
+    root: OMatrix<T, N, N>,
+    /// $b$.
+    whitened: OVector<T, N>,
+}
+
+impl<T: RealField, N: DimName> InformationRoot<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// Factors $Y$ by Cholesky with pivoting, stopping where only rounding error is left.
+    ///
+    /// ```math
+    /// D^{-1} Y D^{-1} = B B^\top, \qquad A = D B, \qquad D = \operatorname{diag}(\sqrt{Y_{ii}})
+    /// ```
+    ///
+    /// The unit diagonal of $D^{-1} Y D^{-1}$ makes the result independent of the state's units.
+    /// Taking the largest pivot first keeps rounding error in the later ones near
+    /// $n \varepsilon$; in index order, two strongly correlated components would magnify it. A
+    /// direction counts as observed if its pivot is over $16 n \varepsilon$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if what is left of $D^{-1} Y D^{-1}$ is over
+    /// $\sqrt{\varepsilon}$, too much for rounding: $Y$ is indefinite.
+    fn new(matrix: &OMatrix<T, N, N>, mut vector: OVector<T, N>) -> Result<Self, FilterError> {
+        let deviation = matrix.diagonal().map(|information| information.max(T::zero()).sqrt());
+        let inverse_deviation = deviation.map(|value| if value > T::zero() { T::one() / value } else { value });
+        let mut remaining = matrix.clone();
+        for (mut column, scale) in remaining.column_iter_mut().zip(inverse_deviation.iter()) {
+            // Yᵢᵢ ≤ 0 allows no other entry in the column than zeros.
+            if *scale == T::zero() && column.iter().any(|entry| *entry != T::zero()) {
+                return Err(FilterError::NotPositiveDefinite);
+            }
+            column *= scale.clone();
+            column.component_mul_assign(&inverse_deviation);
+        }
+        vector.component_mul_assign(&inverse_deviation);
+
+        let mut root = OMatrix::<T, N, N>::zeros();
+        let mut whitened = OVector::<T, N>::zeros();
+        for (mut column, entry) in root.column_iter_mut().zip(whitened.iter_mut()) {
+            let (index, pivot) = remaining.diagonal().argmax();
+            if pivot <= rounding_tolerance::<T, N>() {
+                break;
+            }
+            let pivot_root = pivot.sqrt();
+            let pivot_column = remaining.column(index) / pivot_root.clone();
+            // b by forward substitution, in the order of the pivots.
+            *entry = vector.get(index).cloned().unwrap_or_else(T::zero) / pivot_root;
+            vector -= &pivot_column * entry.clone();
+            // C ← C − c cᵀ
+            remaining.ger(-T::one(), &pivot_column, &pivot_column, T::one());
+            column.copy_from(&pivot_column.component_mul(&deviation));
+        }
+        let largest_error = T::default_epsilon().sqrt();
+        if remaining.iter().all(|error| error.clone().abs() <= largest_error) {
+            Ok(Self { root, whitened })
+        } else {
+            Err(FilterError::NotPositiveDefinite)
+        }
+    }
+
+    /// Whether every direction is observed, so that $Y$ is positive definite.
+    fn has_full_rank(&self) -> bool {
+        self.root
+            .column_iter()
+            .all(|column| column.iter().any(|entry| *entry != T::zero()))
+    }
+
+    /// The belief after $x \leftarrow F x + L \xi$ with $\xi \sim \mathcal{N}(0, I)$.
+    ///
+    /// ```math
+    /// A A^\top \leftarrow (I + M L L^\top)^{-1} M, \qquad
+    /// A b \leftarrow (I + M L L^\top)^{-1} F^{-\top} A b, \qquad
+    /// M = F^{-\top} A A^\top F^{-1}
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if a noise column is too large to be measured against $A$.
+    fn propagate(
+        mut self,
+        inverse_transition: &OMatrix<T, N, N>,
+        noise_root: &OMatrix<T, N, N>,
+    ) -> Result<Self, FilterError> {
+        self.root = inverse_transition.tr_mul(&self.root);
+        for direction in noise_root.column_iter() {
+            self.add_noise(&direction.into_owned())?;
+        }
+        Ok(self)
+    }
+
+    /// The belief in $\bar x + x$, where this one is in $x$: $Y = A A^\top$, $y = Y \bar x + A b$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if $Y$ or $y$ overflows.
+    fn belief_about(&self, point: &OVector<T, N>) -> Result<Information<T, N>, FilterError> {
+        let matrix = &self.root * self.root.transpose();
+        let vector = &matrix * point + &self.root * &self.whitened;
+        Information::new(vector, matrix)
+    }
+
+    /// The belief after $x \leftarrow x + l \xi$ with a scalar $\xi \sim \mathcal{N}(0, 1)$.
+    ///
+    /// The old state is $x - l \xi$, so the problem gains the unknown $\xi$ and the row
+    /// $\xi = 0$. Givens rotations $\Theta$ move $\xi$ out of every other row, which then hold the
+    /// new belief:
+    ///
+    /// ```math
+    /// \Theta \begin{bmatrix} 0 & 1 & 0 \\ A^\top & -A^\top l & b \end{bmatrix}
+    ///   = \begin{bmatrix} * & * & * \\ A'^\top & 0 & b' \end{bmatrix}, \qquad
+    /// A' A'^\top = A \left( I - \frac{a a^\top}{1 + a^\top a} \right) A^\top, \quad a = A^\top l
+    /// ```
+    ///
+    /// Subtracting that last fraction instead loses everything once $a^\top a$ is over
+    /// $1 / \varepsilon$, when the noise is much larger than the old uncertainty. Rotations have
+    /// nothing to cancel, and $A' A'^\top$ is positive semi-definite whatever they round to.
+    fn add_noise(&mut self, direction: &OVector<T, N>) -> Result<(), FilterError> {
+        let projections = self.root.tr_mul(direction);
+        // The row that starts as ξ = 0: its part in x, its part in ξ and its right-hand side.
+        let mut noise_column = OVector::<T, N>::zeros();
+        let mut noise_length = T::one();
+        let mut noise_entry = T::zero();
+        for ((mut column, entry), projection) in self
+            .root
+            .column_iter_mut()
+            .zip(self.whitened.iter_mut())
+            .zip(projections.iter())
+        {
+            let length = noise_length.clone().hypot(projection.clone());
+            let cosine = noise_length / length.clone();
+            let sine = projection.clone() / length.clone();
+            let rotated_column = &column * cosine.clone() + &noise_column * sine.clone();
+            let rotated_entry = entry.clone() * cosine.clone() + noise_entry.clone() * sine.clone();
+            noise_column = noise_column * cosine.clone() - &column * sine.clone();
+            noise_entry = noise_entry * cosine - entry.clone() * sine;
+            noise_length = length;
+            column.copy_from(&rotated_column);
+            *entry = rotated_entry;
+        }
+        // An infinite length would have divided the belief away to nothing.
+        if noise_length.is_finite() {
+            Ok(())
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+}
+
+/// $16 n \varepsilon$: a few units of rounding for each term of a sum over the state, relative to
+/// terms of order one.
+fn rounding_tolerance<T: RealField, N: DimName>() -> T {
+    let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
+    (0..N::DIM).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone())
+}
+
+/// $F^{-1}$, or `None` if $F$ is singular to working precision.
+///
+/// The computed inverse $G$ is judged by its residual $R = I - F G$ and by how many digits cancel
+/// in the sums $\sum_j F_{ij} G_{ji} = 1$:
+///
+/// ```math
+/// \lvert R_{ii} \rvert \le 0.01, \qquad
+/// \sum_j \lvert F_{ij} \rvert \, \lvert G_{ji} \rvert < \frac{1}{16 n \varepsilon}
+/// ```
+///
+/// Unlike the condition number, neither depends on the state's units, which cancel in every term.
+/// The residual also catches a determinant that overflowed or lost its digits near zero.
+///
+/// One Newton step, $F^{-1} \approx G + G R$, then corrects $G$. An entry that the step cancels, to
+/// within 1%, held no correct digit and is set to zero. Where $F^{-1}$ has a zero, the row swaps of an
+/// LU inverse leave rounding instead, which would pass a little information on to a component that
+/// was never observed.
+fn accurate_inverse<T: RealField, N: DimName>(matrix: &OMatrix<T, N, N>) -> Option<OMatrix<T, N, N>>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    let mut inverse = matrix.clone().try_inverse()?;
+    let residual = OMatrix::<T, N, N>::identity() - matrix * &inverse;
+    let largest_error: T = nalgebra::convert(0.01);
+    // Every entry of the inverse is in one of these sums, and a NaN or infinite one fails them.
+    let is_accurate = matrix
+        .row_iter()
+        .zip(inverse.column_iter())
+        .zip(residual.diagonal().iter())
+        .all(|((row, column), error)| {
+            let cancellation = row
+                .iter()
+                .zip(column.iter())
+                .fold(T::zero(), |sum, (entry, inverse_entry)| {
+                    sum + (entry.clone() * inverse_entry.clone()).abs()
+                });
+            error.clone().abs() <= largest_error && cancellation * rounding_tolerance::<T, N>() < T::one()
+        });
+    if !is_accurate {
+        return None;
+    }
+    let correction = &inverse * residual;
+    inverse.zip_apply(&correction, |entry, correction| {
+        let corrected = entry.clone() + correction;
+        *entry = if corrected.clone().abs() <= entry.clone().abs() * largest_error.clone() || *entry == T::zero() {
+            T::zero()
+        } else {
+            corrected
+        };
+    });
+    Some(inverse)
 }
 
 /// One measurement's contribution to an information-form belief.
@@ -1815,7 +2042,8 @@ where
 /// ```
 ///
 /// $S$ needs the prior covariance $Y^{-1}$, which does not exist while $Y$ is singular: under an
-/// improper (partly flat) prior the evidence is not a number. Then
+/// improper (partly flat) prior the evidence is not a number. Then, and if the prior mean or
+/// covariance overflows,
 /// [`log_likelihood`](Self::log_likelihood) is `None` and
 /// [`log_marginal_likelihood`](UpdateReport::log_marginal_likelihood) returns $0$: the update
 /// contributes nothing to a summed log-likelihood. Check [`log_likelihood`](Self::log_likelihood)
@@ -1849,7 +2077,8 @@ impl<T: RealField> InformationReport<T> {
     ///
     /// # Returns
     ///
-    /// `Some` once the prior information matrix was positive definite, `None` before.
+    /// `Some` once the prior information matrix was positive definite, `None` before, or if the prior
+    /// mean or covariance overflowed.
     ///
     /// # Examples
     ///
@@ -1889,7 +2118,7 @@ impl<T: RealField> UpdateReport for InformationReport<T> {
 ///   y = y^- + H^\top R^{-1} \left( z \boxminus h(\bar x) + H \bar x \right) \\
 /// \text{predict:}\quad & M = F^{-\top} Y F^{-1}, \qquad
 ///   Y^- = (I + M Q)^{-1} M, \qquad
-///   y^- = (I + M Q)^{-1} \left( F^{-\top} y + M c \right), \quad c = f(\bar x, u) - F \bar x
+///   y^- = Y^- f(\bar x, u) + (I + M Q)^{-1} F^{-\top} \left( y - Y \bar x \right)
 /// \end{aligned}
 /// ```
 ///
@@ -1899,14 +2128,19 @@ impl<T: RealField> UpdateReport for InformationReport<T> {
 /// [`LinearizeProcess`] / [`LinearizeMeasurement`] models it is the extended information filter.
 ///
 /// - **Linearization point.** $\bar x = Y^{-1} y$, the mean, once $Y$ is positive definite. Before
-///   that it is the origin, which is exact for linear models (where $c = B u$ and
-///   $H \bar x - h(\bar x) = 0$ anywhere) but not for nonlinear ones: a nonlinear model needs
-///   enough information for a mean before its first step.
+///   that, or if the mean overflows, it is the origin, which is exact for linear models (where
+///   $f(\bar x, u) - F \bar x = B u$ and $H \bar x - h(\bar x) = 0$ anywhere) but not for nonlinear
+///   ones: a nonlinear model needs enough information for a mean before its first step.
 /// - **Prediction.** The information-form recursion above needs $F$ invertible and works with any
-///   $Y$, including $Y = 0$ (prediction adds no information, so $Y^- = 0$). If $F$ is singular
-///   and $Y$ is positive definite, it predicts in covariance form instead,
+///   $Y$, including $Y = 0$ (prediction adds no information, so $Y^- = 0$). It is computed from a
+///   square root of $Y$ without subtracting, so $Y^-$ stays accurate and positive semi-definite
+///   however large $M Q$ is. If $F$ is singular, or so close to it that $F^{-1}$ is mostly rounding
+///   error or overflows, and $Y$ is positive definite, it predicts in covariance form instead,
 ///   $Y^- = (F Y^{-1} F^\top + Q)^{-1}$. With both singular it returns
 ///   [`FilterError::NotPositiveDefinite`].
+/// - **Rank.** Whether $Y$ is positive definite is judged after scaling it to a unit diagonal, so it
+///   doesn't depend on the units of the state. A direction whose information is within rounding of
+///   zero, relative to its own components, counts as unobserved.
 /// - **Log-likelihood.** Reported only once the prior is proper; see [`InformationReport`].
 ///
 /// The state is an `OVector` ($y = Y x$ needs a vector space). On `Err` the belief is unchanged.
@@ -2083,15 +2317,14 @@ where
     P: GaussianProcess<OVector<T, N>> + LinearizeProcess<OVector<T, N>>,
     DefaultAllocator: Allocator<N> + Allocator<N, N>,
 {
-    /// M = F⁻ᵀ Y F⁻¹, Y⁻ = (I + M Q)⁻¹ M, y⁻ = (I + M Q)⁻¹ (F⁻ᵀ y + M c).
+    /// M = F⁻ᵀ Y F⁻¹, Y⁻ = (I + M Q)⁻¹ M, y⁻ = Y⁻ f(x̄, u) + (I + M Q)⁻¹ F⁻ᵀ (y − Y x̄).
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
-        let point = self.belief.linearization_point();
+        let mean = self.belief.mean();
+        let point = mean.clone().unwrap_or_else(|_| OVector::<T, N>::zeros());
         let transition_jacobian = model.transition_jacobian(&point, input)?;
         let process_noise = model.process_noise(&point, input);
         let predicted_point = model.transition(&point, input);
-        // c = f(x̄, u) − F x̄
-        let offset = predicted_point - &transition_jacobian * &point;
-        if !offset
+        if !predicted_point
             .iter()
             .chain(transition_jacobian.iter())
             .chain(process_noise.iter())
@@ -2099,29 +2332,30 @@ where
         {
             return Err(FilterError::NonFinite);
         }
-        let belief = if let Some(inverse) = transition_jacobian.clone().try_inverse() {
-            let inverse_transpose = inverse.transpose();
-            // M = F⁻ᵀ Y F⁻¹
-            let projected = symmetrize(&inverse_transpose * &self.belief.matrix * &inverse);
-            // Q = L Lᵀ and Woodbury: (I + M Q)⁻¹ = I − M L (I + Lᵀ M L)⁻¹ Lᵀ, with I + Lᵀ M L
-            // positive definite, so a Cholesky solve works for any Y and Q.
+        let information_form = if let Some(inverse_transition) = accurate_inverse(&transition_jacobian) {
             let noise_root = crate::model::semidefinite_cholesky(&process_noise)?;
-            let projected_root = &projected * &noise_root;
-            let inner = OMatrix::<T, N, N>::identity() + noise_root.transpose() * &projected_root;
-            let inner = Cholesky::new(symmetrize(inner)).ok_or(FilterError::NotPositiveDefinite)?;
-            let matrix = &projected - &projected_root * inner.solve(&projected_root.transpose());
-            let propagated = inverse_transpose * &self.belief.vector + &projected * offset;
-            let vector = &propagated - &projected_root * inner.solve(&(noise_root.transpose() * &propagated));
-            Information::new(vector, matrix)?
+            // y − Y x̄ is zero at the mean, and y at the origin.
+            let deviation = if mean.is_ok() {
+                OVector::<T, N>::zeros()
+            } else {
+                self.belief.vector.clone()
+            };
+            InformationRoot::new(&self.belief.matrix, deviation)?
+                .propagate(&inverse_transition, &noise_root)
+                .and_then(|predicted| predicted.belief_about(&predicted_point))
+                .ok()
         } else {
-            // Singular F: predict in covariance form, which needs Y positive definite.
-            let covariance = self.belief.covariance()?;
-            let predicted_covariance =
-                &transition_jacobian * covariance * transition_jacobian.transpose() + process_noise;
-            let predicted_mean = &transition_jacobian * self.belief.mean()? + offset;
-            Information::from_mean_and_covariance(&predicted_mean, &predicted_covariance)?
+            None
         };
-        self.belief = belief;
+        self.belief = if let Some(belief) = information_form {
+            belief
+        } else {
+            // F is singular, or F⁻ᵀ Y F⁻¹ overflows: predict in covariance form, which needs a mean.
+            mean?;
+            let predicted_covariance =
+                &transition_jacobian * self.belief.covariance()? * transition_jacobian.transpose() + process_noise;
+            Information::from_mean_and_covariance(&predicted_point, &predicted_covariance)?
+        };
         Ok(())
     }
 }
@@ -2142,10 +2376,12 @@ where
 
     /// Y = Y⁻ + Hᵀ R⁻¹ H, y = y⁻ + Hᵀ R⁻¹ (z ⊟ h(x̄) + H x̄).
     fn update(&mut self, model: &H, measurement: &H::Z) -> Result<InformationReport<T>, FilterError> {
-        let point = self.belief.linearization_point();
+        let mean = self.belief.mean();
+        let point = mean.clone().unwrap_or_else(|_| OVector::<T, N>::zeros());
         let contribution = InformationContribution::from_measurement(model, measurement, &point)?;
-        // log p(z | z_{1:k−1}) from S = H Y⁻¹ Hᵀ + R, only with a proper prior.
-        let log_likelihood = match self.belief.covariance() {
+        // log p(z | z_{1:k−1}) from S = H Y⁻¹ Hᵀ + R, only with a proper prior. The innovation is
+        // about the mean, so P alone is not enough.
+        let log_likelihood = match mean.and_then(|_| self.belief.covariance()) {
             Ok(covariance) => {
                 let linearized = Linearized::new(model, measurement, &point)?;
                 let measurement_noise = linearized.noise.l() * linearized.noise.l().transpose();
@@ -2215,7 +2451,8 @@ where
 mod tests {
     use core::f64::consts::PI;
 
-    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix3, SVector, Vector1, Vector2, Vector3};
+    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix3, SMatrix, SVector, Vector1, Vector2, Vector3};
+    use proptest::prelude::*;
 
     use super::{Ekf, Kf};
     use crate::FilterError;
@@ -3262,5 +3499,445 @@ mod tests {
         let before = filter.clone();
         assert_eq!(filter.fuse(&huge), Err(FilterError::NonFinite));
         assert_eq!(filter, before);
+    }
+
+    // ---- Information filter: rounding, units and overflow (#119, #120) ----
+
+    /// $x \leftarrow F x + w$ with no input.
+    fn drift<T: nalgebra::RealField, const N: usize>(
+        transition: SMatrix<T, N, N>,
+        process_noise: SMatrix<T, N, N>,
+    ) -> LinearProcess<T, nalgebra::Const<N>, nalgebra::U0> {
+        LinearProcess::new(transition, SMatrix::zeros(), process_noise).unwrap()
+    }
+
+    /// The scalar belief $Y = y =$ `information` (so $x = 1$) after $x \leftarrow F x + w$.
+    fn predicted_scalar<T: nalgebra::RealField + Copy>(information: T, transition: T, process_noise: T) -> (T, T) {
+        let belief = Information::new(Vector1::new(information), Matrix1::new(information)).unwrap();
+        let mut filter = InformationFilter::new(belief);
+        filter
+            .predict(
+                &drift(Matrix1::new(transition), Matrix1::new(process_noise)),
+                &SVector::zeros(),
+            )
+            .unwrap();
+        (filter.belief().matrix().x, filter.belief().vector().x)
+    }
+
+    /// Y⁻ = 1/(F²/Y + Q) and y⁻ = Y⁻ F, however much larger F⁻ᵀ Y F⁻¹ is than Q⁻¹.
+    #[test]
+    fn information_prediction_does_not_cancel() {
+        for exponent in -30_i32..=300 {
+            let information = 10.0_f64.powi(exponent);
+            let expected = 1.0 / (1.0 / information + 1.0);
+            let (matrix, vector) = predicted_scalar(information, 1.0, 1.0);
+            assert!((matrix / expected - 1.0).abs() < 1e-15, "Y = {information}: {matrix}");
+            assert!((vector / expected - 1.0).abs() < 1e-15, "Y = {information}: {vector}");
+        }
+        for exponent in -30_i32..=37 {
+            let information = 10.0_f32.powi(exponent);
+            let expected = 1.0 / (1.0 / information + 1.0);
+            let (matrix, vector) = predicted_scalar(information, 1.0, 1.0);
+            assert!((matrix / expected - 1.0).abs() < 1e-6, "Y = {information}: {matrix}");
+            assert!((vector / expected - 1.0).abs() < 1e-6, "Y = {information}: {vector}");
+        }
+        // The same M from a damped mode.
+        for transition in [1e-3_f64, 1e-8, 1e-9, 1e-30, 1e-150] {
+            let (matrix, vector) = predicted_scalar(1.0, transition, 1.0);
+            assert!((matrix - 1.0 / (1.0 + transition * transition)).abs() < 1e-15);
+            assert!((vector / (matrix * transition) - 1.0).abs() < 1e-15);
+        }
+    }
+
+    /// F⁻¹ overflows, or nalgebra's determinant does, but the predicted belief is ordinary.
+    #[test]
+    fn information_prediction_survives_an_inverse_that_overflows() {
+        let (matrix, vector) = predicted_scalar(1.0_f64, 1e-310, 1.0);
+        assert_eq!(matrix, 1.0);
+        assert!(vector.abs() < 1e-300);
+        // F⁻¹ is finite but F⁻ᵀ √Y is not.
+        let (matrix, _) = predicted_scalar(1e20_f64, 1e-305, 1.0);
+        assert_eq!(matrix, 1.0);
+        // det F = 1e40 is infinite in f32, and cofactors over it are 0: Y⁻ = 0 instead of 1/2.
+        let belief = Information::new(nalgebra::Vector4::zeros(), nalgebra::Matrix4::identity() * 1e20_f32).unwrap();
+        let mut filter = InformationFilter::new(belief);
+        let growth = drift(nalgebra::Matrix4::identity() * 1e10, nalgebra::Matrix4::identity());
+        filter.predict(&growth, &SVector::zeros()).unwrap();
+        assert!((filter.belief().matrix() - nalgebra::Matrix4::identity() * 0.5).norm() < 1e-6);
+    }
+
+    /// F is singular but rounding gives it a determinant, so its "inverse" is noise.
+    #[test]
+    fn information_filter_predicts_through_a_numerically_singular_transition() {
+        let transition = Matrix2::new(0.1, 0.3, 0.7, 2.1);
+        assert!(
+            transition.try_inverse().is_some(),
+            "the inverse must exist to be useless"
+        );
+        let collapse = drift(transition, Matrix2::identity() * 0.1);
+        let (mean, covariance) = (Vector2::new(1.0, 2.0), Matrix2::new(1.0, 0.2, 0.2, 0.5));
+        let mut kalman = Kf::new(mean, Dense::new(covariance).unwrap()).unwrap();
+        let mut information =
+            InformationFilter::new(Information::from_mean_and_covariance(&mean, &covariance).unwrap());
+        kalman.predict(&collapse, &SVector::zeros()).unwrap();
+        information.predict(&collapse, &SVector::zeros()).unwrap();
+        assert_matches_kalman(&information, &kalman);
+    }
+
+    /// Dimension zero has nothing to know, and every step on it succeeds.
+    #[test]
+    fn information_filter_accepts_an_empty_state() {
+        let mut filter = InformationFilter::new(
+            Information::new(SVector::<f64, 0>::zeros(), SMatrix::<f64, 0, 0>::zeros()).unwrap(),
+        );
+        filter
+            .predict(&drift(SMatrix::zeros(), SMatrix::zeros()), &SVector::zeros())
+            .unwrap();
+        assert_eq!(filter.estimate(), Ok(SVector::zeros()));
+    }
+
+    /// An indefinite Y is not a belief, whatever its units, and rounding below zero is not indefinite.
+    #[test]
+    fn information_rejects_an_indefinite_matrix() {
+        for matrix in [
+            Matrix2::new(1.0, 0.0, 0.0, -1.0),
+            Matrix2::new(1e12, 0.0, 0.0, -1e-12),
+            Matrix2::new(0.0, 1.0, 1.0, 0.0),
+            Matrix2::new(1.0, 2.0, 2.0, 1.0),
+        ] {
+            let mut filter = InformationFilter::new(Information::new(Vector2::zeros(), matrix).unwrap());
+            let before = filter.clone();
+            assert_eq!(filter.belief().mean(), Err(FilterError::NotPositiveDefinite));
+            assert_eq!(
+                filter.predict(
+                    &drift(Matrix2::identity(), Matrix2::identity() * 0.1),
+                    &SVector::zeros()
+                ),
+                Err(FilterError::NotPositiveDefinite)
+            );
+            assert_eq!(filter, before);
+        }
+        let rounded = Matrix2::new(1.0, 1.0, 1.0, 1.0 - 1e-15);
+        let mut filter = InformationFilter::new(Information::new(Vector2::zeros(), rounded).unwrap());
+        assert_eq!(filter.belief().mean(), Err(FilterError::NotPositiveDefinite));
+        filter
+            .predict(&drift(Matrix2::identity(), Matrix2::identity()), &SVector::zeros())
+            .unwrap();
+        assert!((filter.belief().matrix() - Matrix2::from_element(1.0 / 3.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn information_from_a_non_finite_moment_is_an_error() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                Information::from_mean_and_covariance(&Vector1::new(1.0), &Matrix1::new(bad)),
+                Err(FilterError::NonFinite)
+            );
+            assert_eq!(
+                Information::from_mean_and_covariance(&Vector1::new(bad), &Matrix1::new(1.0)),
+                Err(FilterError::NonFinite)
+            );
+            assert_eq!(
+                Information::from_mean_and_covariance(&Vector2::zeros(), &Matrix2::new(1.0, 0.0, 0.0, bad)),
+                Err(FilterError::NonFinite)
+            );
+        }
+        // P is finite, but P⁻¹ is not.
+        assert_eq!(
+            Information::from_mean_and_covariance(&Vector1::new(0.0), &Matrix1::new(1e-310)),
+            Err(FilterError::NonFinite)
+        );
+    }
+
+    /// F P Fᵀ overflows, which must not turn into "nothing known" about the first component.
+    #[test]
+    fn information_filter_reports_an_overflow_through_a_singular_transition() {
+        let mut filter = InformationFilter::new(Information::new(Vector2::new(1.0, 1.0), Matrix2::identity()).unwrap());
+        let before = filter.clone();
+        let blow_up = drift(Matrix2::new(1e200, 1e200, 0.0, 0.0), Matrix2::identity());
+        assert_eq!(filter.predict(&blow_up, &SVector::zeros()), Err(FilterError::NonFinite));
+        assert_eq!(filter, before);
+    }
+
+    #[test]
+    fn information_moments_that_overflow_are_errors() {
+        let faint = Information::new(Vector1::new(1e200_f64), Matrix1::new(1e-200)).unwrap();
+        assert_eq!(faint.mean(), Err(FilterError::NonFinite));
+        assert_eq!(InformationFilter::new(faint).estimate(), Err(FilterError::NonFinite));
+        let subnormal = Information::new(
+            Vector2::new(1.0_f64, -1.0),
+            Matrix2::new(1e-309, 0.5e-309, 0.5e-309, 1e-309),
+        )
+        .unwrap();
+        assert_eq!(subnormal.mean(), Err(FilterError::NonFinite));
+        assert_eq!(subnormal.covariance(), Err(FilterError::NonFinite));
+    }
+
+    /// With linear models the filter doesn't need the mean, so a mean that overflows stops nothing.
+    #[test]
+    fn information_filter_runs_on_when_the_mean_overflows() {
+        let belief = Information::new(Vector1::new(1e200_f64), Matrix1::new(1e-200)).unwrap();
+        let mut filter = InformationFilter::new(belief);
+        filter
+            .predict(&drift(Matrix1::new(2.0), Matrix1::new(1.0)), &SVector::zeros())
+            .unwrap();
+        // x ← 2x: Y⁻ = Y/4 and y⁻ = y/2.
+        assert!((filter.belief().matrix().x / 0.25e-200 - 1.0).abs() < 1e-14);
+        assert!((filter.belief().vector().x / 0.5e200 - 1.0).abs() < 1e-14);
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1.0)).unwrap();
+        let report = filter.update(&sensor, &Vector1::new(3.0)).unwrap();
+        // The innovation z − H x̄ overflows too, so there is no evidence to report.
+        assert_eq!(report.log_likelihood(), None);
+        assert_eq!(filter.belief().matrix().x, 1.0);
+    }
+
+    /// Full rank is a matter of correlation, not of units.
+    #[test]
+    fn information_in_mixed_units_has_a_mean() {
+        let diagonal = nalgebra::Vector6::new(1e4_f32, 1e4, 1e4, 0.1, 0.1, 0.1);
+        let mixed = Information::new(nalgebra::Vector6::zeros(), nalgebra::Matrix6::from_diagonal(&diagonal)).unwrap();
+        assert_eq!(mixed.mean(), Ok(nalgebra::Vector6::zeros()));
+        let expected = nalgebra::Matrix6::from_diagonal(&diagonal.map(f32::recip));
+        assert!((mixed.covariance().unwrap() - expected).norm() < 1e-5);
+        let extreme = Information::new(Vector2::new(1e30, 1e-30), Matrix2::new(1e30, 0.0, 0.0, 1e-30)).unwrap();
+        assert!((extreme.mean().unwrap() - Vector2::new(1.0, 1.0)).norm() < 1e-14);
+    }
+
+    /// Five coupled velocities are measured, and the position they drive never is. With six states
+    /// nalgebra inverts F by LU, whose row swaps leave rounding where F⁻¹ is zero.
+    #[test]
+    fn rounding_in_the_inverse_never_observes_a_component() {
+        let mut transition = SMatrix::<f64, 6, 6>::identity() * 0.9;
+        for (index, entry) in transition.fixed_view_mut::<5, 5>(0, 0).iter_mut().enumerate() {
+            *entry += 0.3 / f64::from(u8::try_from(index + 3).unwrap());
+        }
+        transition
+            .fixed_view_mut::<1, 5>(5, 0)
+            .copy_from(&nalgebra::RowVector5::new(2.3, 3.1, 1.7, 2.9, 3.7));
+        let noise_in_the_inverse = transition.try_inverse().unwrap().fixed_view::<5, 1>(0, 5).norm();
+        assert!(noise_in_the_inverse > 0.0, "nothing to test");
+        let motion = drift(transition, SMatrix::identity());
+        let sensor = LinearMeasurement::new(SMatrix::<f64, 5, 6>::identity(), SMatrix::identity()).unwrap();
+        let mut filter = InformationFilter::new(Information::new(SVector::zeros(), SMatrix::zeros()).unwrap());
+        for _ in 0..50 {
+            filter.predict(&motion, &SVector::zeros()).unwrap();
+            filter.update(&sensor, &SVector::repeat(1.0)).unwrap();
+            assert_eq!(filter.belief().matrix().column(5).norm(), 0.0);
+            assert_eq!(filter.estimate(), Err(FilterError::NotPositiveDefinite));
+        }
+    }
+
+    /// Units for three state components: $D = \operatorname{diag}(10^{e_i})$ with
+    /// $\lvert e_i \rvert$ below `largest_exponent`.
+    fn units(largest_exponent: f64) -> impl Strategy<Value = Matrix3<f64>> {
+        prop::array::uniform3(-largest_exponent..largest_exponent).prop_map(|exponents| {
+            Matrix3::from_diagonal(&Vector3::from(exponents.map(|exponent| 10.0_f64.powf(exponent))))
+        })
+    }
+
+    fn entries<const R: usize, const C: usize>(bound: f64) -> impl Strategy<Value = SMatrix<f64, R, C>> {
+        prop::array::uniform::<_, R>(prop::array::uniform::<_, C>(-bound..bound))
+            .prop_map(|rows| SMatrix::from_fn(|row, column| rows[row][column]))
+    }
+
+    /// $I + E$ with $\lVert E \rVert_\infty < 1$, so never singular.
+    fn invertible() -> impl Strategy<Value = Matrix3<f64>> {
+        entries::<3, 3>(0.3).prop_map(|perturbation| Matrix3::identity() + perturbation)
+    }
+
+    proptest! {
+        /// The filter and the KF agree on random linear-Gaussian problems, in any units: Q of rank
+        /// 0 to 3, F singular or not, and an input.
+        #[test]
+        fn information_filter_matches_kf_in_mixed_units(
+            units in units(1.5),
+            initial_factor in invertible(),
+            initial_mean in entries::<3, 1>(3.0),
+            singular_transition in any::<bool>(),
+            process_noise_rank in 0..=3_usize,
+            steps in prop::collection::vec(
+                (invertible(), entries::<3, 1>(2.0), invertible(), entries::<1, 3>(2.0), -5.0..5.0_f64),
+                1..8,
+            ),
+        ) {
+            let inverse_units = units.map_diagonal(f64::recip);
+            let inverse_units = Matrix3::from_diagonal(&inverse_units);
+            let covariance = units * initial_factor * initial_factor.transpose() * units;
+            let mean = units * initial_mean;
+            let mut kalman = Kf::new(mean, Dense::new(covariance)?)?;
+            let mut information = InformationFilter::new(Information::from_mean_and_covariance(&mean, &covariance)?);
+            for (mut transition, input, mut noise_factor, observation, measurement) in steps {
+                if singular_transition {
+                    // Drops the last component, which then needs process noise to stay uncertain.
+                    transition.column_mut(2).fill(0.0);
+                    transition.row_mut(2).fill(0.0);
+                    noise_factor = Matrix3::identity() * 0.5;
+                } else {
+                    noise_factor.column_iter_mut().skip(process_noise_rank).for_each(|mut column| column.fill(0.0));
+                }
+                let motion = LinearProcess::new(
+                    units * transition * inverse_units,
+                    units,
+                    units * noise_factor * noise_factor.transpose() * units,
+                )?;
+                kalman.predict(&motion, &input)?;
+                information.predict(&motion, &input)?;
+                let sensor = LinearMeasurement::new(observation * inverse_units, Matrix1::new(0.5))?;
+                let expected = kalman.update(&sensor, &Vector1::new(measurement))?;
+                let report = information.update(&sensor, &Vector1::new(measurement))?;
+                // Compared without units.
+                let mean_error = inverse_units * (information.estimate()? - kalman.belief().mean());
+                let covariance_error = inverse_units
+                    * (information.belief().covariance()? - kalman.belief().covariance().dense())
+                    * inverse_units;
+                prop_assert!(mean_error.norm() < 1e-7, "mean off by {mean_error}");
+                prop_assert!(covariance_error.norm() < 1e-7, "covariance off by {covariance_error}");
+                let log_likelihood = report.log_likelihood().unwrap();
+                prop_assert!((log_likelihood - expected.log_marginal_likelihood()).abs() < 1e-6);
+            }
+        }
+
+        /// Y⁻ and y⁻ against (F Y⁻¹ Fᵀ + Q)⁻¹ worked out in f64, for an f32 filter whose Y is up to
+        /// 10⁸ times Q⁻¹ (ten times 1/ε) or as much smaller, with Q of any rank.
+        #[test]
+        fn information_prediction_is_accurate_at_every_scale(
+            units in units(0.5),
+            factor in invertible(),
+            transition in invertible(),
+            noise_factor in invertible(),
+            process_noise_rank in 0..=3_usize,
+            information_exponent in -8.0..8.0_f64,
+            mean in entries::<3, 1>(3.0),
+        ) {
+            let inverse_units = Matrix3::from_diagonal(&units.map_diagonal(f64::recip));
+            let mut noise_factor = noise_factor;
+            noise_factor.column_iter_mut().skip(process_noise_rank).for_each(|mut column| column.fill(0.0));
+            let matrix = inverse_units * factor * factor.transpose() * inverse_units * 10.0_f64.powf(information_exponent);
+            let transition = units * transition * inverse_units;
+            let process_noise = units * noise_factor * noise_factor.transpose() * units;
+            let mean = units * mean;
+
+            let belief = Information::new((matrix * mean).cast::<f32>(), matrix.cast::<f32>())?;
+            let mut filter = InformationFilter::new(belief);
+            filter.predict(&drift(transition.cast::<f32>(), process_noise.cast::<f32>()), &SVector::zeros())?;
+
+            let covariance = transition * matrix.try_inverse().unwrap() * transition.transpose() + process_noise;
+            // Unit diagonal first, so that the reference's own inverse is accurate.
+            let scale = Matrix3::from_diagonal(&covariance.map_diagonal(|variance| variance.sqrt().recip()));
+            let expected = scale * (scale * covariance * scale).cholesky().unwrap().inverse() * scale;
+            let deviation = Matrix3::from_diagonal(&expected.map_diagonal(|information| information.sqrt().recip()));
+            let matrix_error = deviation * (filter.belief().matrix().cast::<f64>() - expected) * deviation;
+            prop_assert!(matrix_error.norm() < 1e-3, "matrix off by {matrix_error}");
+            // y⁻ᵢ is a sum of Y⁻ᵢⱼ x⁻ⱼ, so rounding is relative to the size of those terms.
+            let predicted_mean = transition * mean;
+            let vector_error = deviation * (filter.belief().vector().cast::<f64>() - expected * predicted_mean);
+            let terms = (deviation * expected.abs() * predicted_mean.abs()).norm();
+            prop_assert!(vector_error.norm() <= 1e-3 * terms, "vector off by {vector_error} of {terms}");
+        }
+
+        /// A direction that is never observed never gets a mean, whatever units and coordinates
+        /// hide it, and the filter keeps running. Once it is observed, the mean appears.
+        ///
+        /// Everything is a small multiple of a power of two, so F and H hold no rounding error that
+        /// would observe the direction for real. ξ₃ doesn't decay, as F⁻¹ would then magnify the
+        /// rounding in which direction is the unobserved one.
+        #[test]
+        fn rounding_never_observes_a_direction(
+            unit_exponents in prop::array::uniform3(-8..=8_i32),
+            coordinates in prop::array::uniform3(-2..=2_i32),
+            decay in prop::array::uniform2(1..=5_i32),
+            unobserved_growth in 4..=5_i32,
+            coupling in -4..=4_i32,
+            noise_scale in -8.0..2.0_f64,
+            measurements in prop::collection::vec((prop::array::uniform2(-16..=16_i32), -5.0..5.0_f64), 3..30),
+        ) {
+            // x = D C ξ, where ξ₃ is unobserved, evolves on its own and is not mixed into ξ₁ and ξ₂.
+            let units = Matrix3::from_diagonal(&Vector3::from(unit_exponents.map(|exponent| 2.0_f64.powi(exponent))));
+            let [first, second, third] = coordinates.map(|entry| f64::from(entry) / 2.0);
+            let basis = units
+                * Matrix3::new(1.0, 0.0, 0.0, first, 1.0, 0.0, second, third, 1.0)
+                * Matrix3::new(1.0, third, second, 0.0, 1.0, first, 0.0, 0.0, 1.0);
+            let inverse_basis = basis.try_inverse().unwrap();
+            prop_assert_eq!(basis * inverse_basis, Matrix3::identity());
+            let [first, second] = decay.map(|entry| f64::from(entry) / 4.0);
+            let third = f64::from(unobserved_growth) / 4.0;
+            let coupling = f64::from(coupling) / 8.0;
+            let transition = Matrix3::new(first, coupling, 0.0, 0.0, second, 0.0, coupling, 0.0, third);
+            let motion = drift(
+                basis * transition * inverse_basis,
+                basis * basis.transpose() * 10.0_f64.powf(noise_scale),
+            );
+            let mut filter = InformationFilter::new(Information::new(Vector3::zeros(), Matrix3::zeros())?);
+            for (observed, measurement) in measurements {
+                filter.predict(&motion, &SVector::zeros())?;
+                let [first, second] = observed.map(|entry| f64::from(entry) / 8.0);
+                let observation = nalgebra::Matrix1x3::new(first, second, 0.0) * inverse_basis;
+                let report = filter.update(
+                    &LinearMeasurement::new(observation, Matrix1::new(1.0))?,
+                    &Vector1::new(measurement),
+                )?;
+                prop_assert_eq!(report.log_likelihood(), None);
+                prop_assert_eq!(filter.estimate(), Err(FilterError::NotPositiveDefinite));
+                prop_assert_eq!(filter.belief().covariance(), Err(FilterError::NotPositiveDefinite));
+            }
+            for observed in [Vector3::<f64>::x(), Vector3::y(), Vector3::z()] {
+                let observation = observed.transpose() * inverse_basis;
+                filter.update(&LinearMeasurement::new(observation, Matrix1::new(1.0))?, &Vector1::new(1.0))?;
+            }
+            prop_assert!(filter.estimate().is_ok());
+        }
+
+        /// A third component that the first two don't depend on, and that is never observed, leaves
+        /// them as a filter without it has them, although only that filter ever has a mean.
+        #[test]
+        fn an_unobserved_component_does_not_change_the_others(
+            transition in invertible(),
+            noise_factor in invertible(),
+            noise_exponent in -3.0..3.0_f64,
+            steps in prop::collection::vec((entries::<3, 1>(2.0), entries::<1, 2>(2.0), -5.0..5.0_f64), 3..15),
+        ) {
+            let mut transition = transition;
+            transition.fixed_view_mut::<2, 1>(0, 2).fill(0.0);
+            let process_noise = noise_factor * noise_factor.transpose() * 10.0_f64.powf(noise_exponent);
+            let motion = LinearProcess::new(transition, Matrix3::identity(), process_noise)?;
+            let smaller_motion = LinearProcess::new(
+                transition.fixed_view::<2, 2>(0, 0).into_owned(),
+                Matrix2::identity(),
+                process_noise.fixed_view::<2, 2>(0, 0).into_owned(),
+            )?;
+            let mut filter = InformationFilter::new(Information::new(Vector3::zeros(), Matrix3::zeros())?);
+            let mut smaller = InformationFilter::new(Information::new(Vector2::zeros(), Matrix2::zeros())?);
+            for (input, observation, measurement) in steps {
+                filter.predict(&motion, &input)?;
+                smaller.predict(&smaller_motion, &input.xy())?;
+                let (matrix, vector) = (filter.belief().matrix(), filter.belief().vector());
+                let (expected_matrix, expected_vector) = (smaller.belief().matrix(), smaller.belief().vector());
+                let matrix_error = matrix.fixed_view::<2, 2>(0, 0) - expected_matrix;
+                let vector_error = vector.fixed_rows::<2>(0) - expected_vector;
+                prop_assert!(matrix_error.norm() <= 1e-9 * expected_matrix.norm(), "Y off by {matrix_error}");
+                // A mean of up to about 30 from inputs, measurements and weak observations.
+                prop_assert!(vector_error.norm() <= 1e-7 * expected_matrix.norm(), "y off by {vector_error}");
+                prop_assert!(matrix.column(2).norm() == 0.0);
+                prop_assert!(vector.z == 0.0);
+                let measurement = Vector1::new(measurement);
+                let wide = nalgebra::Matrix1x3::new(observation.x, observation.y, 0.0);
+                filter.update(&LinearMeasurement::new(wide, Matrix1::new(0.1))?, &measurement)?;
+                smaller.update(&LinearMeasurement::new(observation, Matrix1::new(0.1))?, &measurement)?;
+            }
+            prop_assert!(filter.estimate().is_err());
+        }
+
+        /// Whether Y has full rank doesn't depend on the units.
+        #[test]
+        fn information_rank_does_not_depend_on_units(units in units(8.0), factor in invertible()) {
+            let inverse_units = Matrix3::from_diagonal(&units.map_diagonal(f64::recip));
+            let full = inverse_units * factor * factor.transpose() * inverse_units;
+            let mean = units * Vector3::new(1.0, -2.0, 3.0);
+            let belief = Information::new(full * mean, full)?;
+            prop_assert!((inverse_units * (belief.mean()? - mean)).norm() < 1e-9);
+            let observed = inverse_units * factor.fixed_columns::<2>(0);
+            let partial = Information::new(Vector3::zeros(), observed * observed.transpose())?;
+            prop_assert_eq!(partial.mean(), Err(FilterError::NotPositiveDefinite));
+        }
     }
 }

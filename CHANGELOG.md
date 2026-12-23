@@ -8,6 +8,18 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `gaussian::InformationFilter::predict` no longer loses the belief, or makes $Y$ negative, when the
+  prior is far more certain than the process noise (#119). It works on a square root of $Y$ and never
+  subtracts. An $F$ whose inverse overflows, or is only rounding error, now takes the covariance-form
+  fallback.
+- `gaussian::Information` (#120): `from_mean_and_covariance` returns `NonFinite` for a NaN or infinite
+  entry instead of `Ok` with $Y = 0$ or `NotPositiveDefinite`, and `mean` and `covariance` return
+  `NonFinite` when they overflow. A mean that overflows no longer stops a filter with linear models.
+  Whether $Y$ has full rank no longer depends on the state's units, so beliefs in mixed units have a
+  mean, and an indefinite $Y$ is an error in `predict`.
+
 ## [0.4.1] - 2026-12-22
 
 Tools to tell whether a filter is working: a measurement gate, consistency statistics and health

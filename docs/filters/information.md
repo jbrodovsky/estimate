@@ -23,9 +23,11 @@ $$
   y = y^- + H^\top R^{-1} \left( z \boxminus h(\bar x) + H \bar x \right) \\
 \text{predict:}\quad & M = F^{-\top} Y F^{-1}, \qquad
   Y^- = (I + M Q)^{-1} M, \qquad
-  y^- = (I + M Q)^{-1} \left( F^{-\top} y + M c \right), \quad c = f(\bar x, u) - F \bar x
+  y^- = Y^- f(\bar x, u) + (I + M Q)^{-1} F^{-\top} \left( y - Y \bar x \right)
 \end{aligned}
 $$
+
+At the mean $y - Y \bar x = 0$, so $y^-$ is just $Y^-$ times the predicted mean.
 
 **Assumptions:** those of the [KF/EKF](kalman.md), plus a vector-space state ($y = Y x$ needs
 one). Use it when you start with no prior, or fuse many independent sensors or nodes; otherwise
@@ -40,12 +42,16 @@ the covariance-form KF is simpler.
 - **Distributed fusion:** `filter.contribution(&model, &measurement)?` returns an
   `InformationContribution` $(\Delta y, \Delta Y)$; `combined` sums contributions and
   `filter.fuse(&total)?` adds them to the belief. `update` does both in one call.
-- **Linearization point:** the mean once $Y$ is positive definite, the origin before that. That is
-  exact for linear models, but a nonlinear model needs enough information for a mean before its
-  first step.
-- **Prediction:** needs $F$ invertible, and works for any $Y$ including $0$. If $F$ is singular and
-  $Y$ is positive definite it predicts in covariance form instead; with both singular it returns
-  `FilterError::NotPositiveDefinite`.
+- **Mean and covariance:** `mean()` and `covariance()` return `FilterError::NotPositiveDefinite`
+  while some direction of the state is unobserved, whatever units the state is in, and
+  `FilterError::NonFinite` if the result overflows.
+- **Linearization point:** the mean once $Y$ is positive definite, the origin before that or if the
+  mean overflows. That is exact for linear models, but a nonlinear model needs enough information
+  for a mean before its first step.
+- **Prediction:** needs $F$ invertible, and works for any $Y$ including $0$. It never subtracts, so
+  $Y^-$ is accurate even when the prior is far more certain than the process noise. If $F$ is
+  singular to working precision and $Y$ is positive definite it predicts in covariance form instead;
+  with both singular it returns `FilterError::NotPositiveDefinite`.
 - **Log-likelihood** is reported only once the prior is proper.
 
 ```rust

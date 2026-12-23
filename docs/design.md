@@ -163,12 +163,24 @@ This page records the decisions that shape the code.
 24. **Information filter:** `gaussian::InformationFilter<T, N>` on `OVector` states only
     ($y = Y x$ needs a vector space), needing `Gaussian` + `Linearize` models like the EKF.
     Belief `Information { vector, matrix }`, where $Y = 0$ is valid; `mean()`/`covariance()`
-    return `NotPositiveDefinite` until every Cholesky pivot of $Y$ clears $16 n \varepsilon \max
-    Y_{ii}$, so rounding cannot invent a mean for an unobserved direction. Models are linearized
-    at the mean, or at the origin while there is none (exact for linear models). Predict uses
-    $Y^- = (I + MQ)^{-1} M$, $M = F^{-\top} Y F^{-1}$, with $(I + MQ)^{-1}$ by Woodbury on
-    $Q = L L^\top$ (a Cholesky solve; any $Y$, any rank of $Q$); with $F$ singular it falls back
-    to covariance form, which needs $Y$ positive definite. An update is
+    return `NotPositiveDefinite` until every pivot of $Y$, scaled to a unit diagonal and factored
+    largest pivot first, clears $16 n \varepsilon$, so rounding cannot invent a mean for an
+    unobserved direction and units don't matter (#120). Models are linearized at the mean, or at the
+    origin while there is none (exact for linear models). Predict is
+    $Y^- = (I + MQ)^{-1} M$, $M = F^{-\top} Y F^{-1}$, computed on a square root $Y = A A^\top$ from
+    the same factorization: $A \leftarrow F^{-\top} A$, then each column of $Q = L L^\top$ is
+    rotated in by Givens rotations (any rank of $Y$ and of $Q$).
+    - **Rejected (#119):** Woodbury on $Q$, which subtracts two numbers of size $M$ and leaves nothing
+      once $MQ > 1/\varepsilon$; and $A (I + A^\top Q A)^{-1} A^\top$, which subtracts nothing but
+      loses the $I$, and with it the Cholesky factor, when $MQ > 1/\varepsilon$ and $Q$ is singular.
+    - **$F^{-1}$** is used if its residual and the cancellation in $F F^{-1}$, both free of units, say
+      it has correct digits. Otherwise, or if it overflows, predict falls back to covariance form,
+      which needs $Y$ positive definite. One Newton step corrects it and clears the rounding that an
+      LU inverse leaves in place of zeros: a rank test without units would take that for information.
+    - **Limit:** an unobserved direction that decays by $\lambda$ a step has its orientation in $Y$
+      blurred by rounding that grows as $\lambda^{-k}$ until the other directions are observed again.
+
+    An update is
     `fuse(contribution(model, z))`; `InformationContribution`s add with `combined`, for
     decentralized fusion in any order. `InformationReport::log_likelihood()` is `Option<T>`:
     `None` under an improper prior, where `log_marginal_likelihood()` returns $0$.
