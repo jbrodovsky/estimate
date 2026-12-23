@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | the average NIS over a window of updates | over- or underconfident | [`NisMonitor`] |
 //! | rejections in a row by a gate | a sensor and the filter disagree | [`Gate::consecutive_rejections`](crate::gate::Gate::consecutive_rejections) |
-//! | each variance against the caller's limit | too uncertain to use | [`UncertaintyLimits`] |
+//! | each variance against the caller's limit | too uncertain to use, or corrupt | [`UncertaintyLimits`] |
 //! | $N_{\text{eff}} / N$ | particle weights degenerate | [`ParticleReport::effective_fraction`](crate::particle::ParticleReport::effective_fraction) |
 //! | errors in a row | the filter is failing | [`FailureCounter`] |
 //!
@@ -63,6 +63,7 @@
 //! # Ok::<(), FilterError>(())
 //! ```
 
+use core::cmp::Ordering;
 use core::marker::PhantomData;
 
 use nalgebra::allocator::Allocator;
@@ -124,6 +125,10 @@ pub enum Consistency {
 /// over a long run it raises some false alarms: ask for a $p$ closer to one, or for the finding to
 /// last.
 ///
+/// Two monitors are equal if they have the same bounds and the same NIS values in the window, in the
+/// same order: from then on, the same reports give the same findings. Values that have dropped out do
+/// not count.
+///
 /// # Examples
 ///
 /// ```
@@ -180,9 +185,10 @@ pub enum Consistency {
 /// monitor.update(&filter.update(&sensor, &Vector1::new(0.1))?);
 /// # Ok::<(), FilterError>(())
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct NisMonitor<T, M, const W: usize> {
-    /// The last NIS values, oldest overwritten first; the first `filled` are in use.
+    /// The last NIS values, oldest overwritten first; the first `filled` are in use, and the others
+    /// are left over from before a reset. Read it through `values`.
     window: [T; W],
     /// The slot the next value goes to.
     next: usize,
@@ -190,6 +196,23 @@ pub struct NisMonitor<T, M, const W: usize> {
     lower: T,
     upper: T,
     measurement_dimension: PhantomData<M>,
+}
+
+impl<T, M, const W: usize> NisMonitor<T, M, W> {
+    /// The NIS values in the window, oldest first.
+    fn values(&self) -> impl Iterator<Item = &T> {
+        // A full window's oldest value is in slot `next`. Until then `next` is `filled`, and the
+        // first part is empty.
+        let in_use = self.window.iter().take(self.filled);
+        in_use.clone().skip(self.next).chain(in_use.take(self.next))
+    }
+}
+
+/// Compares the values in the window, not the slots they are in.
+impl<T: PartialEq, M: PartialEq, const W: usize> PartialEq for NisMonitor<T, M, W> {
+    fn eq(&self, other: &Self) -> bool {
+        self.lower == other.lower && self.upper == other.upper && self.values().eq(other.values())
+    }
 }
 
 impl<T: RealField, M: DimName, const W: usize> NisMonitor<T, M, W> {
@@ -342,12 +365,9 @@ impl<T: RealField, M: DimName, const W: usize> NisMonitor<T, M, W> {
         if self.filled == 0 {
             return None;
         }
-        // Summed afresh, so a huge value leaves no rounding error behind when it drops out.
-        let sum = self
-            .window
-            .iter()
-            .take(self.filled)
-            .fold(T::zero(), |sum, nis| sum + nis.clone());
+        // Summed afresh, so a huge value leaves no rounding error behind when it drops out, and oldest
+        // first, so that equal monitors round alike.
+        let sum = self.values().fold(T::zero(), |sum, nis| sum + nis.clone());
         T::from_usize(self.filled).map(|count| sum / count)
     }
 
@@ -374,6 +394,8 @@ impl<T: RealField, M: DimName, const W: usize> NisMonitor<T, M, W> {
 
     /// Empties the window, for example when the filter is reinitialized.
     ///
+    /// The monitor then equals a new one with the same bounds.
+    ///
     /// # Examples
     ///
     /// ```
@@ -390,6 +412,7 @@ impl<T: RealField, M: DimName, const W: usize> NisMonitor<T, M, W> {
     /// monitor.update(&filter.update(&sensor, &Vector1::new(2.0))?);
     /// monitor.reset();
     /// assert_eq!(monitor.mean(), None);
+    /// assert_eq!(monitor, NisMonitor::new(0.95)?);
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn reset(&mut self) {
@@ -474,6 +497,20 @@ where
 
     /// The component furthest above its limit, if any is.
     ///
+    /// A covariance with a NaN or negative variance is corrupt, and its other variances mean nothing
+    /// either. The first such component is returned ahead of any other, whatever its limit.
+    ///
+    /// The exception is a negative variance that is zero to rounding,
+    ///
+    /// ```math
+    /// -\sqrt{\varepsilon}\, \sigma_{\max,i}^2 \le P_{ii} < 0,
+    /// ```
+    ///
+    /// with $\varepsilon$ the machine epsilon and $\sigma_{\max,i}$ the component's limit. It counts as
+    /// zero, because a healthy filter has such variances for what it knows exactly, as after a
+    /// noise-free measurement. The limit sets the scale because it is in the component's own units;
+    /// an unlimited component has no scale, so there any negative variance is corrupt.
+    ///
     /// # Arguments
     ///
     /// * `covariance` - The covariance $P$, for example
@@ -482,8 +519,9 @@ where
     ///
     /// # Returns
     ///
-    /// The index of the tangent component with the largest $\sqrt{P_{ii}}$ relative to its limit, or
-    /// `None` if every component is within its limit. A NaN variance is above any limit.
+    /// The index of the first corrupt component, else of the one with the largest $\sqrt{P_{ii}}$
+    /// relative to its limit, or `None` if every component is within its limit. An unlimited
+    /// component is within its limit even at a variance of $+\infty$.
     ///
     /// # Examples
     ///
@@ -501,6 +539,8 @@ where
     /// let filter = Kf::new(Vector2::new(2.0, 0.0), covariance)?;
     /// // The level is known to 0.3 m and the inflow to 1 L/s.
     /// assert_eq!(limits.exceeded(&filter.belief().covariance().dense()), Some(0));
+    /// // A variance cannot be negative, so this covariance is corrupt.
+    /// assert_eq!(limits.exceeded(&Matrix2::new(0.09, 0.0, 0.0, -1.0)), Some(1));
     /// # Ok::<(), FilterError>(())
     /// ```
     #[must_use]
@@ -508,13 +548,24 @@ where
     where
         DefaultAllocator: Allocator<X::Dim, X::Dim>,
     {
+        // Rounding is a few ε of the variances that cancelled. √ε leaves room for ones far above the
+        // limit, and is still far too little to matter beside it.
+        let rounding = T::default_epsilon().sqrt();
         let mut worst: Option<(usize, T)> = None;
         for (index, limit) in self.standard_deviations.iter().enumerate() {
             let variance = covariance.get((index, index))?;
-            if variance.partial_cmp(&T::zero()).is_none() {
-                return Some(index); // NaN.
-            }
             // Divide before squaring anything, so a limit in tiny units does not underflow.
+            let corrupt = match variance.partial_cmp(&T::zero()) {
+                None => true, // NaN.
+                Some(Ordering::Less) => {
+                    !limit.is_finite() || variance.clone() / limit.clone() / limit.clone() < -rounding.clone()
+                }
+                Some(_) => false,
+            };
+            if corrupt {
+                return Some(index);
+            }
+            // ∞ / ∞ is NaN, which is not above anything, so an unlimited component stays unlimited.
             let ratio = variance.clone().max(T::zero()).sqrt() / limit.clone();
             let largest = worst.as_ref().map_or_else(T::one, |(_, ratio)| ratio.clone());
             if ratio > largest {
@@ -783,6 +834,66 @@ mod tests {
         assert_eq!((monitor.consistency(), monitor.mean()), (Consistency::Undecided, None));
     }
 
+    /// Monitors that behave alike from here on are equal, whatever they have seen before.
+    #[test]
+    fn equality_compares_the_values_in_the_window() {
+        let (filter, sensor) = walker();
+        let empty = NisMonitor::<f64, U1, 3>::new(0.9).unwrap();
+        let after = |readings: &[f64]| {
+            let mut monitor = empty;
+            for reading in readings {
+                monitor.update(&filter.clone().update(&sensor, &Vector1::new(*reading)).unwrap());
+            }
+            monitor
+        };
+        // The same three values at each offset in the ring.
+        let reference = after(&[1.0, 2.0, 3.0]);
+        assert_eq!(after(&[9.0, 1.0, 2.0, 3.0]), reference);
+        assert_eq!(after(&[9.0, 9.0, 1.0, 2.0, 3.0]), reference);
+        assert_ne!(after(&[1.0, 2.0, 4.0]), reference);
+        // In another order, another value drops out next.
+        assert_ne!(after(&[2.0, 3.0, 1.0]), reference);
+        // The unused slots do not count, but how many there are does.
+        assert_ne!(after(&[1.0, 2.0]), reference);
+        assert_ne!(after(&[0.0]), empty);
+        // Another probability gives other bounds.
+        assert_ne!(NisMonitor::<f64, U1, 3>::new(0.95).unwrap(), empty);
+    }
+
+    #[test]
+    fn a_reset_monitor_equals_a_new_one() {
+        let (mut filter, sensor) = walker();
+        let new = NisMonitor::<f64, U1, 3>::new(0.9).unwrap();
+        let mut monitor = new;
+        for reading in [1.0, 2.0, 3.0, 4.0] {
+            monitor.update(&filter.update(&sensor, &Vector1::new(reading)).unwrap());
+            assert_ne!(monitor, new);
+            let mut reset = monitor;
+            reset.reset();
+            assert_eq!(reset, new);
+        }
+    }
+
+    /// Equal monitors give the same average to the last bit: the sum does not depend on the offset.
+    #[test]
+    fn equal_monitors_have_equal_means() {
+        let (filter, sensor) = walker();
+        let report = |reading: f64| filter.clone().update(&sensor, &Vector1::new(reading)).unwrap();
+        let mut rng = Pcg64Mcg::new(133);
+        let mut long = NisMonitor::<f64, U1, 5>::new(0.9).unwrap();
+        let mut reports = std::vec::Vec::new();
+        for _ in 0..200 {
+            reports.push(report(perturb(&Vector1::new(0.0), &100.0, &mut rng).x));
+            long.update(&reports[reports.len() - 1]);
+            let mut short = NisMonitor::<f64, U1, 5>::new(0.9).unwrap();
+            for report in reports.iter().rev().take(5).rev() {
+                short.update(report);
+            }
+            assert_eq!(short, long);
+            assert_eq!(short.mean(), long.mean());
+        }
+    }
+
     /// One huge value must not leave rounding error behind once it has left the window.
     #[test]
     fn a_huge_value_leaves_no_trace() {
@@ -881,6 +992,93 @@ mod tests {
             let limits = UncertaintyLimits::<Vector2<f64>>::new(Vector2::new(1.0, bad));
             assert_eq!(limits, Err(FilterError::InvalidArgument));
         }
+    }
+
+    #[test]
+    fn a_corrupt_variance_is_never_within_a_limit() {
+        fn check<T: RealField>() {
+            for limit in [0.1, f64::INFINITY] {
+                let limits = UncertaintyLimits::<Vector2<T>>::new(Vector2::new(scalar(0.1), scalar(limit))).unwrap();
+                let exceeded = |variances: [f64; 2]| {
+                    limits.exceeded(&Matrix2::from_diagonal(&Vector2::from(variances.map(scalar::<T>))))
+                };
+                for corrupt in [-100.0, -1e-4, f64::NEG_INFINITY, f64::NAN] {
+                    assert_eq!(exceeded([corrupt, 0.0]), Some(0));
+                    assert_eq!(exceeded([0.0, corrupt]), Some(1));
+                    assert_eq!(exceeded([1.0, corrupt]), Some(1)); // corrupt goes before too uncertain
+                }
+                assert_eq!(exceeded([-100.0, f64::NEG_INFINITY]), Some(0));
+                assert_eq!(exceeded([0.0, -0.0]), None);
+            }
+        }
+        check::<f64>();
+        check::<f32>();
+    }
+
+    /// Rounding of what is known exactly is not a finding, in any units, but the same number is one
+    /// where it is not small.
+    #[test]
+    fn a_variance_that_is_zero_to_rounding_is_within_its_limit() {
+        fn check<T: RealField>(rounding: f64) {
+            for limit in [1.0, 1e-15, 1e15] {
+                let limits = UncertaintyLimits::<Vector2<T>>::new(Vector2::new(scalar(limit), scalar(1.0))).unwrap();
+                let exceeded = |ratio: f64, other: f64| {
+                    let variances = Vector2::new(scalar(ratio * limit * limit), scalar(other));
+                    limits.exceeded(&Matrix2::from_diagonal(&variances))
+                };
+                assert_eq!(exceeded(-rounding, 0.5), None);
+                assert_eq!(exceeded(-rounding, 4.0), Some(1));
+                assert_eq!(exceeded(-1e-2, 4.0), Some(0));
+            }
+            // Without a limit there is no scale to call it small by.
+            let unlimited = UncertaintyLimits::<Vector1<T>>::new(Vector1::new(scalar(f64::INFINITY))).unwrap();
+            assert_eq!(unlimited.exceeded(&Matrix1::new(scalar(-rounding))), Some(0));
+        }
+        check::<f64>(1e-15);
+        check::<f32>(1e-6);
+    }
+
+    /// A noise-free sensor leaves variances that are zero, give or take the rounding.
+    #[test]
+    fn a_filter_that_knows_a_component_exactly_is_within_its_limits() {
+        fn check<T: RealField>() {
+            let limits = UncertaintyLimits::<Vector2<T>>::new(Vector2::repeat(scalar(1.0))).unwrap();
+            let mut rng = Pcg64Mcg::new(133);
+            let mut negative = 0;
+            for _ in 0..1000 {
+                let [first, second, third] =
+                    [(); 3].map(|()| perturb(&Vector1::new(T::zero()), &scalar(0.1), &mut rng).x.clone());
+                let root = Matrix2::new(first, T::zero(), second, third);
+                let mut filter = Kf::new(Vector2::zeros(), Dense::new(&root * root.transpose()).unwrap()).unwrap();
+                let sensor =
+                    LinearMeasurement::new(nalgebra::Matrix1x2::new(T::one(), scalar(0.3)), Matrix1::new(T::zero()))
+                        .unwrap();
+                filter.update(&sensor, &Vector1::new(T::zero())).unwrap();
+                // The state in other coordinates, the first of them the one just measured.
+                let motion = crate::model::LinearProcess::new(
+                    Matrix2::new(T::one(), scalar(0.3), T::zero(), T::one()),
+                    nalgebra::Matrix2x1::zeros(),
+                    Matrix2::zeros(),
+                )
+                .unwrap();
+                filter.predict(&motion, &Vector1::zeros()).unwrap();
+                let covariance = filter.belief().covariance().dense();
+                negative += i32::from(covariance.m11 < T::zero());
+                assert_eq!(limits.exceeded(&covariance), None, "{covariance}");
+            }
+            assert!(negative > 0, "the test needs some negative variances");
+        }
+        check::<f64>();
+        check::<f32>();
+    }
+
+    /// "Unlimited" holds for any variance, and an infinite one is above every other limit.
+    #[test]
+    fn infinite_variances() {
+        let limits = UncertaintyLimits::<Vector2<f64>>::new(Vector2::new(f64::INFINITY, 1e300)).unwrap();
+        let exceeded = |variances: [f64; 2]| limits.exceeded(&Matrix2::from_diagonal(&Vector2::from(variances)));
+        assert_eq!(exceeded([f64::INFINITY, 1.0]), None);
+        assert_eq!(exceeded([f64::INFINITY, f64::INFINITY]), Some(1));
     }
 
     #[test]

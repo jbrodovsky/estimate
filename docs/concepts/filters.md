@@ -121,6 +121,7 @@ has a check for each way that shows. They only report; what to do is up to you.
 | underconfident | `NisMonitor`: the average is below its bounds | noise set too large, or readings that were smoothed or repeated |
 | measurements persistently rejected | `Gate::consecutive_rejections` | a failed sensor, or a diverged filter: look at the other sensors |
 | too uncertain | `UncertaintyLimits`: a standard deviation is above your limit for that component | nothing observes that direction any more |
+| covariance corrupt | `UncertaintyLimits`: a variance is NaN, or negative by more than rounding | lost precision from a very precise sensor and a very uncertain state, or a wrong matrix in a model |
 | weights degenerate | `ParticleReport::effective_fraction` stays low | too few particles, too little process noise, or a very precise sensor |
 | filter failing | `FailureCounter`: errors in a row from `predict` or `update` | bad input or a broken model; the belief is stale |
 
