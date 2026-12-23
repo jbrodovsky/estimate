@@ -72,6 +72,12 @@ minor version bump (0.x) may contain breaking changes.
 - `manifold::weighted_mean` returns `MeanError::NonFinite` when its last step carries the mean to
   NaN or $\pm\infty$, instead of returning that mean. Its documentation now says that the start
   comes back when there are no points or every weight is zero (#129).
+- `consistency::chi_squared_quantile` and `chi_squared_bounds` are accurate for every probability
+  inside $(0, 1)$ and every number of degrees of freedom, in `f32` and `f64` (#130). They returned
+  wrong values for tiny probabilities, for probabilities next to 1 and, in `f32`, for more than
+  $3 \cdot 10^7$ degrees of freedom, and `chi_squared_bounds` refused the last probability before 1.
+  Ordinary arguments give the same results to rounding. A quantile that underflows, such as
+  $\chi^2_1(10^{-200})$, is `FilterError::NotConverged`.
 
 ## [0.4.1] - 2026-12-22
 
