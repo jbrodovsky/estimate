@@ -113,7 +113,7 @@
 use core::marker::PhantomData;
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{DefaultAllocator, DimName, OMatrix, OVector, RealField};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 use rand_core::Rng;
 
 use crate::FilterError;
@@ -122,7 +122,8 @@ use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use crate::gaussian::Gaussian;
 use crate::manifold::{Manifold, MeanOptions, weighted_mean};
 use crate::model::{
-    LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, semidefinite_cholesky, standard_normal,
+    GaussianMeasurement, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, semidefinite_cholesky,
+    standard_normal,
 };
 use crate::particle::{
     Particle, ParticleReport, Resampling, count_as_scalar, effective_sample_size, highest_weight,
@@ -538,6 +539,10 @@ where
 /// storage `S: AsRef<[Particle]> + AsMut<[Particle]> + Clone`; the filter owns its random number
 /// generator, normalizes log weights and resamples like [`ParticleFilter`](crate::particle::ParticleFilter)
 /// (systematic, when $N_{\text{eff}} < 0.5 N$ by default).
+///
+/// A particle so far from the measurement that the squared distance overflows has likelihood zero: it
+/// loses its weight, keeps its predicted filter over $x^l$, and does not fail the update. The update
+/// is [`FilterError::Degenerate`] if every particle is that far away.
 ///
 /// On `Err` the particles and their filters are unchanged, but the random number generator may
 /// have advanced.
@@ -1070,8 +1075,16 @@ where
             let observation = model.linear_observation(&particle.state.nonlinear)?;
             let residual = measurement.boxminus(&observation.offset);
             let sensor = LinearMeasurement::new(observation.matrix, observation.noise)?;
-            let report = particle.state.linear.update(&sensor, &residual)?;
-            let log_likelihood = report.log_marginal_likelihood();
+            let log_likelihood = match particle.state.linear.update(&sensor, &residual) {
+                Ok(report) => report.log_marginal_likelihood(),
+                // Likelihood zero: the filter keeps its prediction, and the particle loses its weight.
+                Err(FilterError::NonFinite)
+                    if is_impossibly_distant(particle.state.linear.belief(), &sensor, &residual) =>
+                {
+                    nalgebra::convert(f64::NEG_INFINITY)
+                }
+                Err(error) => return Err(error),
+            };
             if is_nan_or_positive_infinity(&log_likelihood) {
                 return Err(FilterError::NonFinite);
             }
@@ -1225,6 +1238,48 @@ where
         }
     }
     Ok(OMatrix::<T, K, K>::from_diagonal(&scale) * root)
+}
+
+/// Whether a finite measurement is so far from a particle's prediction that its likelihood is zero.
+///
+/// The innovation $y$ of the residual $r = z \boxminus h(x^n)$ and its covariance $S$ are finite, but the
+/// squared distance is past the largest `T`, so that $\exp(-\tfrac{1}{2} y^\top S^{-1} y) = 0$:
+///
+/// ```math
+/// y = r - C \hat x^l, \qquad S = C P^l C^\top + R = L L^\top, \qquad
+/// y^\top S^{-1} y = \lVert L^{-1} y \rVert^2
+/// ```
+///
+/// The solve can overflow in one row and compute $\infty - \infty$ in the next, so a NaN distance is an
+/// overflow too. A NaN or infinite input is not: it makes $y$ or $S$ non-finite.
+fn is_impossibly_distant<T, M, L, C>(
+    belief: &Gaussian<OVector<T, L>, C>,
+    sensor: &LinearMeasurement<T, M, L>,
+    residual: &OVector<T, M>,
+) -> bool
+where
+    T: RealField,
+    M: DimName,
+    L: DimName,
+    C: Covariance<T, L>,
+    DefaultAllocator: Allocator<L> + Allocator<M> + Allocator<L, L> + Allocator<M, L> + Allocator<M, M>,
+{
+    let matrix = sensor.observation_matrix();
+    let innovation = residual - matrix * belief.mean();
+    // S = Σₖ (C P)ₖ Cₖᵀ + R, over the columns k.
+    let mut innovation_covariance = sensor.measurement_noise(belief.mean());
+    let projected = matrix * belief.covariance().dense();
+    for (projected_column, column) in projected.column_iter().zip(matrix.column_iter()) {
+        innovation_covariance.ger(T::one(), &projected_column, &column, T::one());
+    }
+    if !innovation.iter().chain(innovation_covariance.iter()).all(T::is_finite) {
+        return false;
+    }
+    let Some(cholesky) = Cholesky::new(innovation_covariance) else {
+        return false;
+    };
+    let mut whitened = innovation;
+    cholesky.l_dirty().solve_lower_triangular_mut(&mut whitened) && !whitened.norm_squared().is_finite()
 }
 
 /// A mean and covariance.
@@ -2017,6 +2072,125 @@ mod tests {
         assert_eq!(filter.linear_mixture(), Err(FilterError::NonFinite));
         // The estimate needs only the means.
         assert_eq!(filter.estimate(), Ok((Vector1::new(0.0), Vector1::new(0.0))));
+    }
+
+    // ---- Impossibly distant particles ----
+
+    /// z = xⁿ + C xˡ + e.
+    struct Sum<const M: usize> {
+        matrix: SMatrix<f64, M, 1>,
+        noise: SMatrix<f64, M, M>,
+    }
+
+    impl<const M: usize> MeasurementModel<(SVector<f64, M>, Vector1<f64>)> for Sum<M> {
+        type Z = SVector<f64, M>;
+    }
+
+    impl<const M: usize> ConditionallyLinearMeasurement<SVector<f64, M>, f64, U1> for Sum<M> {
+        fn linear_observation(
+            &self,
+            position: &SVector<f64, M>,
+        ) -> Result<LinearObservation<SVector<f64, M>, f64, U1>, FilterError> {
+            Ok(LinearObservation {
+                offset: *position,
+                matrix: self.matrix,
+                noise: self.noise,
+            })
+        }
+    }
+
+    /// A finite innovation whose square overflows has likelihood zero. That particle keeps its
+    /// predicted filter, and the others carry on.
+    #[test]
+    fn an_impossibly_distant_particle_gets_weight_zero() {
+        for matrix in [0.0, 1.0] {
+            let sensor = Sum {
+                matrix: Matrix1::new(matrix),
+                noise: Matrix1::new(0.25),
+            };
+            let mut filter = placed([(0.5, 0.0), (1e200, 0.0)]).with_resample_threshold(0.0);
+            let mut alone = placed([(0.5, 0.0)]).with_resample_threshold(0.0);
+            let distant = filter.particles()[1].state.clone();
+            filter.update(&sensor, &Vector1::new(0.0)).unwrap();
+            alone.update(&sensor, &Vector1::new(0.0)).unwrap();
+            assert_eq!(filter.particles()[0].state, alone.particles()[0].state);
+            assert!(filter.particles()[0].log_weight.abs() < 1e-12);
+            assert_eq!(filter.particles()[1].state, distant);
+            assert_eq!(filter.particles()[1].log_weight, f64::NEG_INFINITY);
+            assert!((filter.linear_mixture().unwrap().0 - alone.linear_mixture().unwrap().0).norm() < 1e-12);
+            // It stays ruled out, whatever comes next.
+            filter.update(&sensor, &Vector1::new(1e200)).unwrap_err();
+            filter.update(&sensor, &Vector1::new(0.1)).unwrap();
+            assert_eq!(filter.particles()[1].log_weight, f64::NEG_INFINITY);
+        }
+    }
+
+    /// The first component overflows when it is whitened, and the second then computes ∞ − ∞ or 0 · ∞.
+    #[test]
+    fn a_distant_particle_is_recognized_in_several_dimensions() {
+        for correlated in [1e-151, 0.0] {
+            let sensor = Sum {
+                matrix: Vector2::zeros(),
+                noise: Matrix2::new(1e-300, correlated, correlated, 1.0),
+            };
+            let linear = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0)).unwrap()).unwrap();
+            let particles = [Vector2::zeros(), Vector2::new(1e200, -1e200)].map(|nonlinear| Particle {
+                state: Conditional {
+                    nonlinear,
+                    linear: linear.clone(),
+                },
+                log_weight: 0.0,
+            });
+            let mut filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(1))
+                .unwrap()
+                .with_resample_threshold(0.0);
+            filter.update(&sensor, &Vector2::zeros()).unwrap();
+            assert_eq!(filter.particles()[1].log_weight, f64::NEG_INFINITY);
+        }
+    }
+
+    #[test]
+    fn only_impossibly_distant_particles_are_degenerate() {
+        let sensor = Sum {
+            matrix: Matrix1::new(1.0),
+            noise: Matrix1::new(0.25),
+        };
+        let mut filter = placed([(-1e200, 0.0), (1e200, 0.0)]);
+        let before = filter.particles().to_vec();
+        assert_eq!(
+            filter.update(&sensor, &Vector1::new(0.0)).err(),
+            Some(FilterError::Degenerate)
+        );
+        assert_eq!(filter.particles(), before.as_slice());
+    }
+
+    /// Only an overflow counts as distant: a NaN or an infinity in z, h or R, and an indefinite R,
+    /// are errors.
+    #[test]
+    fn non_finite_measurements_are_errors() {
+        let sensor = |noise| Sum {
+            matrix: Matrix1::new(1.0),
+            noise: Matrix1::new(noise),
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut filter = placed([(0.0, 0.0), (1.0, 0.0)]);
+            let before = filter.particles().to_vec();
+            let update = filter.update(&sensor(0.25), &Vector1::new(bad));
+            assert_eq!(update.err(), Some(FilterError::NonFinite));
+            let update = filter.update(&sensor(bad), &Vector1::new(0.0));
+            assert_eq!(update.err(), Some(FilterError::NonFinite));
+            assert_eq!(filter.particles(), before.as_slice());
+
+            let mut particles = before;
+            particles[1].state.nonlinear.x = bad;
+            let mut filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(1)).unwrap();
+            let update = filter.update(&sensor(0.25), &Vector1::new(0.0));
+            assert_eq!(update.err(), Some(FilterError::NonFinite));
+        }
+        // The distant particle does not hide the indefinite R.
+        let mut filter = placed([(0.0, 0.0), (1e200, 0.0)]);
+        let update = filter.update(&sensor(-3.0), &Vector1::new(0.0));
+        assert_eq!(update.err(), Some(FilterError::NotPositiveDefinite));
     }
 
     // ---- The resampling threshold ----

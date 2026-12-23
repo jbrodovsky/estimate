@@ -17,6 +17,8 @@ minor version bump (0.x) may contain breaking changes.
     negative linear covariance.
   - `predict` accepts an increment whose covariance is singular, such as zero coupling without noise
     or one coupled component beside an uncoupled one. It returned `NotPositiveDefinite`.
+  - `update` gives weight zero to a particle so far from the measurement that the squared distance
+    overflows. It failed for every particle, with `NonFinite`.
 - `with_resample_threshold` of the particle filter and the RBPF: a threshold of 1 or more resamples
   after every update, as documented, also when the weights are equal. A NaN threshold makes every
   update return `InvalidArgument`; it used to turn resampling off (#128).

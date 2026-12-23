@@ -39,7 +39,8 @@ For each particle $i$ with filter $\mathcal{N}(\hat x^{l,i}, P^{l,i})$:
 - **Update.** Each filter is updated with $z \boxminus h(x^{n,i}) = C x^l + e$, and its marginal
   likelihood $\mathcal{N}(z;\, h \boxplus C \hat x^{l,i},\, C P^{l,i} C^\top + R)$ multiplies the
   particle's weight. Weights are then normalized and resampled as in the
-  [particle filter](particle.md).
+  [particle filter](particle.md). A particle impossibly far from the measurement, whose squared
+  distance overflows, gets weight zero and keeps its predicted filter.
 
 **Assumptions:** conditionally linear-Gaussian substructure as above, with independent process
 noises. Memory is $N (n_n + n_l + n_l^2)$ numbers.
