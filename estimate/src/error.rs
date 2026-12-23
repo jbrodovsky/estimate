@@ -116,8 +116,9 @@ pub enum FilterError {
     /// An argument is outside the values the function is defined for.
     ///
     /// Raised by [`consistency`](crate::consistency) for a probability outside $(0, 1)$, or zero
-    /// samples or degrees of freedom, and by [`gate`](crate::gate) for a bad probability or
-    /// recovery. The fault is in the call, not in the filter.
+    /// samples or degrees of freedom, by [`gate`](crate::gate) for a bad probability or recovery, and
+    /// by the updates of a particle filter whose resampling threshold is NaN. The fault is in the call,
+    /// not in the filter.
     InvalidArgument,
 }
 
