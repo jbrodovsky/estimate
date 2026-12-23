@@ -134,7 +134,8 @@ This page records the decisions that shape the code.
     their RNG as a type parameter. Blanket impls exist only where exact:
     `GaussianProcess → SampleProcess` ($f(x, u) \boxplus L\xi$, with an in-house Box–Muller draw
     and a Cholesky factor that tolerates a positive semi-definite $Q$) and
-    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
+    `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$; a finite residual whose squared
+    distance overflows has likelihood zero, $-\infty$, and does not fail the filter, #125). No blanket
     `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
     blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
 21. **Particle filter:** `particle::ParticleFilter<X, S, R>`. Storage `S` is any

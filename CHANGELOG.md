@@ -10,6 +10,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Fixed
 
+- A Gaussian measurement model's `Likelihood::log_likelihood` returns $-\infty$ when a finite residual
+  is so far out that its squared distance overflows, as documented, instead of `NonFinite`. One
+  distant particle no longer fails `ParticleFilter::update`: it gets weight zero. When every particle
+  is that far away, the update returns `Degenerate` (#125).
 - `Gain::nis`, `Gain::log_likelihood`, `nees`, `projected_nees` and the Gaussian
   `Likelihood::log_likelihood` compute $e^\top \Sigma^{-1} e$ as $\lVert L^{-1} e \rVert^2$. They no longer
   return `NonFinite` when only $\Sigma^{-1} e$ overflows, and they keep more digits when $\Sigma$ is

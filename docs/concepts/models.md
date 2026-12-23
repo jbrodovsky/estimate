@@ -195,7 +195,8 @@ Gaussian models get the sampling and likelihood capabilities for free:
 - every `GaussianProcess` is a `SampleProcess`: $x' = f(x, u) \boxplus L \xi$ with
   $L L^\top = Q$ and $\xi \sim \mathcal{N}(0, I)$ ($Q$ may be rank-deficient);
 - every `GaussianMeasurement` is a `Likelihood`, through the residual $r = z \boxminus h(x)$:
-  $\log p(z \mid x) = -\tfrac{1}{2}\left(r^\top R^{-1} r + \log \lvert 2\pi R \rvert\right)$.
+  $\log p(z \mid x) = -\tfrac{1}{2}\left(r^\top R^{-1} r + \log \lvert 2\pi R \rvert\right)$. When $z$ is
+  so far from $h(x)$ that $r^\top R^{-1} r$ overflows, the likelihood is zero ($-\infty$), not an error.
 
 So the usual path is to write the Gaussian capabilities and let the library derive the others.
 Swapping the filter is then a change of one type, which is what the
