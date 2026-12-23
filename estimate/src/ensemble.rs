@@ -65,7 +65,7 @@ use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField}
 use rand_core::Rng;
 
 use crate::FilterError;
-use crate::covariance::{Gain, ObservedDirections, check_inflation};
+use crate::covariance::{Gain, ObservedDirections, check_inflation, symmetrize};
 use crate::filter::{Estimate, Filter, InflateObserved, Predict, Update};
 use crate::gaussian::GaussianReport;
 use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
@@ -604,6 +604,8 @@ where
         if !measurement_noise.iter().all(T::is_finite) {
             return Err(FilterError::NonFinite);
         }
+        // Both analyses factor R from its lower triangle, but the gain sees all of it.
+        let measurement_noise = symmetrize(&measurement_noise);
         let innovation_covariance = moments.predicted_covariance + &measurement_noise;
         let gain = Gain::from_cross_covariance(&moments.cross_covariance, innovation_covariance)?;
         let report = GaussianReport::new(&gain, measurement.boxminus(&moments.predicted_mean))?;
@@ -1240,6 +1242,34 @@ mod tests {
         assert!((filter.estimate().unwrap() - kalman.belief().mean()).norm() < 1e-12);
         let difference = filter.covariance().unwrap() - kalman.belief().covariance().dense();
         assert!(difference.norm() < 1e-12, "{difference}");
+    }
+
+    /// $R$ given by one triangle, or with rounding error, counts as its symmetric part.
+    #[test]
+    fn asymmetric_measurement_noise_is_symmetrized() {
+        let noise = Matrix2::new(2.0, 0.5, 0.0, 1.0);
+        let symmetric = Matrix2::new(2.0, 0.25, 0.25, 1.0);
+        let mut rng = Pcg64Mcg::new(13);
+        let members = samples(&Vector2::zeros(), &Matrix2::new(1.0, 0.3, 0.3, 0.5), 8, &mut rng);
+        for analysis in [Analysis::Adjustment, Analysis::PerturbedObservations] {
+            let updated = |measurement_noise: Matrix2<f64>| {
+                let sensor = LinearMeasurement::new(Matrix2::identity(), measurement_noise).unwrap();
+                let mut filter = EnsembleKalmanFilter::new(members.clone(), Pcg64Mcg::new(2))
+                    .unwrap()
+                    .with_analysis(analysis);
+                filter.update(&sensor, &Vector2::new(1.0, -2.0)).unwrap();
+                filter.members().to_vec()
+            };
+            let expected = updated(symmetric);
+            for (name, given) in [("R", noise), ("Rᵀ", noise.transpose())] {
+                for (member, expected) in updated(given).iter().zip(&expected) {
+                    assert!(
+                        (member - expected).norm() < 1e-12,
+                        "{analysis:?}, {name}: {member} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 
     /// The observed variance, in units of the noise, is past the largest float.
