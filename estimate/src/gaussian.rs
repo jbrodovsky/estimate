@@ -30,7 +30,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, Matrix, OMatrix, OVector, RealField};
 
 use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain, inflate_covariance};
@@ -684,6 +684,11 @@ impl<T: RealField> UnscentedParameters<T> {
     /// [`FilterError::NotPositiveDefinite`] if $\alpha \le 0$, and [`FilterError::NonFinite`] for
     /// a NaN or infinite parameter.
     ///
+    /// The weights also depend on $n$, which is not known here, so the filter checks them at each
+    /// step. It returns [`FilterError::NotPositiveDefinite`] if $n + \kappa \le 0$, and
+    /// [`FilterError::NonFinite`] if $\alpha$, $\beta$ or $\kappa$ is so extreme that a weight
+    /// overflows or $w_i$ underflows to zero.
+    ///
     /// # Examples
     ///
     /// ```
@@ -757,23 +762,40 @@ impl<T: RealField> UnscentedParameters<T> {
     }
 
     /// The weights for an $n$-dimensional state.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if $n + \kappa \le 0$, and [`FilterError::NonFinite`]
+    /// if a weight overflows or $w_i$ underflows to zero.
     fn weights(&self, state_dim: usize) -> Result<UnscentedWeights<T>, FilterError> {
         let dimension = T::from_usize(state_dim).ok_or(FilterError::NonFinite)?;
-        let alpha_squared = self.spread.clone() * self.spread.clone();
-        // n + λ = α² (n + κ)
-        let scale = alpha_squared.clone() * (dimension.clone() + self.secondary_scaling.clone());
-        if scale <= T::zero() {
+        let shifted_dimension = dimension.clone() + self.secondary_scaling.clone();
+        if shifted_dimension <= T::zero() {
             return Err(FilterError::NotPositiveDefinite);
         }
+        let alpha_squared = self.spread.clone() * self.spread.clone();
+        // n + λ = α² (n + κ)
+        let scale = alpha_squared.clone() * shifted_dimension;
         let lambda = scale.clone() - dimension;
         let center_mean = lambda / scale.clone();
+        let center_covariance = center_mean.clone() + T::one() - alpha_squared + self.distribution_correction.clone();
         let two: T = nalgebra::convert(2.0);
-        Ok(UnscentedWeights {
-            center_covariance: center_mean.clone() + T::one() - alpha_squared + self.distribution_correction.clone(),
-            center_mean,
-            other: T::one() / (two * scale.clone()),
-            scale,
-        })
+        let other = T::one() / (two * scale.clone());
+        // With wᵢ = 0 the sigma points, and so P, would drop out of every sum.
+        if [&scale, &center_mean, &center_covariance, &other]
+            .into_iter()
+            .all(T::is_finite)
+            && other > T::zero()
+        {
+            Ok(UnscentedWeights {
+                center_mean,
+                center_covariance,
+                other,
+                scale,
+            })
+        } else {
+            Err(FilterError::NonFinite)
+        }
     }
 }
 
@@ -786,6 +808,108 @@ struct UnscentedWeights<T> {
     center_covariance: T,
     other: T,
     scale: T,
+}
+
+/// Where the sigma points are: $\mathcal{X}_{\pm i} \boxminus x$, one column per $i$.
+struct SigmaOffsets<T: RealField, N: DimName>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    plus: OMatrix<T, N, N>,
+    minus: OMatrix<T, N, N>,
+    /// Whether a sigma point came round, so that its offset is not $\pm L_i$.
+    has_wrapped: bool,
+}
+
+impl<T: RealField, N: DimName> SigmaOffsets<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// The offsets of $x \boxplus \pm L_i$: $\pm L_i$, unless the points come round.
+    ///
+    /// Reading every point back through $\boxminus$ is slow on a rotation. So one step is read back
+    /// first, which in each component $j$ is at least as long as every $L_i$:
+    /// $\sqrt{\sum_i L_{ji}^2}$. If it does not come round, no sigma point does.
+    fn new<X>(mean: &X, root: OMatrix<T, N, N>) -> Self
+    where
+        X: Manifold<Scalar = T, Dim = N>,
+    {
+        let longest_step = OVector::<T, N>::from_iterator(root.row_iter().map(|row| row.norm()));
+        let may_wrap = sigma_offset(mean, &longest_step) != longest_step;
+        let mut offsets = Self {
+            minus: -&root,
+            plus: root,
+            has_wrapped: false,
+        };
+        if may_wrap {
+            for mut column in offsets.plus.column_iter_mut().chain(offsets.minus.column_iter_mut()) {
+                let step = column.clone_owned();
+                let offset = sigma_offset(mean, &step);
+                offsets.has_wrapped |= offset != step;
+                column.copy_from(&offset);
+            }
+        }
+        offsets
+    }
+
+    /// The columns of both signs, in the order of [`SigmaImage::others`].
+    fn iter(&self) -> impl Iterator<Item = OVector<T, N>> + '_ {
+        self.plus
+            .column_iter()
+            .chain(self.minus.column_iter())
+            .map(Matrix::into_owned)
+    }
+
+    /// The covariance the update starts from: $P$, with the correlations of the sigma points where
+    /// they came round.
+    ///
+    /// ```math
+    /// P_\sigma + \operatorname{diag}(P - P_\sigma), \qquad
+    /// P_\sigma = \textstyle\sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{X}_i \boxminus x)^\top
+    /// ```
+    ///
+    /// $P_\sigma = P$ unless a point came round. Then $P_{xz}$ no longer has the correlations of
+    /// $P$, and $P - K S K^\top$ can be indefinite. $P_\sigma - K S K^\top$ cannot, but it takes the
+    /// shorter offsets for a narrower belief, so the variance they lost is added back.
+    fn prior_covariance<C>(&self, covariance: &C, weights: &UnscentedWeights<T>) -> Result<C, FilterError>
+    where
+        C: Covariance<T, N>,
+    {
+        if !self.has_wrapped {
+            return Ok(covariance.clone());
+        }
+        let mut sigma_covariance = OMatrix::<T, N, N>::zeros();
+        for offset in self.iter() {
+            sigma_covariance.ger(weights.other.clone(), &offset, &offset, T::one());
+        }
+        let lost_variance = (covariance.dense() - &sigma_covariance)
+            .diagonal()
+            .map(|variance| variance.max(T::zero()));
+        C::from_dense(sigma_covariance + OMatrix::from_diagonal(&lost_variance))
+    }
+}
+
+/// The offset $(x \boxplus \delta) \boxminus x$ of a sigma point from its step $\delta$.
+///
+/// Where $\boxminus$ undoes $\boxplus$, the offset is $\delta$. The step is then the better value:
+/// what is read back has lost the digits that a large $x$ cannot hold, and $K S K^\top$ could exceed
+/// $P$. Past that region (over $\pi$ on a rotation) the point has come round, and its offset is the
+/// shorter way there: at most a third of $\delta$, or opposite to it. Rounding alone gives zero, or
+/// at least half of $\delta$, which tells the two apart in any unit. Each component is judged by
+/// itself, since only some of them wrap in a product such as a pose.
+fn sigma_offset<T, X>(mean: &X, step: &Tangent<X>) -> Tangent<X>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    let half: T = nalgebra::convert(0.5);
+    step.zip_map(&mean.boxplus(step).boxminus(mean), |step, read_back| {
+        // read_back / step < 1/2, for a step that may be zero.
+        let has_wrapped =
+            !read_back.is_zero() && read_back.clone() * step.clone() < half.clone() * step.clone() * step.clone();
+        if has_wrapped { read_back } else { step }
+    })
 }
 
 /// Where $2n + 1$ sigma points landed under a function $g$: $g(\mathcal{X}_0)$, and the others as
@@ -810,6 +934,10 @@ where
     DefaultAllocator: Allocator<Y::Dim> + Allocator<Y::Dim, N>,
 {
     /// Maps the sigma points $x \boxplus \pm L_i$ through `function`.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if a sigma point or its image holds a NaN or $\pm\infty$.
     fn new<X, F>(mean: &X, root: &OMatrix<T, X::Dim, N>, function: F) -> Result<Self, FilterError>
     where
         X: Manifold<Scalar = T, Dim = N>,
@@ -817,14 +945,22 @@ where
         DefaultAllocator: Allocator<N> + Allocator<N, N>,
     {
         let center = function(mean);
-        let checked = |output: Y| {
-            if is_finite(&output) {
-                Ok(output)
+        if !is_finite(&center) {
+            return Err(FilterError::NonFinite);
+        }
+        let image_offset = |step: &Tangent<X>| {
+            let sigma_point = mean.boxplus(step);
+            if !is_finite(&sigma_point) {
+                return Err(FilterError::NonFinite);
+            }
+            // Only the offset is used from here on, so checking it checks the image.
+            let offset = function(&sigma_point).boxminus(&center);
+            if offset.iter().all(T::is_finite) {
+                Ok(offset)
             } else {
                 Err(FilterError::NonFinite)
             }
         };
-        let center = checked(center)?;
         let mut plus = OMatrix::<T, Y::Dim, N>::zeros();
         let mut minus = OMatrix::<T, Y::Dim, N>::zeros();
         for ((step, mut plus_column), mut minus_column) in root
@@ -833,10 +969,8 @@ where
             .zip(minus.column_iter_mut())
         {
             let step: Tangent<X> = step.into_owned();
-            let forward = checked(function(&mean.boxplus(&step)))?;
-            let backward = checked(function(&mean.boxplus(&(-step))))?;
-            plus_column.copy_from(&forward.boxminus(&center));
-            minus_column.copy_from(&backward.boxminus(&center));
+            plus_column.copy_from(&image_offset(&step)?);
+            minus_column.copy_from(&image_offset(&-step)?);
         }
         Ok(Self { center, plus, minus })
     }
@@ -873,27 +1007,22 @@ where
         covariance
     }
 
-    /// $P_{xz} = \sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{Y}_i \boxminus \bar y)^\top$, for
-    /// the sigma points $x \boxplus \pm L_i$ that `root` gave.
+    /// $P_{xz} = \sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{Y}_i \boxminus \bar y)^\top$.
     fn cross_covariance(
         &self,
-        root: &OMatrix<T, N, N>,
+        state_offsets: &SigmaOffsets<T, N>,
         mean: &Y,
         weights: &UnscentedWeights<T>,
     ) -> OMatrix<T, N, Y::Dim>
     where
         DefaultAllocator: Allocator<N, N> + Allocator<N> + Allocator<N, Y::Dim>,
     {
-        // 𝒳_{±i} ⊟ x = ±Lᵢ and 𝒳₀ ⊟ x = 0.
+        // 𝒳₀ ⊟ x = 0. 𝒳ᵢ and 𝒳₋ᵢ are summed apart because their offsets need not be mirror images:
+        // a half turn either way is the same rotation, with one offset.
         let mut cross_covariance = OMatrix::<T, N, Y::Dim>::zeros();
-        for ((step, plus), minus) in root
-            .column_iter()
-            .zip(self.plus.column_iter())
-            .zip(self.minus.column_iter())
-        {
-            let forward = self.center.boxplus(&plus.into_owned()).boxminus(mean);
-            let backward = self.center.boxplus(&minus.into_owned()).boxminus(mean);
-            cross_covariance.ger(weights.other.clone(), &step, &(forward - backward), T::one());
+        for (state_offset, point) in state_offsets.iter().zip(self.others()) {
+            let deviation = point.boxminus(mean);
+            cross_covariance.ger(weights.other.clone(), &state_offset, &deviation, T::one());
         }
         cross_covariance
     }
@@ -924,8 +1053,25 @@ where
 ///
 /// `X` is the state and `C` the [`Covariance`] representation. The sigma-point images are kept as
 /// offsets in $n \times n$ (and $m \times n$) matrices, on the stack.
-/// The scaling is set by [`UnscentedParameters`]. As with [`KalmanFilter`], predict and update
-/// compute into temporaries and commit last, so on `Err` the belief is unchanged.
+/// The scaling is set by [`UnscentedParameters`].
+///
+/// # Wide beliefs on a rotation
+///
+/// On $SO(2)$ or $SO(3)$ a sigma point more than $\pi$ from the mean comes round to the other side,
+/// and $\mathcal{X}_i \boxminus x$ is the shorter way to it. The update uses that offset in $P_{xz}$,
+/// so it still moves toward the measurement. It then starts from the variances of $P$ with the
+/// correlations the points have, which are no longer those of $P$:
+///
+/// ```math
+/// P^- \leftarrow P_\sigma + \operatorname{diag}(P^- - P_\sigma), \qquad
+/// P_\sigma = \textstyle\sum_i w_i^c
+///   (\mathcal{X}_i^- \boxminus x^-)(\mathcal{X}_i^- \boxminus x^-)^\top
+/// ```
+///
+/// The prediction takes $P^-$ from the points alone, and at a full turn they are all back at the
+/// mean, so it can come out far too certain. Keep standard deviations below
+/// $\pi / \sqrt{n + \lambda}$ rad, which is $\pi / \sqrt{n}$ by default. For $n = 3$ that is
+/// 1.8 rad, as wide as a heading that is not known at all.
 ///
 /// # Covariance reset
 ///
@@ -949,6 +1095,20 @@ where
 /// which keeps $G$ well-conditioned when the correction is past $\pi$ on $SO(3)$. $G$ is
 /// [`Manifold::reset_jacobian`] when the state provides it, else central differences, which cost
 /// $2n + 1$ evaluations of $\boxplus$ and $\boxminus$.
+///
+/// # Error handling
+///
+/// As with [`KalmanFilter`], [`predict`](Predict::predict) and [`update`](Update::update) compute
+/// into temporaries and commit last, so on any error the belief is unchanged.
+///
+/// - [`FilterError::NotPositiveDefinite`] if $S$ or the new $P$ has no Cholesky factor. Sigma points
+///   come from the factor of $P$, so a filter that kept such a $P$ could not take another step. A
+///   negative $w_0^c$ can make $P$ indefinite. A step without noise can make it singular, such as a
+///   perfect measurement or a transition that forgets part of the state.
+/// - [`FilterError::NonFinite`] if a sigma point, a model output or a weight overflows (see
+///   [`UnscentedParameters::new`]).
+/// - [`FilterError::NotConverged`] if the mean of the sigma points does not settle within
+///   [`mean_options`](UnscentedKalmanFilter::mean_options).
 ///
 /// # Examples
 ///
@@ -1268,6 +1428,8 @@ where
         if !is_finite(&predicted_mean) {
             return Err(FilterError::NonFinite);
         }
+        // The next step's sigma points need this factor.
+        predicted_covariance.square_root()?;
         self.belief = Gaussian {
             mean: predicted_mean,
             covariance: predicted_covariance,
@@ -1301,7 +1463,8 @@ where
         let measurement_noise = model.measurement_noise(prior);
         let innovation_covariance = image.covariance(&predicted_measurement, &weights) + measurement_noise;
 
-        let cross_covariance = image.cross_covariance(&root, &predicted_measurement, &weights);
+        let state_offsets = SigmaOffsets::new(prior, root);
+        let cross_covariance = image.cross_covariance(&state_offsets, &predicted_measurement, &weights);
         let gain = Gain::from_cross_covariance(&cross_covariance, innovation_covariance)?;
         let innovation = measurement.boxminus(&predicted_measurement);
         let report = GaussianReport::new(&gain, innovation)?;
@@ -1310,11 +1473,13 @@ where
         if !is_finite(&posterior) {
             return Err(FilterError::NonFinite);
         }
-        let mut covariance = self.belief.covariance.clone();
+        let mut covariance = state_offsets.prior_covariance(&self.belief.covariance, &weights)?;
         covariance.update_from_gain(&gain)?;
         if self.covariance_reset {
             reset_covariance(prior, &posterior, &mut covariance)?;
         }
+        // The next step's sigma points need this factor.
+        covariance.square_root()?;
         self.belief = Gaussian {
             mean: posterior,
             covariance,
@@ -1342,13 +1507,19 @@ where
         let image = SigmaImage::new(&self.belief.mean, &root, |sigma_point: &X| model.observe(sigma_point))?;
         let predicted_measurement = image.mean(&weights, &self.mean_options)?;
         let predicted_covariance = image.covariance(&predicted_measurement, &weights);
-        let cross_covariance = image.cross_covariance(&root, &predicted_measurement, &weights);
+        let state_offsets = SigmaOffsets::new(&self.belief.mean, root);
+        let cross_covariance = image.cross_covariance(&state_offsets, &predicted_measurement, &weights);
+        let mut covariance = self.belief.covariance.clone();
         inflate_covariance(
-            &mut self.belief.covariance,
+            &mut covariance,
             cross_covariance.transpose(),
             &predicted_covariance,
             factor,
-        )
+        )?;
+        // The next step's sigma points need this factor, which a huge increase can round away.
+        covariance.square_root()?;
+        self.belief.covariance = covariance;
+        Ok(())
     }
 }
 
@@ -2631,8 +2802,15 @@ mod tests {
 
     // ---- Unscented Kalman filter ----
 
+    use nalgebra::allocator::Allocator;
+    use nalgebra::{DefaultAllocator, RealField, U1, U3};
+
     use super::{Ukf, UnscentedParameters};
-    use crate::manifold::MeanOptions;
+    use crate::filter::InflateObserved;
+    use crate::manifold::so2::So2;
+    use crate::manifold::so3::Left;
+    use crate::manifold::{MeanOptions, Tangent};
+    use crate::test_models::{Drift, Pose, Whole, covariance, scalar};
 
     /// On a linear model the unscented transform is exact, so the UKF is the KF.
     #[test]
@@ -2853,6 +3031,403 @@ mod tests {
             Err(FilterError::NotPositiveDefinite)
         );
         assert_eq!(filter, before);
+    }
+
+    /// $x' = x^2$ with $Q = 1/2$.
+    struct Square;
+
+    impl ProcessModel<Vector1<f64>> for Square {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Vector1<f64>> for Square {
+        fn transition(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+            Vector1::new(state.x * state.x)
+        }
+        fn process_noise(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+            Matrix1::new(0.5)
+        }
+    }
+
+    /// $h(x) = x + 0.3 x^2$ with $R = 0.1$.
+    struct Bent;
+
+    impl MeasurementModel<Vector1<f64>> for Bent {
+        type Z = Vector1<f64>;
+    }
+
+    impl GaussianMeasurement<Vector1<f64>> for Bent {
+        fn observe(&self, state: &Vector1<f64>) -> Vector1<f64> {
+            Vector1::new(state.x + 0.3 * state.x * state.x)
+        }
+        fn measurement_noise(&self, _state: &Vector1<f64>) -> Matrix1<f64> {
+            Matrix1::new(0.1)
+        }
+    }
+
+    /// Valid parameters whose central covariance weight is about $-5.2$: a step that gives a
+    /// negative $P$ is an error, and the filter can still take the next one (#121).
+    #[test]
+    fn ukf_never_commits_a_negative_covariance() {
+        let parameters = UnscentedParameters::new(3.0, 2.0, -0.5).unwrap();
+        let mut filter = Ukf::new(Vector1::new(0.0), covariance::<f64, U1>(1.0))
+            .unwrap()
+            .with_parameters(parameters);
+        let before = filter.clone();
+        // P⁻ = Σ wᵢᶜ dᵢ² + Q = -2.5 + 0.5.
+        assert_eq!(filter.predict(&Square, &()), Err(FilterError::NotPositiveDefinite));
+        assert_eq!(filter, before);
+        // S = 1 - 0.225 + 0.1 and P_xz = 1, so P - K S K = 1 - 1/0.875.
+        assert_eq!(
+            filter.update(&Bent, &Vector1::new(0.1)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(filter, before);
+        filter.predict(&Drift(0.1), &()).unwrap();
+        filter.update(&Whole(1.0), &Vector1::new(0.1)).unwrap();
+        assert!(filter.belief().covariance().square_root().is_ok());
+    }
+
+    /// $x' = 0$ without noise: the prediction is certain.
+    struct Collapse;
+
+    impl ProcessModel<Vector1<f64>> for Collapse {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Vector1<f64>> for Collapse {
+        fn transition(&self, _state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+            Vector1::new(0.0)
+        }
+        fn process_noise(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+            Matrix1::new(0.0)
+        }
+    }
+
+    /// A singular $P$ has no Cholesky factor, so no sigma points: it is reported by the step that
+    /// would make it, not by every step after it (#121).
+    #[test]
+    fn ukf_never_commits_a_singular_covariance() {
+        let mut filter = Ukf::new(Vector1::new(1.0), covariance::<f64, U1>(1.0)).unwrap();
+        let before = filter.clone();
+        assert_eq!(filter.predict(&Collapse, &()), Err(FilterError::NotPositiveDefinite));
+        assert_eq!(filter, before);
+        // A perfect sensor: P - K S K = 1 - 1.
+        assert_eq!(
+            filter.update(&Whole(0.0), &Vector1::new(2.0)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(filter, before);
+        filter.predict(&Drift(0.1), &()).unwrap();
+    }
+
+    /// Weights that overflow or underflow are [`FilterError::NonFinite`], in every method that
+    /// uses them. They used to drop $P$ or fill it with NaN (#121).
+    #[test]
+    fn ukf_rejects_weights_the_scalar_cannot_hold() {
+        fn check<T: RealField>(spread: T, distribution_correction: T, secondary_scaling: T, expected: FilterError) {
+            let parameters = UnscentedParameters::new(spread, distribution_correction, secondary_scaling).unwrap();
+            let mut filter = Ukf::new(Vector1::new(T::zero()), covariance::<T, U1>(1.0))
+                .unwrap()
+                .with_parameters(parameters.clone());
+            let before = filter.clone();
+            let sensor = Whole(T::one());
+            assert_eq!(filter.predict(&Drift(T::one()), &()), Err(expected), "{parameters:?}");
+            assert_eq!(
+                filter.update(&sensor, &Vector1::new(T::one())).unwrap_err(),
+                expected,
+                "{parameters:?}"
+            );
+            assert_eq!(
+                filter.inflate_observed(&sensor, scalar(2.0)),
+                Err(expected),
+                "{parameters:?}"
+            );
+            assert_eq!(filter, before);
+        }
+        // 2(n + λ), α² and n + λ overflow, 1/(n + λ) overflows, and α² underflows to zero.
+        for (spread, secondary_scaling) in [
+            (1.0, f64::MAX),
+            (1e200, 0.0),
+            (1e100, 1e200),
+            (1e-160, 0.0),
+            (1e-170, 0.0),
+        ] {
+            check(spread, 2.0, secondary_scaling, FilterError::NonFinite);
+        }
+        for (spread, secondary_scaling) in [(1.0, f32::MAX), (1e20, 0.0), (1e10, 1e30), (1e-20, 0.0), (1e-23, 0.0)] {
+            check(spread, 2.0, secondary_scaling, FilterError::NonFinite);
+        }
+        // w₀ᶜ = λ/(n + λ) + 1 - α² + β overflows by itself.
+        check(1.3e154, -f64::MAX, -0.9, FilterError::NonFinite);
+        // n + κ ≤ 0 leaves nothing to take the square root of, whatever α is.
+        for spread in [1.0, 1e200, 1e-170] {
+            check(spread, 2.0, -1.0, FilterError::NotPositiveDefinite);
+            check(spread, 2.0, -3.0, FilterError::NotPositiveDefinite);
+        }
+    }
+
+    /// The largest $\kappa$ whose weights are still finite gives the Kalman filter's answer.
+    #[test]
+    fn ukf_is_exact_up_to_the_largest_weights() {
+        let parameters = UnscentedParameters::new(1.0, 2.0, 1e300).unwrap();
+        let mut filter = Ukf::new(Vector1::new(0.0), covariance::<f64, U1>(1.0))
+            .unwrap()
+            .with_parameters(parameters);
+        filter.predict(&Drift(1.0), &()).unwrap();
+        assert!((filter.belief().covariance().dense().x - 2.0).abs() < 1e-12);
+    }
+
+    /// A positive number with $x \boxplus \delta = x e^\delta$, which overflows for an ordinary
+    /// $\delta$.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Positive(f64);
+
+    impl Manifold for Positive {
+        type Scalar = f64;
+        type Dim = U1;
+        fn boxplus(&self, delta: &Vector1<f64>) -> Self {
+            Self(self.0 * delta.x.exp())
+        }
+        fn boxminus(&self, base: &Self) -> Vector1<f64> {
+            Vector1::new((self.0 / base.0).ln())
+        }
+    }
+
+    /// $f(x) = h(x) = \min(x, 10)$, which hides an infinite $x$.
+    struct Saturating;
+
+    impl ProcessModel<Positive> for Saturating {
+        type Input = ();
+    }
+
+    impl GaussianProcess<Positive> for Saturating {
+        fn transition(&self, state: &Positive, _input: &()) -> Positive {
+            Positive(state.0.clamp(0.1, 10.0))
+        }
+        fn process_noise(&self, _state: &Positive, _input: &()) -> Matrix1<f64> {
+            Matrix1::new(0.1)
+        }
+    }
+
+    impl MeasurementModel<Positive> for Saturating {
+        type Z = Positive;
+    }
+
+    impl GaussianMeasurement<Positive> for Saturating {
+        fn observe(&self, state: &Positive) -> Positive {
+            Positive(state.0.clamp(0.1, 10.0))
+        }
+        fn measurement_noise(&self, _state: &Positive) -> Matrix1<f64> {
+            Matrix1::new(0.1)
+        }
+    }
+
+    /// A sigma point that overflows is an error even if the model's output is finite (#121).
+    #[test]
+    fn ukf_rejects_sigma_points_that_overflow() {
+        let mut filter = Ukf::new(Positive(1.0), covariance::<f64, U1>(1e6)).unwrap();
+        let before = filter.clone();
+        assert_eq!(filter.predict(&Saturating, &()), Err(FilterError::NonFinite));
+        assert_eq!(
+            filter.update(&Saturating, &Positive(2.0)).unwrap_err(),
+            FilterError::NonFinite
+        );
+        assert_eq!(filter, before);
+    }
+
+    /// A direct observation moves the estimate toward it however wide the prior is, past a half
+    /// turn and past whole turns (#122).
+    #[test]
+    fn ukf_moves_toward_a_direct_observation_of_a_rotation() {
+        fn check<T: RealField, X: Manifold<Scalar = T>>(prior: &X, tolerance: f64)
+        where
+            DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+        {
+            let offset = Tangent::<X>::from_fn(|row, _| if row == 0 { scalar(0.5) } else { T::zero() });
+            let measurement = prior.boxplus(&offset);
+            for tenths in 1..200_u32 {
+                let deviation = f64::from(tenths) / 10.0;
+                let mut filter = Ukf::new(prior.clone(), covariance::<T, X::Dim>(deviation * deviation)).unwrap();
+                filter.update(&Whole(scalar::<T>(0.1)), &measurement).unwrap();
+                let moved = filter.belief().mean().boxminus(prior);
+                let along = moved.dot(&offset) / offset.norm_squared();
+                assert!(
+                    along >= scalar(-tolerance) && along <= scalar(1.0 + tolerance),
+                    "a deviation of {deviation} rad moved the estimate by {moved}"
+                );
+                assert!((moved - offset.clone() * along).norm() <= scalar(tolerance));
+            }
+        }
+        check(&So2::from_radians(0.0_f64), 1e-9);
+        check(&So2::from_radians(2.5_f64), 1e-9);
+        check(&So2::from_radians(2.5_f32), 1e-4);
+        let axis = Vector3::new(0.8, -1.3, 1.9);
+        check(&Attitude::from_rotation_vector(&axis), 1e-9);
+        check(&So3::<f64, Left>::from_rotation_vector(&axis), 1e-9);
+        check(&So3::<f32, Right>::from_rotation_vector(&nalgebra::convert(axis)), 1e-3);
+    }
+
+    /// The issue's two cases by hand: $d = 4 - 2\pi$ on $SO(2)$ and $\sqrt{12} - 2\pi$ on $SO(3)$,
+    /// so $P_{xz} = w \sum d^2$, $S = P_{xz} + R$ and the estimate moves by $K z$ (#122).
+    #[test]
+    fn ukf_gain_uses_the_offsets_the_sigma_points_have() {
+        let mut filter = Ukf::new(So2::from_radians(0.0), covariance::<f64, U1>(16.0)).unwrap();
+        filter.update(&Whole(0.1), &So2::from_radians(0.5)).unwrap();
+        let cross_covariance = (4.0 - 2.0 * PI).powi(2);
+        let gain = cross_covariance / (cross_covariance + 0.1);
+        assert!((filter.belief().mean().radians() - gain * 0.5).abs() < 1e-9);
+        let expected = 16.0 - gain * cross_covariance;
+        assert!((filter.belief().covariance().dense().x - expected).abs() < 1e-9);
+
+        let mut filter = Ukf::new(Attitude::identity(), covariance::<f64, U3>(4.0)).unwrap();
+        let measurement = Vector3::new(0.5, 0.0, 0.0);
+        filter
+            .update(&Whole(0.1), &Attitude::from_rotation_vector(&measurement))
+            .unwrap();
+        let cross_covariance = (12.0_f64.sqrt() - 2.0 * PI).powi(2) / 3.0;
+        let gain = cross_covariance / (cross_covariance + 0.1);
+        let moved = filter.belief().mean().boxminus(&Attitude::identity());
+        assert!((moved - measurement * gain).norm() < 1e-9);
+    }
+
+    /// At a spread of exactly $\pi$ both sigma points are the same half turn, so their offsets are
+    /// not mirror images. They say nothing about which way to turn, and the update must not either
+    /// (#122).
+    #[test]
+    fn ukf_offsets_that_are_not_mirror_images_cancel() {
+        let mut filter = Ukf::new(So2::from_radians(0.0), covariance::<f64, U1>(PI * PI)).unwrap();
+        filter.update(&Whole(0.1), &So2::from_radians(0.5)).unwrap();
+        assert!(filter.belief().mean().radians().abs() < 1e-9);
+        assert!((filter.belief().covariance().dense().x - PI * PI).abs() < 1e-9);
+    }
+
+    /// Observes the heading of a pose.
+    struct Compass;
+
+    impl MeasurementModel<Pose<f64>> for Compass {
+        type Z = So2<f64>;
+    }
+
+    impl GaussianMeasurement<Pose<f64>> for Compass {
+        fn observe(&self, state: &Pose<f64>) -> So2<f64> {
+            state.heading
+        }
+        fn measurement_noise(&self, _state: &Pose<f64>) -> Matrix1<f64> {
+            Matrix1::new(1.0)
+        }
+    }
+
+    /// A heading that wraps beside a position that does not, in one sigma point: each component
+    /// gets its own offset, whatever unit the position is in (#122).
+    #[test]
+    fn ukf_wraps_only_the_components_that_wrap() {
+        for unit in [1.0, 1e-3, 1e3, 1e6] {
+            // Heading deviation 4 rad, and a position that moves 100 units per radian with it.
+            let factor = Matrix3::new(4.0, 0.0, 0.0, 400.0 * unit, unit, 0.0, 0.0, 0.0, unit);
+            let prior = Pose {
+                heading: So2::from_radians(1.0),
+                position: Vector2::zeros(),
+            };
+            let mut filter = Ukf::new(prior.clone(), Dense::new(factor * factor.transpose()).unwrap()).unwrap();
+            filter.update(&Compass, &So2::from_radians(1.5)).unwrap();
+            // n + λ = 3: the heading's offset is 4√3 - 2π, and the position's is 400√3.
+            let offset = 4.0 * 3.0_f64.sqrt() - 2.0 * PI;
+            let innovation_covariance = offset * offset / 3.0 + 1.0;
+            let moved = filter.belief().mean().boxminus(&prior);
+            let turn = offset * offset / 3.0 / innovation_covariance * 0.5;
+            let shift = 400.0 * 3.0_f64.sqrt() * offset / 3.0 / innovation_covariance * 0.5;
+            assert!((moved.x - turn).abs() < 1e-9, "turned {} not {turn}", moved.x);
+            assert!(
+                (moved.y / unit - shift).abs() < 1e-9 * shift,
+                "moved {} not {shift}",
+                moved.y / unit
+            );
+        }
+    }
+
+    /// `f32` states so large that a sigma point cannot be stored where the spread puts it. The
+    /// offset read back is then the rounded one, and the filter must keep using the exact spread:
+    /// with the read-back offset, $K S K^\top$ exceeds $P$ (#122).
+    #[test]
+    fn ukf_keeps_the_exact_spread_of_a_large_euclidean_state() {
+        // 1e6 + 0.1 is stored as 1e6 + 0.125.
+        let mut filter = Ukf::new(Vector1::new(1e6_f32), covariance::<f32, U1>(0.01)).unwrap();
+        filter.update(&Whole(1e-4_f32), &Vector1::new(1e6_f32)).unwrap();
+        // K = 0.1 · 0.125 / (0.125² + R).
+        let gain = 0.1_f32 * 0.125 / (0.125 * 0.125 + 1e-4);
+        let expected = 0.01 - gain * 0.1 * 0.125;
+        assert!((filter.belief().covariance().dense().x - expected).abs() < 1e-8);
+
+        // The second state's deviation of 0.01 is lost in 1e6, but not its correlation with the first.
+        let prior = Matrix2::new(1.0_f32, 0.008, 0.008, 1e-4);
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0_f32, 0.0), Matrix1::new(0.25)).unwrap();
+        let mean = Vector2::new(0.0_f32, 1e6);
+        let mut unscented = Ukf::new(mean, Dense::new(prior).unwrap()).unwrap();
+        let mut kalman = Kf::new(mean, Dense::new(prior).unwrap()).unwrap();
+        unscented.update(&sensor, &Vector1::new(0.5)).unwrap();
+        kalman.update(&sensor, &Vector1::new(0.5)).unwrap();
+        let difference = unscented.belief().covariance().dense() - kalman.belief().covariance().dense();
+        assert!(difference.m11.abs() < 1e-6);
+        assert!(difference.m12.abs() < 1e-7);
+        assert!(difference.m22.abs() < 1e-8);
+    }
+
+    /// Wide priors with every correlation, up to a deviation of several turns: the update succeeds,
+    /// turns toward the measurement, and never makes the heading less certain (#121, #122).
+    #[test]
+    fn ukf_updates_from_wide_correlated_priors() {
+        let mut normal = Normal { seed: 7 };
+        let mut wrapped = 0_u32;
+        for _ in 0..2000_u32 {
+            let deviations = Vector3::new(6.0, 100.0, 0.1);
+            let factor = Matrix3::from_fn(|row, _| normal.sample() * deviations[row]);
+            let prior = factor * factor.transpose() + Matrix3::from_diagonal(&(deviations * 1e-3));
+            let start = Pose {
+                heading: So2::from_radians(normal.sample()),
+                position: Vector2::new(5.0, -3.0),
+            };
+            let mut filter = Ukf::new(start.clone(), Dense::new(prior).unwrap()).unwrap();
+            filter
+                .update(&Compass, &start.heading.boxplus(&Vector1::new(0.5)))
+                .unwrap();
+            let turned = filter.belief().mean().heading.boxminus(&start.heading).x;
+            assert!((-1e-9..=0.5 + 1e-9).contains(&turned), "turned {turned} from {prior}");
+            let posterior = filter.belief().covariance().dense();
+            for axis in 0..3 {
+                assert!(posterior[(axis, axis)] <= prior[(axis, axis)] * (1.0 + 1e-9));
+            }
+            if (3.0 * prior.m11).sqrt() > PI {
+                wrapped += 1;
+            }
+        }
+        assert!(wrapped > 1000, "only {wrapped} wide priors");
+    }
+
+    /// Inflation grows $P$ by $(\alpha - 1) P_{xz} M^{+} P_{xz}^\top$, with the offsets the sigma
+    /// points have (#122).
+    #[test]
+    fn ukf_inflation_uses_the_offsets_the_sigma_points_have() {
+        let mut filter = Ukf::new(So2::from_radians(0.0), covariance::<f64, U1>(16.0)).unwrap();
+        filter.inflate_observed(&Whole(0.1), 3.0).unwrap();
+        // P_xz = M = d².
+        let expected = 16.0 + 2.0 * (4.0 - 2.0 * PI).powi(2);
+        assert!((filter.belief().covariance().dense().x - expected).abs() < 1e-9);
+    }
+
+    /// An increase so large that $P$ rounds to a singular matrix is an error, like any other step
+    /// that would leave the filter without sigma points (#121).
+    #[test]
+    fn ukf_inflation_never_commits_a_singular_covariance() {
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 1.0), Matrix1::new(0.1)).unwrap();
+        let mut filter = Ukf::new(Vector2::zeros(), covariance::<f64, nalgebra::U2>(1.0)).unwrap();
+        let before = filter.clone();
+        assert_eq!(
+            filter.inflate_observed(&sensor, 1e20),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(filter, before);
+        filter.inflate_observed(&sensor, 1e6).unwrap();
     }
 
     /// On $\mathbb{R}^n$, $G = I$: the UKF's reset changes nothing, even with a nonlinear sensor.

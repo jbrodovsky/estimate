@@ -39,6 +39,12 @@ On a manifold the sigma points are built with $\boxplus$ and averaged with an it
 $\boxminus$/$\boxplus$ mean, so the same equations run on rotations. On a linear model the UKF
 reproduces the Kalman filter exactly.
 
+A rotation has room for a deviation of $\pi$ at most. Sigma points past that come round to the other
+side, and the filter uses the offset they then have, the shorter one, so that an update still moves
+toward the measurement. The points no longer show how wide the belief is, though, and a prediction can
+come out far too certain. Keep standard deviations below $\pi / \sqrt{n + \lambda}$ rad. With the
+default scaling and $n = 3$ that is 1.8 rad, as wide as a heading that is not known at all.
+
 **Assumptions:** additive Gaussian process and measurement noise; a unimodal belief that a Gaussian
 describes well after the transform. It costs $2n + 1$ evaluations of $f$ and of $h$ per step,
 against one each (plus Jacobians) for the EKF.
@@ -59,6 +65,11 @@ against one each (plus Jacobians) for the EKF.
 The default $\alpha = 1$ is deliberate: the often quoted $\alpha = 10^{-3}$ gives a central weight
 near $-10^6$ for small $n$, which amplifies rounding error, can make $P$ indefinite, and keeps the
 sigma points too close to the mean to see the nonlinearity.
+
+A step that would leave $P$ without a Cholesky factor returns `FilterError::NotPositiveDefinite` and
+keeps the belief as it was, because the next sigma points come from that factor. A negative $w_0^c$ can
+cause it, and so can a step without noise that makes $P$ singular, such as a perfect measurement.
+Parameters whose weights overflow return `FilterError::NonFinite` at the first step.
 
 ```rust
 --8<-- "estimate/tests/filters_guide.rs:unscented"
