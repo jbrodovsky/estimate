@@ -8,6 +8,8 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - `fusion::Rollback` and `fusion::DelayedHorizon` pass on the report of each measurement, once and with
@@ -462,7 +464,8 @@ checks. Nothing breaks: code written for 0.4.0 compiles unchanged.
 - `arithmetic_side_effects` now allows float scalars (`T`), `nalgebra::Matrix` and
   `nalgebra::Unit` (clippy.toml), so equations stay readable; it still checks integer arithmetic.
 
-[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/jbrodovsky/estimate/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jbrodovsky/estimate/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jbrodovsky/estimate/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jbrodovsky/estimate/compare/v0.2.0...v0.3.0
