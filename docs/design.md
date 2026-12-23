@@ -140,8 +140,10 @@ This page records the decisions that shape the code.
     EnKF and RBPF. The filter **owns** its RNG `R: rand_core::Rng`, since `Predict`/`Update` take
     none; on `Err` the particles are unchanged but the RNG has advanced. Log weights stay
     normalized (log-sum-exp). Resampling is a `#[non_exhaustive]` enum, all $O(N)$ (multinomial
-    via descending order statistics), and `resample` is public for reuse. Shared pieces:
-    `manifold::weighted_mean` (bounded iteration, new `FilterError::NotConverged`) and the
+    via descending order statistics), and `resample` is public for reuse. It takes weights up to a
+    common factor, and by construction never selects one of zero: the walk over the cumulative
+    weights only stops on a particle that raises them, wherever rounding puts the points. Shared
+    pieces: `manifold::weighted_mean` (bounded iteration, new `FilterError::NotConverged`) and the
     `filter::Estimate` trait (a point estimate from any belief: mean, weighted manifold mean, MAP).
 22. **Histogram filter:** `discrete::HistogramFilter<T, S>` with state `usize` (a cell index;
     the model owns what a cell means) and belief `S: AsRef<[T]> + AsMut<[T]> + Clone` of

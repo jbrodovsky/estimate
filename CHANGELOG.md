@@ -14,6 +14,11 @@ minor version bump (0.x) may contain breaking changes.
   measurement correctly (#123). Once the log-likelihoods were so large that $\log N$ rounds away next
   to them, about $10^7$ in `f32` and $10^{16}$ in `f64`, every weight became one, so
   $N_{\text{eff}}$ was $1/N$ and the particle filters resampled for no reason.
+- `particle::resample` never selects a particle of weight zero (#124). When the weights or the points
+  rounded the wrong way, each scheme could bring one back; with 1000 particles in `f32`, systematic
+  and stratified did in almost one call in 100. It now returns `Degenerate` if every weight is zero
+  and `NonFinite` for a NaN or $+\infty$ log weight, instead of an arbitrary set, and it no longer
+  needs normalized weights.
 
 ## [0.4.1] - 2026-12-22
 

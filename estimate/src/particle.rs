@@ -740,12 +740,13 @@ where
 
 /// Draws an equally weighted particle set from a weighted one.
 ///
-/// The weights of `particles` must be normalized. Each scheme selects particle $i$ $N w^i$ times
-/// in expectation; see [`Resampling`]. Every output particle has $\log w = -\log N$.
+/// Each scheme selects particle $i$ $N w^i$ times in expectation; see [`Resampling`]. A particle of
+/// weight zero is never selected. Every output particle has $\log w = -\log N$.
 ///
 /// # Arguments
 ///
-/// * `particles` - The weighted particles, with normalized log weights.
+/// * `particles` - The weighted particles. Only the ratios of the weights matter, so they need not
+///   be normalized.
 /// * `scheme` - The resampling scheme.
 /// * `rng` - The random number generator to draw from.
 ///
@@ -755,7 +756,8 @@ where
 ///
 /// # Errors
 ///
-/// [`FilterError::Degenerate`] if there are no particles.
+/// [`FilterError::Degenerate`] if there are no particles or every weight is zero, and
+/// [`FilterError::NonFinite`] if a log weight is NaN or $+\infty$.
 ///
 /// # Examples
 ///
@@ -782,31 +784,25 @@ where
     R: Rng + ?Sized,
 {
     let source = particles.as_ref();
+    let largest = largest_log_weight(source)?;
     let size = source.len();
-    if size == 0 {
-        return Err(FilterError::Degenerate);
-    }
-    let count = count_as_scalar::<T>(size)?;
     let mut resampled = particles.clone();
     let mut writer = Writer {
         source,
         target: resampled.as_mut(),
         slot: 0,
-        log_weight: -count.clone().ln(),
+        log_weight: -count_as_scalar::<T>(size)?.ln(),
     };
-    let weight = |particle: &Particle<X, T>| particle.log_weight.clone().exp();
+    // wⁱ / maxⱼ wʲ, which cannot overflow or all underflow, whatever the weights' common factor.
+    let weight = |particle: &Particle<X, T>| (particle.log_weight.clone() - largest.clone()).exp();
     match scheme {
         Resampling::Systematic => {
             let offset: T = uniform(rng);
-            let points = (0..size).map(|slot| Ok((count_as_scalar::<T>(slot)? + offset.clone()) / count.clone()));
-            walk_ascending(source, weight, points, &mut writer)?;
+            one_per_stratum(source, weight, size, || offset.clone(), &mut writer)?;
         }
-        Resampling::Stratified => {
-            let points = (0..size).map(|slot| Ok((count_as_scalar::<T>(slot)? + uniform::<T, R>(rng)) / count.clone()));
-            walk_ascending(source, weight, points, &mut writer)?;
-        }
-        Resampling::Multinomial => multinomial(source, rng, &mut writer)?,
-        Resampling::Residual => residual(source, &count, rng, &mut writer)?,
+        Resampling::Stratified => one_per_stratum(source, weight, size, || uniform(rng), &mut writer)?,
+        Resampling::Multinomial => multinomial(source, weight, rng, &mut writer)?,
+        Resampling::Residual => residual(source, weight, rng, &mut writer)?,
     }
     Ok(resampled)
 }
@@ -843,62 +839,87 @@ impl<X: Clone, T: RealField> Writer<'_, X, T> {
     }
 }
 
-/// Walks the cumulative weights once, selecting for each point (ascending, in
-/// $[0, \sum_i w^i)$) the particle whose interval $(C_{i-1}, C_i]$ contains it.
-fn walk_ascending<X: Clone, T: RealField>(
-    source: &[Particle<X, T>],
-    weight: impl Fn(&Particle<X, T>) -> T,
+/// Walks the cumulative weights $C_i$ once, selecting for each point (ascending, in
+/// $[0, \sum_i w^i]$) the particle whose interval $[C_{i-1}, C_i)$ contains it.
+///
+/// `weights` holds each particle's index and weight, in either direction. The walk only stops on a
+/// particle that raises the cumulative weight, so it never selects one of weight zero, whatever
+/// rounding does to the points. A point at or beyond the total selects the last particle that
+/// raised it.
+fn walk<X: Clone, T: RealField>(
+    mut weights: impl Iterator<Item = (usize, T)>,
     points: impl Iterator<Item = Result<T, FilterError>>,
     writer: &mut Writer<'_, X, T>,
 ) -> Result<(), FilterError> {
-    let last = source.len().saturating_sub(1);
-    let mut index = 0;
-    let mut cumulative = source.first().map_or_else(T::zero, &weight);
+    let mut selected = None;
+    let mut cumulative = T::zero();
     for point in points {
         let point = point?;
-        while cumulative <= point && index < last {
-            index = index.saturating_add(1);
-            cumulative += source.get(index).map_or_else(T::zero, &weight);
+        while cumulative <= point {
+            let Some((index, weight)) = weights.next() else { break };
+            let raised = cumulative.clone() + weight;
+            if raised > cumulative {
+                selected = Some(index);
+                cumulative = raised;
+            }
         }
-        writer.push(index)?;
+        writer.push(selected.ok_or(FilterError::Degenerate)?)?;
     }
     Ok(())
 }
 
+/// $\sum_i w^i$.
+fn total_weight<X, T: RealField>(source: &[Particle<X, T>], weight: impl Fn(&Particle<X, T>) -> T) -> T {
+    source.iter().map(weight).fold(T::zero(), |sum, weight| sum + weight)
+}
+
+/// Selects one particle in each of $n$ equal strata of the total weight, at the points
+/// $\frac{j + u_j}{n} \sum_i w^i$. Systematic resampling is the case where every $u_j$ is the same.
+fn one_per_stratum<X: Clone, T: RealField>(
+    source: &[Particle<X, T>],
+    weight: impl Fn(&Particle<X, T>) -> T,
+    strata: usize,
+    mut offset: impl FnMut() -> T,
+    writer: &mut Writer<'_, X, T>,
+) -> Result<(), FilterError> {
+    let total = total_weight(source, &weight);
+    let stratum_count = count_as_scalar::<T>(strata)?;
+    let points = (0..strata)
+        .map(|stratum| Ok((count_as_scalar::<T>(stratum)? + offset()) / stratum_count.clone() * total.clone()));
+    walk(source.iter().map(weight).enumerate(), points, writer)
+}
+
 /// Multinomial resampling in $O(N)$: the order statistics of $N$ uniforms, from the largest
 /// down, are $u_{(N)} = v_N^{1/N}$ and $u_{(k)} = u_{(k+1)} v_k^{1/k}$ with $v_k \sim \mathcal{U}(0, 1]$.
+///
+/// The walk starts at the last particle, so its points are the distances $1 - u_{(k)}$ from the top.
 fn multinomial<X: Clone, T: RealField, R: Rng + ?Sized>(
     source: &[Particle<X, T>],
+    weight: impl Fn(&Particle<X, T>) -> T,
     rng: &mut R,
     writer: &mut Writer<'_, X, T>,
 ) -> Result<(), FilterError> {
-    let weight = |particle: &Particle<X, T>| particle.log_weight.clone().exp();
-    let total = source.iter().fold(T::zero(), |sum, particle| sum + weight(particle));
-    let mut index = source.len().saturating_sub(1);
-    let mut lower = total.clone() - source.get(index).map_or_else(T::zero, weight);
+    let total = total_weight(source, &weight);
     let mut order_statistic = T::one();
-    for remaining in (1..=source.len()).rev() {
+    let points = (1..=source.len()).rev().map(|remaining| {
         let draw: T = uniform_open_closed(rng);
         order_statistic *= (draw.ln() / count_as_scalar::<T>(remaining)?).exp();
-        let point = order_statistic.clone() * total.clone();
-        while point <= lower && index > 0 {
-            index = index.saturating_sub(1);
-            lower -= source.get(index).map_or_else(T::zero, weight);
-        }
-        writer.push(index)?;
-    }
-    Ok(())
+        Ok((T::one() - order_statistic.clone()) * total.clone())
+    });
+    walk(source.iter().map(weight).enumerate().rev(), points, writer)
 }
 
 /// Residual resampling: $\lfloor N w^i \rfloor$ copies of each particle, then systematic
 /// resampling of the remaining slots on the weights $N w^i - \lfloor N w^i \rfloor$.
 fn residual<X: Clone, T: RealField, R: Rng + ?Sized>(
     source: &[Particle<X, T>],
-    count: &T,
+    weight: impl Fn(&Particle<X, T>) -> T,
     rng: &mut R,
     writer: &mut Writer<'_, X, T>,
 ) -> Result<(), FilterError> {
-    let expected = |particle: &Particle<X, T>| count.clone() * particle.log_weight.clone().exp();
+    let count = count_as_scalar::<T>(source.len())?;
+    let total = total_weight(source, &weight);
+    let expected = |particle: &Particle<X, T>| count.clone() * weight(particle) / total.clone();
     for (index, particle) in source.iter().enumerate() {
         let copies = expected(particle).floor();
         let mut copied = T::zero();
@@ -915,12 +936,13 @@ fn residual<X: Clone, T: RealField, R: Rng + ?Sized>(
         let expected = expected(particle);
         expected.clone() - expected.floor()
     };
-    let total = source.iter().fold(T::zero(), |sum, particle| sum + remainder(particle));
-    let remaining_count = count_as_scalar::<T>(remaining)?;
     let offset: T = uniform(rng);
-    let points = (0..remaining)
-        .map(|slot| Ok((count_as_scalar::<T>(slot)? + offset.clone()) / remaining_count.clone() * total.clone()));
-    walk_ascending(source, remainder, points, writer)
+    if source.iter().any(|particle| remainder(particle) > T::zero()) {
+        one_per_stratum(source, remainder, remaining, || offset.clone(), writer)
+    } else {
+        // Rounding can make every N wⁱ an integer and still leave a slot: share it by weight.
+        one_per_stratum(source, weight, remaining, || offset.clone(), writer)
+    }
 }
 
 /// The largest log weight, $\max_i \log w^i$: the finite scale that log-sum-exp needs.
@@ -1019,11 +1041,11 @@ mod tests {
     use core::f64::consts::PI;
     use std::vec::Vec;
 
-    use nalgebra::{Matrix1, Vector1};
+    use nalgebra::{Matrix1, RealField, Vector1};
     use proptest::prelude::*;
     use rand_pcg::Pcg64Mcg;
 
-    use super::{Particle, ParticleFilter, Resampling, normalize, resample};
+    use super::{Particle, ParticleFilter, Resampling, count_as_scalar, normalize, resample};
     use crate::FilterError;
     use crate::covariance::{Covariance, Dense};
     use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
@@ -1032,7 +1054,7 @@ mod tests {
     use crate::model::{
         Likelihood, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, SampleProcess, standard_normal,
     };
-    use crate::test_models::scalar;
+    use crate::test_models::{StuckRng, scalar};
 
     /// Heap storage, as a desktop caller would bring.
     type ParticleVec<X> = Vec<Particle<X, f64>>;
@@ -1294,6 +1316,26 @@ mod tests {
             .collect()
     }
 
+    /// Resamples, and checks that the output is equally weighted and copies no zero-weight particle.
+    fn resample_checked<T: RealField + Copy, R: rand_core::Rng>(
+        log_weights: &[T],
+        scheme: Resampling,
+        rng: &mut R,
+    ) -> Vec<usize> {
+        let resampled = resample(&indexed(log_weights), scheme, rng).unwrap();
+        assert_eq!(resampled.len(), log_weights.len());
+        let uniform_log_weight = -count_as_scalar::<T>(log_weights.len()).unwrap().ln();
+        for particle in &resampled {
+            assert_eq!(particle.log_weight, uniform_log_weight);
+            assert!(
+                log_weights[particle.state].is_finite(),
+                "{scheme:?} selected zero-weight particle {}",
+                particle.state
+            );
+        }
+        resampled.iter().map(|particle| particle.state).collect()
+    }
+
     #[test]
     fn equal_particles_stay_equal_under_a_very_unlikely_measurement() {
         // log p(z | x) = −1.125e8, where neighbouring `f32`s are 8 apart: ln 4 is lost next to it.
@@ -1307,6 +1349,95 @@ mod tests {
         assert!((report.log_marginal_likelihood() + 1.125e8).abs() <= 8.0, "{report:?}");
         for particle in filter.belief() {
             assert!((particle.log_weight + 4.0_f32.ln()).abs() < 1e-6, "{particle:?}");
+        }
+    }
+
+    #[test]
+    fn every_scheme_skips_a_trailing_zero_weight_in_f32() {
+        // The f32 sum of 1000 equal weights falls short of one, and the last points lie beyond it.
+        let mut log_weights = [-(1000.0_f32.ln()); 1001];
+        log_weights[1000] = f32::NEG_INFINITY;
+        let mut rng = Pcg64Mcg::new(7);
+        for _ in 0..1000 {
+            for scheme in SCHEMES {
+                resample_checked(&log_weights, scheme, &mut rng);
+            }
+        }
+    }
+
+    #[test]
+    fn every_scheme_skips_a_leading_zero_weight() {
+        // 0.1 + 0.2 + 0.7 − 0.7 − 0.2 − 0.1 is 2.8e-17, not zero.
+        let log_weights = [f64::NEG_INFINITY, 0.1_f64.ln(), 0.2_f64.ln(), 0.7_f64.ln()];
+        for scheme in SCHEMES {
+            resample_checked(&log_weights, scheme, &mut StuckRng(0));
+        }
+    }
+
+    #[test]
+    fn a_point_that_rounds_to_one_skips_a_trailing_zero_weight() {
+        // (3 + (1 − 2⁻⁵³)) / 4 rounds to 1.
+        let third = (1.0_f64 / 3.0).ln();
+        let log_weights = [third, third, third, f64::NEG_INFINITY];
+        for scheme in SCHEMES {
+            resample_checked(&log_weights, scheme, &mut StuckRng(u64::MAX));
+        }
+    }
+
+    #[test]
+    fn resampling_rejects_weights_that_are_no_distribution() {
+        let mut rng = Pcg64Mcg::new(0);
+        for scheme in SCHEMES {
+            let mut error = |log_weights: &[f64]| resample(&indexed(log_weights), scheme, &mut rng).unwrap_err();
+            assert_eq!(error(&[f64::NEG_INFINITY; 3]), FilterError::Degenerate);
+            assert_eq!(error(&[f64::NAN, 0.0]), FilterError::NonFinite);
+            assert_eq!(error(&[0.0, f64::INFINITY]), FilterError::NonFinite);
+            assert_eq!(error(&[f64::NEG_INFINITY, f64::NAN]), FilterError::NonFinite);
+        }
+    }
+
+    #[test]
+    fn residual_slots_without_remainders_go_to_live_particles() {
+        // One weight of 1, 3506 of 7/9 and the rest zero. Their f32 sum rounds up to exactly N/9, so
+        // N w is exactly 9 and 7: 24551 copies, one slot left over and no remainder to fill it from.
+        let below = (7.0_f32 / 9.0).ln() - 1e-7;
+        let log_weight = core::iter::successors(Some(below), |log_weight| Some(log_weight.next_up()))
+            .take(20)
+            .find(|log_weight| log_weight.exp().to_bits() == (7.0_f32 / 9.0).to_bits())
+            .unwrap();
+        let mut log_weights = std::vec![f32::NEG_INFINITY; 24_552];
+        log_weights[..3507].fill(log_weight);
+        log_weights[0] = 0.0;
+        for word in [0, 1 << 63, u64::MAX] {
+            let states = resample_checked(&log_weights, Resampling::Residual, &mut StuckRng(word));
+            assert_eq!(states[..9], [0; 9]);
+            assert_eq!(states[9..16], [1; 7]);
+        }
+    }
+
+    #[test]
+    fn zero_weights_and_a_common_offset_leave_the_averages_unbiased() {
+        let weights = [0.0_f32, 0.05, 0.0, 0.15, 0.3, 0.5, 0.0];
+        // As from a caller who has not normalized: e⁻⁵⁰⁰ and e⁵⁰⁰ are 0 and ∞ in `f32`.
+        for offset in [-500.0_f32, 0.0, 500.0] {
+            let log_weights = weights.map(|weight| weight.ln() + offset);
+            for scheme in SCHEMES {
+                let mut rng = Pcg64Mcg::new(23);
+                let mut totals = [0.0_f64; 7];
+                let trials = 4000;
+                for _ in 0..trials {
+                    for state in resample_checked(&log_weights, scheme, &mut rng) {
+                        totals[state] += 1.0;
+                    }
+                }
+                for (total, weight) in totals.into_iter().zip(weights) {
+                    let (average, expected) = (total / f64::from(trials), 7.0 * f64::from(weight));
+                    assert!(
+                        (average - expected).abs() < 0.07,
+                        "{scheme:?}, offset {offset}: {average} vs {expected}"
+                    );
+                }
+            }
         }
     }
 
@@ -1332,6 +1463,26 @@ mod tests {
             normalize(&mut single).unwrap();
             let sum: f32 = single.iter().map(|particle| particle.log_weight.exp()).sum();
             prop_assert!((sum - 1.0).abs() < 1e-5, "{sum}");
+        }
+
+        #[test]
+        fn a_zero_weight_is_never_selected(
+            log_weights in prop::collection::vec(prop_oneof![1 => -30.0..0.0_f64, 1 => Just(f64::NEG_INFINITY)], 0..40),
+            live in 0..41_usize,
+            offset in -80.0..80.0_f64,
+            seed in any::<u64>(),
+            word in prop_oneof![Just(0), Just(u64::MAX), any::<u64>()],
+        ) {
+            let mut double: Vec<f64> = log_weights.iter().map(|log_weight| log_weight + offset).collect();
+            // At least one particle is alive, anywhere in the set.
+            double.insert(live.min(double.len()), offset);
+            let single: Vec<f32> = double.iter().map(|log_weight| scalar::<f32>(*log_weight)).collect();
+            for scheme in SCHEMES {
+                resample_checked(&double, scheme, &mut Pcg64Mcg::new(seed.into()));
+                resample_checked(&double, scheme, &mut StuckRng(word));
+                resample_checked(&single, scheme, &mut Pcg64Mcg::new(seed.into()));
+                resample_checked(&single, scheme, &mut StuckRng(word));
+            }
         }
     }
 }

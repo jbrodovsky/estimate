@@ -38,7 +38,7 @@ concentrates the weight on few particles; more particles or a broader likelihood
   such as your own `Vec<Particle<X, f64>>` on a desktop.
 - **Randomness:** the filter owns its `R: rand_core::Rng`; seed it for reproducible runs.
 - **Weights** are stored as $\log w^i$ and normalized with log-sum-exp, so long runs never
-  underflow.
+  underflow. A log weight of $-\infty$ rules a particle out: resampling never selects it.
 
 | Builder | Default | Purpose |
 |---|---|---|
