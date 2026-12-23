@@ -19,7 +19,9 @@
 //! ordered. A late measurement must be stamped with a time the filter was at, the time of a stored
 //! predict or the horizon; the wrapper does not split a predict interval, since only the model
 //! knows how. With floating-point times, stamp measurements with the exact value passed to
-//! `predict`.
+//! `predict`. Time never runs backwards, and a wrapper cannot tell a wrong time from a right one:
+//! after a step to a time far in the future (or to $+\infty$), it refuses every step before that
+//! time.
 //!
 //! # Examples
 //!
@@ -920,11 +922,18 @@ fn next_in_time_order<Z, Time: PartialOrd>(batch: &[(Z, Time)], previous: Option
 }
 
 /// A fixed-capacity ring buffer: `N` slots, oldest first, no allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 struct Ring<E, const N: usize> {
     slots: [Option<E>; N],
     start: usize,
     len: usize,
+}
+
+/// Equal when they hold the same entries in the same order, whichever slots those are in.
+impl<E: PartialEq, const N: usize> PartialEq for Ring<E, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
 }
 
 impl<E, const N: usize> Ring<E, N> {
@@ -1045,6 +1054,9 @@ where
     }
 }
 
+/// Equal when the filters, the models, the times and the stored steps are. How the measurements
+/// arrived does not matter, except that those with one stamp are stored, and replayed, in order of
+/// arrival.
 impl<F, M, Time, const N: usize> PartialEq for Rollback<F, M, Time, N>
 where
     F: PartialEq,
@@ -1135,11 +1147,12 @@ pub trait PropagateEstimate<F: Filter>: Models<F> {
     ///
     /// # Returns
     ///
-    /// $f(\hat x, u)$.
+    /// $f(\hat x, u)$. It need not be checked here: [`DelayedHorizon::step`] refuses a state with a
+    /// NaN or $\pm\infty$.
     ///
     /// # Errors
     ///
-    /// Any [`FilterError`], for example [`FilterError::NonFinite`] for a model that overflows.
+    /// Any [`FilterError`], for example for an input the model does not accept.
     ///
     /// # Examples
     ///
@@ -1196,11 +1209,43 @@ struct Pending<Time, I, X> {
 }
 
 /// A buffered measurement, with its arrival order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Buffered<Time, Z> {
     arrival: u64,
     time: Time,
     measurement: Z,
+}
+
+/// The buffered measurements stamped `time`, in the order the delayed filter will fuse them: the
+/// order they arrived in.
+fn waiting_at<'a, Time: PartialEq, Z>(
+    buffer: &'a [Option<Buffered<Time, Z>>],
+    time: &'a Time,
+) -> impl Iterator<Item = &'a Z> {
+    let next = move |previous: Option<u64>| {
+        buffer
+            .iter()
+            .flatten()
+            .filter(|buffered| buffered.time == *time && previous.is_none_or(|previous| buffered.arrival > previous))
+            .min_by_key(|buffered| buffered.arrival)
+    };
+    core::iter::successors(next(None), move |previous| next(Some(previous.arrival)))
+        .map(|buffered| &buffered.measurement)
+}
+
+/// Whether two buffers will be fused alike: the same measurements at each time, in the same order.
+/// The slots they are in and the order in which different times arrived make no difference to the
+/// filter.
+fn fused_alike<Time: PartialEq, Z: PartialEq>(
+    first: &[Option<Buffered<Time, Z>>],
+    second: &[Option<Buffered<Time, Z>>],
+) -> bool {
+    // With equal counts, `second` cannot hold a time that `first` does not.
+    first.iter().flatten().count() == second.iter().flatten().count()
+        && first
+            .iter()
+            .flatten()
+            .all(|buffered| waiting_at(first, &buffered.time).eq(waiting_at(second, &buffered.time)))
 }
 
 /// A delayed-horizon estimator: the filter runs `D` steps behind, an output predictor runs ahead.
@@ -1235,8 +1280,13 @@ struct Buffered<Time, Z> {
 /// - **Measurements** go in a `K`-slot buffer until the delayed filter reaches their time; one
 ///   stamped at the delayed filter's current time is fused at once. A rejected buffered
 ///   measurement is dropped and counted in the [`StepReport`].
+/// - **Corrections.** $e$ is measured afresh each time the delayed filter changes. When it cannot
+///   be applied, because the filter has no finite estimate or the output would overflow, the
+///   output runs on by itself, and the next correction starts from the whole error.
 /// - **Errors.** On `Err` from [`step`](Self::step) or [`measure`](Self::measure), the estimator
-///   is unchanged.
+///   is unchanged, waiting inputs included. So an input that the output predictor takes and the
+///   delayed filter refuses `D` steps later fails every `step` from then on, until it is repaired
+///   through [`oldest_input_mut`](Self::oldest_input_mut).
 ///
 /// # Examples
 ///
@@ -1330,7 +1380,8 @@ where
     ///
     /// # Errors
     ///
-    /// Whatever the filter's [`Estimate::estimate`] returns.
+    /// Whatever the filter's [`Estimate::estimate`] returns, and [`FilterError::NonFinite`] if the
+    /// estimate has a NaN or $\pm\infty$.
     ///
     /// # Examples
     ///
@@ -1356,7 +1407,7 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(filter: F, models: M, time: Time) -> Result<Self, FilterError> {
-        let output = filter.estimate()?;
+        let output = finite(filter.estimate()?)?;
         Ok(Self {
             filter,
             models,
@@ -1440,9 +1491,14 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::UnalignedTime`] if `time` is before the present (or unordered), and whatever
+    /// [`FilterError::UnalignedTime`] if `time` is before the present (or unordered),
+    /// [`FilterError::NonFinite`] if the propagated output has a NaN or $\pm\infty$, and whatever
     /// the output propagation or the delayed filter's predict returns. The estimator is then
     /// unchanged. Rejected measurements are not errors.
+    ///
+    /// The delayed filter predicts with the oldest waiting input, not with `input`, so its error
+    /// comes back at every step until that input is repaired: see
+    /// [`oldest_input_mut`](Self::oldest_input_mut).
     ///
     /// # Examples
     ///
@@ -1472,7 +1528,7 @@ where
         if !matches!(time.partial_cmp(&self.time), Some(Ordering::Greater | Ordering::Equal)) {
             return Err(FilterError::UnalignedTime);
         }
-        let output = self.models.propagate(&self.output, &input)?;
+        let output = finite(self.models.propagate(&self.output, &input)?)?;
         let pending = Pending {
             time,
             input,
@@ -1586,6 +1642,64 @@ where
         });
         self.arrivals = arrival.wrapping_add(1);
         Ok(())
+    }
+
+    /// The oldest waiting input, the one the delayed filter takes next, to inspect or repair.
+    ///
+    /// The output predictor may take an input that the delayed filter refuses `D` steps later: it
+    /// never sees the input's noise, for example, and its state is not the filter's.
+    /// [`step`](Self::step) then returns the filter's error and changes nothing, so the input
+    /// stays first in line and every later `step` fails too. The error is about this input, not
+    /// the new one, when [`propagate`](PropagateEstimate::propagate) gives a finite state for the
+    /// new one.
+    ///
+    /// Repair the input here, or replace it, and step again. The delayed filter predicts with the
+    /// new value. The output keeps the movement it made with the old one until the next
+    /// correction pulls it to the filter. If the filter refuses every input, the fault is in the
+    /// filter: start again with [`new`](Self::new).
+    ///
+    /// # Returns
+    ///
+    /// The input, or `None` when none is waiting: before the first step, and always for $D = 0$,
+    /// where the filter takes each input as it comes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Predict;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::model::LinearProcess;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// /// A random walk whose input is a drift and that step's variance.
+    /// struct Walk;
+    /// # impl Models<Kf<Vector1<f64>>> for Walk {
+    /// #     type Input = (f64, f64);
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, filter: &mut Kf<Vector1<f64>>, (drift, variance): &(f64, f64)) -> Result<(), FilterError> {
+    /// #         let walk = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(1.0), Matrix1::new(*variance))?;
+    /// #         filter.predict(&walk, &Vector1::new(*drift))
+    /// #     }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Walk {
+    /// #     fn propagate(&self, state: &Vector1<f64>, (drift, _): &(f64, f64)) -> Result<Vector1<f64>, FilterError> { Ok(state.add_scalar(*drift)) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 1, 4>::new(start, Walk, 0)?;
+    /// estimator.step((1.0, f64::NAN), 1)?; // the output predictor reads only the drift
+    /// assert_eq!(estimator.step((1.0, 0.1), 2), Err(FilterError::NonFinite));
+    ///
+    /// if let Some((_, variance)) = estimator.oldest_input_mut() {
+    ///     *variance = 0.1;
+    /// }
+    /// assert!(estimator.step((1.0, 0.1), 2)?.advanced);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn oldest_input_mut(&mut self) -> Option<&mut M::Input> {
+        self.inputs.get_mut(0).map(|pending| &mut pending.input)
     }
 
     /// The inner filter, at [`delayed_time`](Self::delayed_time).
@@ -1821,7 +1935,9 @@ where
     }
 
     /// Pulls the output predictor toward the delayed estimate: every stored output state moves by
-    /// $\tau (\hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d))$.
+    /// $\tau (\hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d))$. If the filter has no finite
+    /// estimate or the output would overflow, none of them moves, so the next correction sees the
+    /// whole error.
     fn correct(&mut self) {
         let Ok(delayed) = self.filter.estimate() else {
             return;
@@ -1830,13 +1946,31 @@ where
         if !correction.iter().all(ComplexField::is_finite) {
             return;
         }
+        // Every later step starts from the output. A waiting state that overflows matters less: it
+        // only costs the correction at its own step.
+        let Ok(output) = finite(self.output.boxplus(&correction)) else {
+            return;
+        };
+        self.output = output;
         self.delayed_output = self.delayed_output.boxplus(&correction);
-        self.output = self.output.boxplus(&correction);
         for index in 0..self.inputs.len() {
             if let Some(pending) = self.inputs.get_mut(index) {
                 pending.output = pending.output.boxplus(&correction);
             }
         }
+    }
+}
+
+/// Passes a state through if it is finite, checked through $x \boxminus x$ so it works on any
+/// manifold: a NaN or $\pm\infty$ anywhere in $x$ makes it NaN.
+fn finite<X: Manifold>(state: X) -> Result<X, FilterError>
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    if state.boxminus(&state).iter().all(ComplexField::is_finite) {
+        Ok(state)
+    } else {
+        Err(FilterError::NonFinite)
     }
 }
 
@@ -1893,6 +2027,9 @@ where
     }
 }
 
+/// Equal when the filters, the models, the times, the outputs and what is waiting are. Waiting
+/// measurements are compared as the delayed filter will fuse them: in order of time, and in order
+/// of arrival among those with one stamp.
 impl<F, M, Time, const D: usize, const K: usize> PartialEq for DelayedHorizon<F, M, Time, D, K>
 where
     F: Filter + PartialEq,
@@ -1912,8 +2049,7 @@ where
             && self.delayed_output == other.delayed_output
             && self.correction_gain == other.correction_gain
             && self.inputs == other.inputs
-            && self.measurements == other.measurements
-            && self.arrivals == other.arrivals
+            && fused_alike(&self.measurements, &other.measurements)
     }
 }
 
@@ -2830,5 +2966,559 @@ mod tests {
         assert!(std::format!("{delayed:?}").starts_with("DelayedHorizon"));
         assert_eq!(delayed.models(), &Tracking::new());
         assert_eq!((delayed.time(), delayed.correction_gain()), (4, 1.0));
+    }
+
+    // ---- Non-finite values ----
+
+    use std::fmt::Debug;
+
+    use nalgebra::allocator::Allocator;
+    use nalgebra::{DefaultAllocator, Vector3};
+
+    use crate::manifold::{Manifold, Tangent};
+    use crate::model::{LinearizeProcess, ProcessModel, StateMatrix};
+    use crate::test_models::{Attitude, Pose, Whole, covariance};
+
+    /// A filter that is only its estimate, which may be missing: enough to run a wrapper on any
+    /// manifold.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Point<X>(Option<X>);
+
+    impl<X> Filter for Point<X> {
+        type State = X;
+        type Belief = Option<X>;
+        fn belief(&self) -> &Option<X> {
+            &self.0
+        }
+    }
+
+    impl<X: Clone> Estimate for Point<X> {
+        fn estimate(&self) -> Result<X, FilterError> {
+            self.0.clone().ok_or(FilterError::NotConverged)
+        }
+    }
+
+    /// Moves a [`Point`] by each input and to each measurement, and checks nothing.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Reckoning;
+
+    impl<X: Manifold> Models<Point<X>> for Reckoning
+    where
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        type Input = Tangent<X>;
+        type Measurement = Option<X>;
+        fn predict(&self, point: &mut Point<X>, movement: &Tangent<X>) -> Result<(), FilterError> {
+            point.0 = point.0.as_ref().map(|state| state.boxplus(movement));
+            Ok(())
+        }
+        fn update(&self, point: &mut Point<X>, fix: &Option<X>) -> Result<(), FilterError> {
+            point.0.clone_from(fix);
+            Ok(())
+        }
+    }
+
+    impl<X: Manifold> PropagateEstimate<Point<X>> for Reckoning
+    where
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        fn propagate(&self, state: &X, movement: &Tangent<X>) -> Result<X, FilterError> {
+            Ok(state.boxplus(movement))
+        }
+    }
+
+    /// A movement that makes the output non-finite is refused, before and after the buffer fills,
+    /// and changes nothing; the good one that follows is taken.
+    fn refuses_non_finite_movements<X>(start: X, movement: &Tangent<X>, bad: impl Fn(X::Scalar) -> Tangent<X>)
+    where
+        X: Manifold + Debug + PartialEq,
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(Point(Some(start)), Reckoning, 0).unwrap();
+        for time in 1..=6 {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let before = estimator.clone();
+                assert_eq!(
+                    estimator.step(bad(nalgebra::convert(value)), time),
+                    Err(FilterError::NonFinite)
+                );
+                assert_eq!(estimator, before);
+            }
+            assert_eq!(estimator.step(movement.clone(), time).unwrap().advanced, time > 2);
+        }
+        assert_eq!((estimator.delayed_time(), estimator.time()), (4, 6));
+    }
+
+    #[test]
+    fn step_refuses_a_non_finite_output_on_any_manifold() {
+        refuses_non_finite_movements(Vector1::new(1.0_f64), &Vector1::new(0.5), Vector1::new);
+        refuses_non_finite_movements(Vector2::new(1.0_f32, 2.0), &Vector2::new(0.5, 0.0), |bad| {
+            Vector2::new(0.0, bad)
+        });
+        refuses_non_finite_movements(Attitude::<f64>::identity(), &Vector3::new(0.1, 0.2, 0.3), |bad| {
+            Vector3::new(0.0, bad, 0.0)
+        });
+        let pose = Pose {
+            heading: crate::manifold::so2::So2::from_radians(0.3_f32),
+            position: Vector2::new(1.0, 2.0),
+        };
+        refuses_non_finite_movements(pose.clone(), &Vector3::new(0.1, 0.2, 0.3), |bad| {
+            Vector3::new(bad, 0.0, 0.0)
+        });
+        refuses_non_finite_movements(pose, &Vector3::new(0.1, 0.2, 0.3), |bad| Vector3::new(0.0, 0.0, bad));
+    }
+
+    /// The case of #131: one NaN input among good ones, around a Kalman filter.
+    #[test]
+    fn a_nan_input_does_not_reach_the_buffer_or_the_output() {
+        let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(start_filter(), Tracking::new(), 0).unwrap();
+        let mut expected = estimator.clone();
+        assert_eq!(estimator.step(f64::NAN, 1), Err(FilterError::NonFinite));
+        assert_eq!(estimator, expected);
+        for time in 1..=STEPS {
+            assert_eq!(
+                estimator.step(acceleration(time), time),
+                expected.step(acceleration(time), time)
+            );
+        }
+        assert_eq!(estimator, expected);
+        assert_eq!(estimator.delayed_time(), STEPS - 2);
+    }
+
+    /// A random walk whose input is a drift and the variance of that step. The output predictor
+    /// reads only the drift, so it takes an input with a bad variance.
+    #[derive(Clone, Debug, PartialEq)]
+    struct NoisyDrift;
+
+    impl ProcessModel<Vector1<f64>> for NoisyDrift {
+        type Input = (f64, f64);
+    }
+
+    impl GaussianProcess<Vector1<f64>> for NoisyDrift {
+        fn transition(&self, state: &Vector1<f64>, (drift, _): &(f64, f64)) -> Vector1<f64> {
+            state.add_scalar(*drift)
+        }
+        fn process_noise(&self, _state: &Vector1<f64>, (_, variance): &(f64, f64)) -> StateMatrix<Vector1<f64>> {
+            Matrix1::new(*variance)
+        }
+    }
+
+    impl LinearizeProcess<Vector1<f64>> for NoisyDrift {}
+
+    impl Models<Kf<Vector1<f64>>> for NoisyDrift {
+        type Input = (f64, f64);
+        type Measurement = f64;
+        fn predict(&self, filter: &mut Kf<Vector1<f64>>, input: &(f64, f64)) -> Result<(), FilterError> {
+            filter.predict(self, input)
+        }
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<(), FilterError> {
+            filter.update(&Whole(0.25), &Vector1::new(*position)).map(|_| ())
+        }
+    }
+
+    impl PropagateEstimate<Kf<Vector1<f64>>> for NoisyDrift {
+        fn propagate(&self, state: &Vector1<f64>, input: &(f64, f64)) -> Result<Vector1<f64>, FilterError> {
+            Ok(self.transition(state, input))
+        }
+    }
+
+    /// An input that `propagate` takes and the delayed filter refuses `D` steps later stops every
+    /// `step`, until the caller repairs it where it waits.
+    #[test]
+    fn a_waiting_input_the_filter_refuses_can_be_repaired() {
+        let start = Kf::new(Vector1::new(0.0), covariance(1.0)).unwrap();
+        let mut expected = DelayedHorizon::<_, _, u32, 2, 4>::new(start, NoisyDrift, 0).unwrap();
+        let mut estimator = expected.clone();
+        assert_eq!(estimator.oldest_input_mut(), None);
+
+        expected.step((0.5, 0.1), 1).unwrap();
+        estimator.step((0.5, f64::INFINITY), 1).unwrap();
+        for estimator in [&mut estimator, &mut expected] {
+            estimator.step((0.5, 0.1), 2).unwrap();
+            estimator.measure(0.7, 1).unwrap();
+        }
+        let before = estimator.clone();
+        for time in [3, 3, 4] {
+            assert_eq!(estimator.step((0.5, 0.1), time), Err(FilterError::NonFinite));
+            assert_eq!(estimator, before);
+        }
+
+        let waiting = estimator.oldest_input_mut().unwrap();
+        assert_eq!(*waiting, (0.5, f64::INFINITY));
+        waiting.1 = 0.1;
+        for time in 3..=8 {
+            assert_eq!(estimator.step((0.5, 0.1), time), expected.step((0.5, 0.1), time));
+        }
+        assert_eq!(estimator, expected);
+
+        // Another drift moves the delayed filter elsewhere, and the output follows it.
+        *estimator.oldest_input_mut().unwrap() = (-3.0, 0.1);
+        estimator.step((0.5, 0.1), 9).unwrap();
+        let mean = estimator.filter().belief().mean().x;
+        assert!((mean - (expected.filter().belief().mean().x - 3.0)).abs() < 1e-12);
+        assert!((estimator.output().x - (mean + 1.0)).abs() < 1e-12);
+    }
+
+    /// With no delay the filter takes each input as it comes, so none waits.
+    #[test]
+    fn zero_delay_has_no_waiting_input() {
+        let start = Kf::new(Vector1::new(0.0), covariance(1.0)).unwrap();
+        let mut estimator = DelayedHorizon::<_, _, u32, 0, 1>::new(start, NoisyDrift, 0).unwrap();
+        let before = estimator.clone();
+        assert_eq!(estimator.step((0.5, f64::NAN), 1), Err(FilterError::NonFinite));
+        assert_eq!(estimator, before);
+        estimator.step((0.5, 0.1), 1).unwrap();
+        assert_eq!(estimator.oldest_input_mut(), None);
+    }
+
+    /// While the delayed filter has no usable estimate, the output runs on by itself. The error is
+    /// measured afresh at each correction, so the next one that works removes all of it.
+    #[test]
+    fn the_output_recovers_after_skipped_corrections() {
+        for lost in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            let start = Point(Some(Vector1::new(0.0)));
+            let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(start, Reckoning, 0).unwrap();
+            for time in 1..=3 {
+                estimator.step(Vector1::new(1.0), time).unwrap();
+            }
+            estimator.measure(lost.map(Vector1::new), 1).unwrap();
+            for time in 4..=6 {
+                estimator.step(Vector1::new(1.0), time).unwrap();
+                assert_eq!(*estimator.output(), Vector1::new(f64::from(time)));
+            }
+            estimator.measure(Some(Vector1::new(10.0)), 4).unwrap();
+            assert_eq!(*estimator.output(), Vector1::new(12.0));
+        }
+    }
+
+    /// A finite correction can still carry the output past the largest scalar. The output feeds
+    /// every later step, so it stays where it was.
+    #[test]
+    fn a_correction_that_overflows_the_output_is_skipped() {
+        let start = Point(Some(Vector1::new(0.0_f32)));
+        let mut estimator = DelayedHorizon::<_, _, u32, 1, 1>::new(start, Reckoning, 0).unwrap();
+        estimator.step(Vector1::new(3e38), 1).unwrap();
+        estimator.measure(Some(Vector1::new(1e38)), 0).unwrap();
+        assert_eq!(*estimator.output(), Vector1::new(3e38));
+        estimator.measure(Some(Vector1::new(-1e38)), 0).unwrap();
+        assert_eq!(*estimator.output(), Vector1::new(3e38 - 1e38));
+        estimator.step(Vector1::new(-1e38), 2).unwrap();
+        assert!((estimator.output().x - 1e38).abs() < 1e32);
+    }
+
+    #[test]
+    fn a_delayed_horizon_does_not_start_from_a_non_finite_estimate() {
+        for (start, error) in [
+            (Some(Vector1::new(f64::NAN)), FilterError::NonFinite),
+            (Some(Vector1::new(f64::INFINITY)), FilterError::NonFinite),
+            (None, FilterError::NotConverged),
+        ] {
+            let estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(Point(start), Reckoning, 0);
+            assert_eq!(estimator.unwrap_err(), error);
+        }
+    }
+
+    /// `Rollback` gives each input and measurement to the filter before it stores it, so one that
+    /// the filter refuses never enters the history.
+    #[test]
+    fn rollback_never_stores_a_refused_input_or_measurement() {
+        let mut rollback = short_history();
+        let mut expected = rollback.clone();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rollback.predict(bad, 7), Err(FilterError::NonFinite));
+            for time in [6, 4, 2] {
+                assert_eq!(
+                    rollback.update(Reading::Position(bad), time),
+                    Err(FilterError::NonFinite)
+                );
+                let batch = [(Reading::Position(5.0), 6), (Reading::Position(bad), time)];
+                assert_eq!(rollback.update_batch(&batch), Err(FilterError::NonFinite));
+            }
+            assert_eq!(rollback, expected);
+        }
+        for rollback in [&mut rollback, &mut expected] {
+            rollback.predict(0.1, 7).unwrap();
+            rollback.update(Reading::Position(5.2), 5).unwrap();
+        }
+        assert_eq!(rollback, expected);
+    }
+
+    // ---- Equality ----
+
+    /// The case of #132: the same history, once with an entry popped from the front of the buffer
+    /// and once without.
+    #[test]
+    fn rollbacks_with_the_same_history_are_equal() {
+        let start = Tracker::<2>::new(start_filter(), Tracking::new(), 0);
+        let fix = || Reading::Position(1.0);
+        let mut on_time = start.clone();
+        on_time.update(fix(), 0).unwrap();
+        on_time.predict(0.1, 1).unwrap();
+        on_time.predict(0.2, 2).unwrap();
+
+        let mut late = start;
+        late.predict(0.1, 1).unwrap();
+        late.predict(0.2, 2).unwrap();
+        assert_ne!(on_time, late);
+        late.update(fix(), 0).unwrap();
+        assert_eq!(on_time, late);
+
+        // The same filter with a history that reaches further back is not the same.
+        let mut longer = Tracker::<3>::new(start_filter(), Tracking::new(), 0);
+        longer.predict(0.1, 1).unwrap();
+        let mut shorter = Tracker::<3>::new(longer.filter().clone(), Tracking::new(), 1);
+        assert_eq!(longer.filter(), shorter.filter());
+        assert_ne!(longer, shorter);
+        for rollback in [&mut longer, &mut shorter] {
+            rollback.predict(0.2, 2).unwrap();
+        }
+        assert_ne!(longer, shorter);
+        // Once both histories are full of the same steps, it is.
+        for time in 3..=5 {
+            for rollback in [&mut longer, &mut shorter] {
+                rollback.predict(0.2, time).unwrap();
+            }
+        }
+        assert_eq!(longer, shorter);
+    }
+
+    /// Readings with one stamp are fused in the order they arrive, which a late reading before
+    /// them repeats, so their order is part of the history.
+    #[test]
+    fn rollbacks_differ_in_the_order_of_one_stamp() {
+        let mut start = Tracker::<8>::new(start_filter(), Tracking::new(), 0);
+        start.predict(0.1, 1).unwrap();
+        let (fix, range) = (Reading::Position(1.4), Reading::Range(1.5));
+        let mut fix_first = start.clone();
+        fix_first.update(fix.clone(), 1).unwrap();
+        fix_first.update(range.clone(), 1).unwrap();
+        let mut range_first = start;
+        range_first.update(range, 1).unwrap();
+        range_first.update(fix, 1).unwrap();
+        assert_ne!(fix_first, range_first);
+    }
+
+    /// Writes each reading into the state as one hexadecimal digit, exactly: the state spells out
+    /// which readings were fused, and in what order. Any larger reading is refused.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Ledger;
+
+    impl Models<Point<Vector1<f64>>> for Ledger {
+        type Input = ();
+        type Measurement = u8;
+        fn predict(&self, _point: &mut Point<Vector1<f64>>, _input: &()) -> Result<(), FilterError> {
+            Ok(())
+        }
+        fn update(&self, point: &mut Point<Vector1<f64>>, digit: &u8) -> Result<(), FilterError> {
+            if *digit > 15 {
+                return Err(FilterError::Gated);
+            }
+            point.0 = point.0.map(|state| (state / 16.0).add_scalar(f64::from(*digit)));
+            Ok(())
+        }
+    }
+
+    impl PropagateEstimate<Point<Vector1<f64>>> for Ledger {
+        fn propagate(&self, state: &Vector1<f64>, _input: &()) -> Result<Vector1<f64>, FilterError> {
+            Ok(*state)
+        }
+    }
+
+    type LedgerHorizon = DelayedHorizon<Point<Vector1<f64>>, Ledger, u32, 3, 8>;
+
+    /// A ledger at $t = 20$ with its last three steps waiting, made at `origin`, up to $t = 17$, and
+    /// given `refused` readings after its first step if it has time to drop them. It is the same
+    /// estimator for any `origin` and `refused`, with its entries in other slots.
+    fn delayed_ledger(origin: u32, refused: usize) -> LedgerHorizon {
+        let mut estimator = LedgerHorizon::new(Point(Some(Vector1::new(0.0))), Ledger, origin).unwrap();
+        let mut refused = if origin < 17 { refused } else { 0 };
+        for time in (1..=20).filter(|&time| time > origin) {
+            estimator.step((), time).unwrap();
+            for _ in 0..core::mem::take(&mut refused) {
+                estimator.measure(u8::MAX, time).unwrap();
+            }
+        }
+        estimator
+    }
+
+    #[test]
+    fn delayed_horizons_compare_waiting_measurements_as_they_will_be_fused() {
+        let deliver = |estimator: &LedgerHorizon, readings: &[(u8, u32)]| {
+            let mut estimator = estimator.clone();
+            for &(digit, stamp) in readings {
+                estimator.measure(digit, stamp).unwrap();
+            }
+            estimator
+        };
+        let start = delayed_ledger(17, 0);
+        assert_eq!((start.delayed_time(), start.time()), (17, 20));
+        let expected = deliver(&start, &[(1, 18), (2, 19), (3, 19)]);
+        for (origin, refused) in [(17, 0), (16, 0), (15, 3), (12, 1)] {
+            let other = delayed_ledger(origin, refused);
+            assert_eq!(start, other);
+            // Readings with different stamps are fused in order of time, however they arrive.
+            assert_eq!(expected, deliver(&other, &[(1, 18), (2, 19), (3, 19)]));
+            assert_eq!(expected, deliver(&other, &[(2, 19), (1, 18), (3, 19)]));
+            assert_eq!(expected, deliver(&other, &[(2, 19), (3, 19), (1, 18)]));
+            // Those with one stamp are fused in order of arrival, so their order matters.
+            assert_ne!(expected, deliver(&other, &[(1, 18), (3, 19), (2, 19)]));
+            // As do a reading's value and stamp, and how many slots are taken.
+            assert_ne!(expected, deliver(&other, &[(1, 18), (2, 19), (4, 19)]));
+            assert_ne!(expected, deliver(&other, &[(1, 18), (2, 19), (3, 20)]));
+            assert_ne!(expected, deliver(&other, &[(2, 19), (3, 19)]));
+            assert_ne!(deliver(&other, &[(2, 19), (3, 19)]), expected);
+            assert_ne!(expected, deliver(&other, &[(1, 18), (2, 19), (3, 19), (3, 19)]));
+        }
+    }
+
+    mod equality_properties {
+        use proptest::prelude::*;
+        use proptest::sample::Index;
+
+        use super::{
+            Ledger, LedgerHorizon, Point, Reading, Rollback, Tracker, Tracking, Vector1, delayed_ledger, start_filter,
+        };
+
+        /// A step: an acceleration, then the readings that arrive, each a range or a position, its
+        /// value, and how many steps late it is.
+        type Step = (f64, std::vec::Vec<(bool, f64, u32)>);
+
+        fn steps() -> impl Strategy<Value = std::vec::Vec<Step>> {
+            let reading = (any::<bool>(), 0.0..20.0_f64, 0..8_u32);
+            prop::collection::vec((-0.5..0.5_f64, prop::collection::vec(reading, 0..4)), 1..20)
+        }
+
+        /// Feeds late readings to one wrapper, stamped no earlier than its horizon, and to another
+        /// the same readings on time. They must be the same wrapper.
+        fn late_equals_on_time<const N: usize>(steps: &[Step]) -> Result<(), TestCaseError> {
+            let mut late = Tracker::<N>::new(start_filter(), Tracking::new(), 0);
+            let mut on_time = late.clone();
+            let mut readings: std::vec::Vec<(Reading, u32)> = std::vec::Vec::new();
+            for (time, (acceleration, arriving)) in (1..).zip(steps) {
+                prop_assert_eq!(late.predict(*acceleration, time), Ok(()));
+                for &(range, value, back) in arriving {
+                    let reading = if range {
+                        Reading::Range(value)
+                    } else {
+                        Reading::Position(value)
+                    };
+                    let stamp = time.saturating_sub(back).max(late.horizon());
+                    prop_assert_eq!(late.update(reading.clone(), stamp), Ok(()));
+                    readings.push((reading, stamp));
+                }
+            }
+            readings.sort_by_key(|&(_, stamp)| stamp);
+            let mut readings = readings.into_iter().peekable();
+            while let Some((reading, _)) = readings.next_if(|&(_, stamp)| stamp == 0) {
+                prop_assert_eq!(on_time.update(reading, 0), Ok(()));
+            }
+            for (time, (acceleration, _)) in (1..).zip(steps) {
+                prop_assert_eq!(on_time.predict(*acceleration, time), Ok(()));
+                while let Some((reading, _)) = readings.next_if(|&(_, stamp)| stamp == time) {
+                    prop_assert_eq!(on_time.update(reading, time), Ok(()));
+                }
+            }
+            prop_assert_eq!(late, on_time);
+            Ok(())
+        }
+
+        /// A digit and its stamp, one of the last three steps of a ledger.
+        type Digit = (u8, u32);
+
+        type Arrivals = std::vec::Vec<Digit>;
+
+        fn digit() -> impl Strategy<Value = Digit> {
+            (1..4_u8, 18..=20_u32)
+        }
+
+        /// Some digits in order of arrival, and the same ones in another order, with one of them
+        /// changed or not.
+        fn arrivals() -> impl Strategy<Value = (Arrivals, Arrivals)> {
+            let digits = prop::collection::vec(digit(), 0..=6);
+            let shuffled = digits.prop_flat_map(|digits| (Just(digits.clone()), Just(digits).prop_shuffle()));
+            let change = prop::option::of((any::<Index>(), digit()));
+            (shuffled, change).prop_map(|((digits, mut shuffled), change)| {
+                if let Some((index, digit)) = change
+                    && !shuffled.is_empty()
+                {
+                    *index.get_mut(&mut shuffled) = digit;
+                }
+                (digits, shuffled)
+            })
+        }
+
+        /// Whether two estimators do the same at every step until both have fused all they hold.
+        fn same_future(mut first: LedgerHorizon, mut second: LedgerHorizon) -> bool {
+            (21..=23).all(|time| {
+                first.step((), time) == second.step((), time)
+                    && first.filter() == second.filter()
+                    && first.output() == second.output()
+            })
+        }
+
+        type LedgerRollback = Rollback<Point<Vector1<f64>>, Ledger, u32, 9>;
+
+        /// A ledger at $t = 20$ with its last nine steps stored, made at `origin`, up to $t = 11$. It
+        /// is the same rollback for any `origin`, with its entries in other slots.
+        fn stored_ledger(origin: u32) -> LedgerRollback {
+            let mut rollback = LedgerRollback::new(Point(Some(Vector1::new(0.0))), Ledger, origin);
+            for time in (1..=20).filter(|&time| time > origin) {
+                rollback.predict((), time).unwrap();
+            }
+            rollback
+        }
+
+        /// Whether one more reading, at any time still in reach, gives the same filter.
+        fn same_replays(first: &LedgerRollback, second: &LedgerRollback) -> bool {
+            let replayed = |rollback: &LedgerRollback, time| {
+                let mut rollback = rollback.clone();
+                rollback.update(15, time).map(|()| rollback.filter().clone())
+            };
+            (0..=20).all(|time| replayed(first, time) == replayed(second, time))
+        }
+
+        proptest! {
+            /// Order of arrival leaves no trace in a rollback, whether or not steps fall off.
+            #[test]
+            fn a_late_rollback_equals_the_one_on_time(steps in steps()) {
+                late_equals_on_time::<2>(&steps)?;
+                late_equals_on_time::<5>(&steps)?;
+                late_equals_on_time::<128>(&steps)?;
+            }
+
+            /// Two rollbacks are equal exactly when no later reading can tell them apart: any order
+            /// of arrival that stores the same history is equal, and any other is not.
+            #[test]
+            fn rollbacks_are_equal_when_they_replay_alike(
+                origin in 0..=11_u32,
+                (digits, shuffled) in arrivals(),
+            ) {
+                let mut first = stored_ledger(11);
+                let mut second = stored_ledger(origin);
+                for (rollback, digits) in [(&mut first, digits), (&mut second, shuffled)] {
+                    for (digit, stamp) in digits {
+                        prop_assert_eq!(rollback.update(digit, stamp), Ok(()));
+                    }
+                }
+                prop_assert_eq!(first == second, same_replays(&first, &second));
+            }
+
+            /// The same for two delayed horizons, which are equal exactly when they go on alike.
+            #[test]
+            fn delayed_horizons_are_equal_when_they_go_on_alike(
+                (origin, refused) in (12..=17_u32, 0..=8_usize),
+                (digits, shuffled) in arrivals(),
+            ) {
+                let mut first = delayed_ledger(17, 0);
+                let mut second = delayed_ledger(origin, refused);
+                for (estimator, digits) in [(&mut first, digits), (&mut second, shuffled)] {
+                    for (digit, stamp) in digits {
+                        prop_assert_eq!(estimator.measure(digit, stamp), Ok(()));
+                    }
+                }
+                prop_assert_eq!(first == second, second == first);
+                prop_assert_eq!(first == second, same_future(first, second));
+            }
+        }
     }
 }
