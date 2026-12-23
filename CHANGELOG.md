@@ -64,6 +64,14 @@ minor version bump (0.x) may contain breaking changes.
 - `with_resample_threshold` of the particle filter and the RBPF: a threshold of 1 or more resamples
   after every update, as documented, also when the weights are equal. A NaN threshold makes every
   update return `InvalidArgument`; it used to turn resampling off (#128).
+- `So3` accepts every finite rotation vector (#129). One whose length is above the largest scalar
+  gave a NaN quaternion, in `from_rotation_vector` and in $\boxplus$; it now gives a unit
+  quaternion about the right axis. Shorter vectors give the same result as before, to rounding.
+- `So2::from_degrees` and `So3::from_axis_degrees` no longer overflow to NaN for angles above
+  $1/\pi$ of the largest scalar, and round less for all others (#129).
+- `manifold::weighted_mean` returns `MeanError::NonFinite` when its last step carries the mean to
+  NaN or $\pm\infty$, instead of returning that mean. Its documentation now says that the start
+  comes back when there are no points or every weight is zero (#129).
 
 ## [0.4.1] - 2026-12-22
 

@@ -376,7 +376,7 @@ pub enum MeanError {
     ///
     /// Usually because the points are spread too widely on a curved manifold.
     NotConverged,
-    /// A tangent step was NaN or $\pm\infty$.
+    /// A tangent step, or the mean itself, was NaN or $\pm\infty$.
     NonFinite,
 }
 
@@ -406,6 +406,10 @@ impl core::error::Error for MeanError {}
 /// particle, or the central sigma point). The iteration count is bounded, so it never loops
 /// forever.
 ///
+/// The weights are not checked. With no points, or with every weight zero, nothing moves the start,
+/// so it comes back as the mean; a caller whose weights can vanish must check them first, as the
+/// filters do ([`FilterError::Degenerate`](crate::FilterError::Degenerate)).
+///
 /// # Arguments
 ///
 /// * `start` - The starting point $\bar x_0$.
@@ -420,9 +424,9 @@ impl core::error::Error for MeanError {}
 /// # Errors
 ///
 /// [`MeanError::NotConverged`] if the step is still larger than the tolerance after
-/// `options.max_iterations` steps, and [`MeanError::NonFinite`] if a step is NaN or $\pm\infty$.
-/// Each converts into the [`FilterError`](crate::FilterError) variant of the same name, so `?`
-/// works inside a filter.
+/// `options.max_iterations` steps, and [`MeanError::NonFinite`] if a step or the mean is NaN or
+/// $\pm\infty$. Each converts into the [`FilterError`](crate::FilterError) variant of the same
+/// name, so `?` works inside a filter.
 ///
 /// # Examples
 ///
@@ -458,7 +462,9 @@ where
         }
         mean = mean.boxplus(&step);
         if step.norm() <= options.tolerance {
-            return Ok(mean);
+            // x ⊟ x is NaN if anything in x is NaN or ±∞, on any manifold.
+            let is_finite = mean.boxminus(&mean).iter().all(T::is_finite);
+            return if is_finite { Ok(mean) } else { Err(MeanError::NonFinite) };
         }
     }
     Err(MeanError::NotConverged)
@@ -1203,7 +1209,8 @@ pub mod so2 {
         /// assert!((heading.radians() - FRAC_PI_2).abs() < 1e-12);
         /// ```
         pub fn from_degrees(degrees: T) -> Self {
-            Self::from_radians(degrees * T::pi() / nalgebra::convert::<f64, T>(180.0))
+            // π/180 < 1, so this order cannot overflow; it also rounds less than (degrees · π) / 180.
+            Self::from_radians(degrees * (T::pi() / nalgebra::convert::<f64, T>(180.0)))
         }
 
         /// Wraps an existing unit complex number.
@@ -1392,6 +1399,44 @@ pub mod so2 {
                 let delta = So2::from_radians(angle).boxminus(&state).x;
                 assert!(-PI < delta && delta <= PI, "{angle}: {delta} outside (-π, π]");
                 assert!((delta - expected).abs() < 1e-12, "{angle}: {delta} != {expected}");
+            }
+        }
+
+        /// Every finite angle in degrees gives a finite rotation: the conversion cannot overflow.
+        #[test]
+        fn huge_degrees_stay_finite() {
+            for degrees in [1e308, f64::MAX, -f64::MAX] {
+                let norm = So2::from_degrees(degrees).unit_complex().norm();
+                assert!((norm - 1.0).abs() < 4.0 * f64::EPSILON, "{degrees}°: norm {norm}");
+            }
+            for degrees in [2e38, f32::MAX, -f32::MAX] {
+                let norm = So2::from_degrees(degrees).unit_complex().norm();
+                assert!((norm - 1.0).abs() < 4.0 * f32::EPSILON, "{degrees}°: norm {norm}");
+            }
+        }
+
+        /// Fractions of a turn convert to exactly the radians that `core` names for them.
+        #[test]
+        fn common_degrees_are_exact() {
+            use core::f32::consts as f32_angles;
+            use core::f64::consts as f64_angles;
+            for (degrees, radians) in [
+                (45.0, f64_angles::FRAC_PI_4),
+                (90.0, f64_angles::FRAC_PI_2),
+                (180.0, f64_angles::PI),
+                (360.0, f64_angles::TAU),
+            ] {
+                assert_eq!(So2::from_degrees(degrees), So2::from_radians(radians));
+                assert_eq!(So2::from_degrees(-degrees), So2::from_radians(-radians));
+            }
+            for (degrees, radians) in [
+                (45.0, f32_angles::FRAC_PI_4),
+                (90.0, f32_angles::FRAC_PI_2),
+                (180.0, f32_angles::PI),
+                (360.0, f32_angles::TAU),
+            ] {
+                assert_eq!(So2::from_degrees(degrees), So2::from_radians(radians));
+                assert_eq!(So2::from_degrees(-degrees), So2::from_radians(-radians));
             }
         }
 
@@ -1648,8 +1693,8 @@ pub mod so3 {
         /// # Arguments
         ///
         /// * `rotation_vector` - The rotation vector $\phi$; its length is the angle in radians.
-        ///   Any length; below a small threshold a Taylor series replaces
-        ///   $\sin(\theta/2)/\theta$, so $\phi = 0$ is exact.
+        ///   Any finite vector gives a unit quaternion; below a small threshold a Taylor series
+        ///   replaces $\sin(\theta/2)/\theta$, so $\phi = 0$ is exact.
         ///
         /// # Returns
         ///
@@ -1724,7 +1769,8 @@ pub mod so3 {
         /// assert!((attitude.rotation_vector().z - FRAC_PI_2).abs() < 1e-12);
         /// ```
         pub fn from_axis_degrees(axis: &Unit<Vector3<T>>, degrees: T) -> Self {
-            Self::from_axis_radians(axis, degrees * T::pi() / nalgebra::convert::<f64, T>(180.0))
+            // π/180 < 1, so this order cannot overflow; it also rounds less than (degrees · π) / 180.
+            Self::from_axis_radians(axis, degrees * (T::pi() / nalgebra::convert::<f64, T>(180.0)))
         }
 
         /// The rotation vector $\phi$ (axis times angle) of this rotation.
@@ -1778,9 +1824,9 @@ pub mod so3 {
         }
     }
 
-    /// $\sqrt[4]{\varepsilon}$: below this angle, the Taylor branches of $\operatorname{Exp}$ and
-    /// $\operatorname{Log}$ are used. Their first dropped term is $O(\theta^4)$, below
-    /// $\varepsilon$ there.
+    /// $\sqrt[4]{\varepsilon}$: below this half angle, the Taylor branches of $\operatorname{Exp}$ and
+    /// $\operatorname{Log}$ are used. Their first dropped term is $O(h^4)$, below $\varepsilon$
+    /// there.
     fn small_angle<T: RealField>() -> T {
         T::default_epsilon().sqrt().sqrt()
     }
@@ -1788,21 +1834,25 @@ pub mod so3 {
     /// $\operatorname{Exp}: \mathbb{R}^3 \to SO(3)$.
     ///
     /// ```math
-    /// \operatorname{Exp}(\phi) = \left( \cos\tfrac{\theta}{2},\ k(\theta)\, \phi \right),
+    /// \operatorname{Exp}(\phi) = \left( \cos h,\ \frac{\sin h}{h}\, \frac{\phi}{2} \right),
     /// \qquad
-    /// k(\theta) = \frac{\sin(\theta/2)}{\theta} \approx \frac{1}{2} - \frac{\theta^2}{48}
-    /// \quad (\theta < \sqrt[4]{\varepsilon})
+    /// h = \left\lVert \frac{\phi}{2} \right\rVert,
+    /// \qquad
+    /// \frac{\sin h}{h} \approx 1 - \frac{h^2}{6} \quad (h < \sqrt[4]{\varepsilon})
     /// ```
+    ///
+    /// Working with $\phi / 2$ keeps every finite $\phi$ finite: $\lVert\phi\rVert$ can be up to
+    /// $\sqrt{3}$ times the largest scalar, but $h$ only $\sqrt{3}/2$ times. For a $\phi$ that long,
+    /// neighbouring scalars are many turns apart, so the axis is right but the angle is arbitrary.
     fn exp<T: RealField>(rotation_vector: &Vector3<T>) -> UnitQuaternion<T> {
-        let angle = overflow_safe_norm(rotation_vector);
-        let half: T = nalgebra::convert(0.5);
-        let half_angle = angle.clone() * half.clone();
-        let scale = if angle < small_angle() {
-            half - angle.clone() * angle / nalgebra::convert(48.0)
+        let half_vector = rotation_vector * nalgebra::convert::<f64, T>(0.5);
+        let half_angle = overflow_safe_norm(&half_vector);
+        let vector_part = if half_angle < small_angle() {
+            half_vector * (T::one() - half_angle.clone() * half_angle.clone() / nalgebra::convert(6.0))
         } else {
-            half_angle.clone().sin() / angle
+            // The unit axis first: sin(h) / h is subnormal for the largest h.
+            half_vector / half_angle.clone() * half_angle.clone().sin()
         };
-        let vector_part = rotation_vector * scale;
         UnitQuaternion::new_unchecked(Quaternion::new(
             half_angle.cos(),
             vector_part.x.clone(),
@@ -1813,6 +1863,9 @@ pub mod so3 {
 
     /// $\lVert v \rVert$ with the largest component factored out, so the squares cannot overflow
     /// (or underflow) for any finite $v$.
+    ///
+    /// The norm itself is $\infty$ if it is above the largest scalar, which takes a component of
+    /// more than $1/\sqrt{3}$ of that.
     fn overflow_safe_norm<T: RealField>(vector: &Vector3<T>) -> T {
         let scale = vector.amax();
         if scale == T::zero() || !scale.is_finite() {
@@ -2061,6 +2114,117 @@ pub mod so3 {
             );
         }
 
+        /// The largest finite rotation vectors, whose norm $\sqrt{3}\, \lvert\phi_i\rvert$ is above the
+        /// largest scalar, still give a unit quaternion about the right axis.
+        #[test]
+        fn norm_above_the_largest_scalar_stays_normalized() {
+            for component in [1.5e308, f64::MAX, -f64::MAX] {
+                let rotation = So3::<f64, Right>::identity().boxplus(&Vector3::repeat(component));
+                let quaternion = rotation.unit_quaternion().quaternion();
+                assert!((quaternion.norm() - 1.0).abs() < 4.0 * f64::EPSILON, "{quaternion}");
+                assert!(quaternion.imag().cross(&Vector3::repeat(1.0)).norm() < 4.0 * f64::EPSILON);
+            }
+            for component in [2e38, f32::MAX, -f32::MAX] {
+                let rotation = So3::<f32, Left>::identity().boxplus(&Vector3::repeat(component));
+                let quaternion = rotation.unit_quaternion().quaternion();
+                assert!((quaternion.norm() - 1.0).abs() < 4.0 * f32::EPSILON, "{quaternion}");
+                assert!(quaternion.imag().cross(&Vector3::repeat(1.0)).norm() < 4.0 * f32::EPSILON);
+            }
+        }
+
+        /// Every finite angle in degrees gives a unit quaternion: the conversion cannot overflow.
+        #[test]
+        fn huge_degrees_stay_finite() {
+            for degrees in [1e308, f64::MAX, -f64::MAX] {
+                let rotation = So3::<f64, Right>::from_axis_degrees(&Vector3::x_axis(), degrees);
+                assert!((rotation.unit_quaternion().norm() - 1.0).abs() < 4.0 * f64::EPSILON);
+            }
+            for degrees in [2e38, f32::MAX, -f32::MAX] {
+                let rotation = So3::<f32, Right>::from_axis_degrees(&Vector3::x_axis(), degrees);
+                assert!((rotation.unit_quaternion().norm() - 1.0).abs() < 4.0 * f32::EPSILON);
+            }
+        }
+
+        /// Fractions of a turn convert to exactly the radians that `core` names for them.
+        #[test]
+        fn common_degrees_are_exact() {
+            for (degrees, radians) in [(90.0, 0.5 * PI), (180.0, PI), (360.0, 2.0 * PI)] {
+                assert_eq!(
+                    So3::<f64, Right>::from_axis_degrees(&Vector3::z_axis(), degrees),
+                    So3::<f64, Right>::from_axis_radians(&Vector3::z_axis(), radians)
+                );
+            }
+        }
+
+        /// $\operatorname{Exp}$ over every binade of the scalar, one module per
+        /// `name: scalar, lowest..end;` row, which gives the exponents of the smallest subnormal and
+        /// of the first power of two that is not finite.
+        macro_rules! exp_over_every_binade {
+            ($($name:ident: $scalar:ident, $lowest:literal..$end:literal;)*) => {
+                $(
+                    mod $name {
+                        use super::*;
+
+                        /// A vector $2^e u$, with $e$ uniform in `exponents` and $u$ in the box $(-2, 2)^3$.
+                        fn vector(exponents: core::ops::Range<i16>) -> impl Strategy<Value = Vector3<$scalar>> {
+                            (exponents, prop::array::uniform3(-1.99..1.99_f64)).prop_map(|(exponent, direction)| {
+                                let scale = $scalar::from(exponent).exp2();
+                                Vector3::from(direction).map(|c| nalgebra::convert::<f64, $scalar>(c) * scale)
+                            })
+                        }
+
+                        proptest! {
+                            /// $\lVert q \rVert = 1$, and the vector part lies along the rotation vector.
+                            /// Half the samples are in the top two binades, where the norm can overflow.
+                            #[test]
+                            fn is_a_rotation_about_the_axis(
+                                rotation_vector in prop_oneof![vector($lowest..$end), vector(($end - 2)..$end)],
+                            ) {
+                                let quaternion = exp(&rotation_vector).into_inner();
+                                prop_assert!((quaternion.norm() - 1.0).abs() < 4.0 * $scalar::EPSILON, "{}", quaternion);
+                                let direction = rotation_vector / rotation_vector.amax().max($scalar::MIN_POSITIVE);
+                                prop_assert!(quaternion.imag().cross(&direction).norm() < 4.0 * $scalar::EPSILON);
+                            }
+
+                            /// $\operatorname{Log}(\operatorname{Exp}(\phi)) = \phi$ to a few ULPs of $\phi$,
+                            /// down to the subnormal vectors, whose ULP is the smallest scalar.
+                            #[test]
+                            fn log_undoes_exp(rotation_vector in vector($lowest..0)) {
+                                let error = (log(&exp(&rotation_vector)) - rotation_vector).amax();
+                                let tolerance = 8.0 * $scalar::EPSILON * rotation_vector.amax() + 2.0 * $scalar::from_bits(1);
+                                prop_assert!(error <= tolerance, "{} > {}", error, tolerance);
+                            }
+                        }
+                    }
+                )*
+            };
+        }
+
+        exp_over_every_binade! {
+            exp_f32: f32, -149..128;
+            exp_f64: f64, -1074..1024;
+        }
+
+        proptest! {
+            /// The `f32` $\operatorname{Exp}$ against one worked in `f64`, where no `f32` vector overflows
+            /// or underflows: a few ULPs, plus the rounding of the angle itself.
+            #[test]
+            fn exp_f32_matches_f64(exponent in -149.0..10.0_f32, direction in prop::array::uniform3(-1.0..1.0_f32)) {
+                let rotation_vector = Vector3::from(direction) * exponent.exp2();
+                let exact_vector = rotation_vector.map(f64::from);
+                let half_angle = 0.5 * exact_vector.norm();
+                let sine_ratio = if half_angle == 0.0 { 1.0 } else { half_angle.sin() / half_angle };
+                let exact = Quaternion::from_parts(half_angle.cos(), exact_vector * (0.5 * sine_ratio));
+                let error = exp(&rotation_vector).coords.map(f64::from) - exact.coords;
+                let epsilon = f64::from(f32::EPSILON);
+                prop_assert!(error.norm() <= 2.0 * epsilon * (1.0 + half_angle));
+                // The vector part is accurate relative to its own, possibly tiny, size.
+                let imaginary_error = error.xyz().norm();
+                let smallest_scalar = f64::from(f32::from_bits(1));
+                prop_assert!(imaginary_error <= 2.0 * epsilon * half_angle * (1.0 + half_angle) + 2.0 * smallest_scalar);
+            }
+        }
+
         /// Left and right differ in general: $\operatorname{Exp}(\delta) \cdot x \ne x \cdot \operatorname{Exp}(\delta)$.
         #[test]
         fn sides_differ() {
@@ -2091,7 +2255,7 @@ pub mod so3 {
 mod mean_tests {
     use core::f64::consts::PI;
 
-    use nalgebra::{Vector2, Vector3};
+    use nalgebra::{U1, Vector1, Vector2, Vector3};
 
     use super::so3::{Right, So3};
     use super::{Manifold, MeanError, MeanOptions, weighted_mean};
@@ -2131,6 +2295,42 @@ mod mean_tests {
         assert!((quaternion.coords.norm() - 1.0).abs() < 1e-12);
         let expected = So3::<f64, Right>::from_rotation_vector(&(axis * PI));
         assert!(mean.boxminus(&expected).norm() < 1e-9);
+    }
+
+    /// With no weight on any point, nothing moves the start.
+    #[test]
+    fn without_weight_the_start_is_returned() {
+        let start = Vector2::new(42.0, -1.0);
+        let none: [(Vector2<f64>, f64); 0] = [];
+        assert_eq!(weighted_mean(&start, &none, &MeanOptions::default()), Ok(start));
+        let weightless = [(Vector2::new(1.0, 2.0), 0.0), (Vector2::new(3.0, 4.0), 0.0)];
+        assert_eq!(weighted_mean(&start, &weightless, &MeanOptions::default()), Ok(start));
+    }
+
+    /// A positive scale: $x \boxplus \delta = x e^\delta$, $y \boxminus x = \ln(y / x)$.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Scale(f64);
+
+    impl Manifold for Scale {
+        type Scalar = f64;
+        type Dim = U1;
+        fn boxplus(&self, delta: &Vector1<f64>) -> Self {
+            Self(self.0 * delta.x.exp())
+        }
+        fn boxminus(&self, base: &Self) -> Vector1<f64> {
+            Vector1::new((self.0 / base.0).ln())
+        }
+    }
+
+    /// A last step within the tolerance can still carry the mean past the largest scalar.
+    #[test]
+    fn a_mean_that_overflows_on_the_last_step_is_an_error() {
+        let start = Scale(f64::MAX * (1.0 - 5e-9));
+        let points = [(Scale(f64::MAX), 2.0), (start.clone(), -1.0)];
+        assert_eq!(
+            weighted_mean(&start, &points, &MeanOptions::default()),
+            Err(MeanError::NonFinite)
+        );
     }
 
     #[test]
