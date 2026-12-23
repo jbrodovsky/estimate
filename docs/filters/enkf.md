@@ -26,6 +26,10 @@ deterministic alternative, the ensemble adjustment Kalman filter, shifts and shr
 ensemble to the exact scalar posterior one whitened measurement component at a time, without
 perturbations.
 
+When measurements live on a rotation group (`So2`, `So3`), offsets are taken from the mean prediction
+$\bar z$, so all the members turn the same way as the innovation $z \boxminus \bar z$, even when $z$ is
+nearly a half turn away and the other way round would be shorter for some of them.
+
 A small ensemble underestimates its own spread and then ignores measurements. **Multiplicative
 inflation** $x^i \leftarrow \bar x \boxplus \gamma (x^i \boxminus \bar x)$, $\gamma \ge 1$,
 counters that.
@@ -51,7 +55,8 @@ number of unstable directions, it needs localization, which is not implemented y
 | `with_mean_options(..)` | as the UKF | convergence of the manifold mean |
 
 `estimate()` is the members' manifold mean, `covariance()` their sample covariance, `members()` the
-ensemble itself.
+ensemble itself. An update or a covariance that overflows is `FilterError::NonFinite`, and leaves the
+members as they were.
 
 Add a random number generator to your dependencies, such as `rand_pcg = "0.10"`. Any generator that
 implements the `Rng` trait of `rand_core` 0.10 works.

@@ -43,6 +43,15 @@ minor version bump (0.x) may contain breaking changes.
   needs normalized weights.
 - `discrete::TransitionMatrix::new` normalizes a column whose sum overflows (#126). It returned a
   column of zero probabilities.
+- `EnsembleKalmanFilter` (#127):
+  - `Analysis::Adjustment` returns `NonFinite` when the observed variance overflows, instead of `Ok`
+    with the members unmoved. It no longer divides by that variance, so a tiny one neither fails nor
+    loses the update.
+  - With `So2` or `So3` measurements, both analyses move the whole ensemble the way the innovation
+    turns. Members more than a half turn from the measurement used to turn the other way.
+  - `covariance()` returns `NonFinite` when it overflows, instead of infinite entries.
+  - An asymmetric measurement noise $R$ counts as its symmetric part $\tfrac{1}{2} (R + R^\top)$, as
+    in the Kalman filter. Both analyses used to factor its lower triangle alone.
 
 ## [0.4.1] - 2026-12-22
 
