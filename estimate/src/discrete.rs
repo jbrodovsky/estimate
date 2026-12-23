@@ -217,12 +217,19 @@ where
         }
         let mut log_probabilities = probabilities;
         for mut column in log_probabilities.column_iter_mut() {
-            let total = column.sum();
-            if total <= T::zero() {
+            // log T_{ji} = (log a_{ji} − log m) − log Σ_k a_{ki} / m, with m = max_k a_{ki}. The scaled
+            // sum is in [1, n], so it cannot overflow.
+            let largest = column
+                .iter()
+                .fold(T::zero(), |largest, entry| largest.max(entry.clone()));
+            if largest <= T::zero() {
                 return Err(FilterError::Degenerate);
             }
-            let log_total = total.ln();
-            column.apply(|entry| *entry = entry.clone().ln() - log_total.clone());
+            let scaled_sum = column
+                .iter()
+                .fold(T::zero(), |sum, entry| sum + entry.clone() / largest.clone());
+            let (log_largest, log_scaled_sum) = (largest.ln(), scaled_sum.ln());
+            column.apply(|entry| *entry = (entry.clone().ln() - log_largest.clone()) - log_scaled_sum.clone());
         }
         Ok(Self { log_probabilities })
     }
@@ -1004,5 +1011,38 @@ mod tests {
         for cell in 0..4 {
             assert!((filter.probability(cell).unwrap() - 0.25).abs() < 1e-7, "{filter:?}");
         }
+    }
+
+    #[test]
+    fn transition_columns_are_normalized_at_any_scale() {
+        // The f64 sum of the first column overflows, and so does the f32 one.
+        let matrix = TransitionMatrix::new(Matrix2::new(1e308_f64, 1.0, 1e308, 0.0)).unwrap();
+        assert!((matrix.log_transition(&0, &0, &()).unwrap() - 0.5_f64.ln()).abs() < 1e-15);
+        assert!((matrix.log_transition(&1, &0, &()).unwrap() - 0.5_f64.ln()).abs() < 1e-15);
+        assert_eq!(matrix.log_transition(&0, &1, &()), Ok(0.0));
+        assert_eq!(matrix.log_transition(&1, &1, &()), Ok(f64::NEG_INFINITY));
+        let matrix = TransitionMatrix::new(Matrix2::new(f32::MAX, 0.0, f32::MAX, 1.0)).unwrap();
+        assert!((matrix.log_transition(&0, &0, &()).unwrap() - 0.5_f32.ln()).abs() < 1e-7);
+
+        // Down to the smallest subnormal, whose reciprocal overflows.
+        for scale in [5e-324, 1e-300, 1e-10, 1.0, 1e10, 2e307] {
+            let matrix = TransitionMatrix::new(Matrix2::new(scale, 3.0 * scale, 3.0 * scale, scale)).unwrap();
+            for (next, cell, probability) in [(0, 0, 0.25_f64), (1, 0, 0.75), (0, 1, 0.75), (1, 1, 0.25)] {
+                let log_transition = matrix.log_transition(&next, &cell, &()).unwrap();
+                assert!(
+                    (log_transition - probability.ln()).abs() < 1e-12,
+                    "{scale}: {log_transition}"
+                );
+            }
+        }
+
+        // A ratio below the smallest float still has a finite logarithm.
+        let matrix = TransitionMatrix::new(Matrix2::new(1e300, 0.0, 1e-300, 1.0)).unwrap();
+        let log_ratio = matrix.log_transition(&1, &0, &()).unwrap();
+        assert!((log_ratio + 600.0 * 10.0_f64.ln()).abs() < 1e-9, "{log_ratio}");
+        assert_eq!(
+            TransitionMatrix::new(Matrix2::new(0.0, 1.0, 0.0, 1.0)),
+            Err(FilterError::Degenerate)
+        );
     }
 }

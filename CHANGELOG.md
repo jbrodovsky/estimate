@@ -19,6 +19,8 @@ minor version bump (0.x) may contain breaking changes.
   and stratified did in almost one call in 100. It now returns `Degenerate` if every weight is zero
   and `NonFinite` for a NaN or $+\infty$ log weight, instead of an arbitrary set, and it no longer
   needs normalized weights.
+- `discrete::TransitionMatrix::new` normalizes a column whose sum overflows (#126). It returned a
+  column of zero probabilities.
 
 ## [0.4.1] - 2026-12-22
 
