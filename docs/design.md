@@ -160,6 +160,11 @@ This page records the decisions that shape the code.
     (`with_covariance_reset`) and off by default, the same reset as the Kalman filter's (13).
     It was left out at first as second order; the attitude UKF example (#31) showed that
     without it the UKF is overconfident after large corrections on $SO(3)$.
+    - **Definiteness (#121):** a step whose $P$ has no `square_root` is `NotPositiveDefinite`, singular
+      ones included. That is the first thing the next step asks for, so nothing is rejected that the
+      filter could have used, and it works for every `Covariance` without a new method. The cost is
+      one more Cholesky factorization per step. Weights are checked at each step, since
+      `UnscentedParameters::new` does not know $n$.
 24. **Information filter:** `gaussian::InformationFilter<T, N>` on `OVector` states only
     ($y = Y x$ needs a vector space), needing `Gaussian` + `Linearize` models like the EKF.
     Belief `Information { vector, matrix }`, where $Y = 0$ is valid; `mean()`/`covariance()`

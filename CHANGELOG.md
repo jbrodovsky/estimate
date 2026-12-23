@@ -8,6 +8,14 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `UnscentedKalmanFilter` no longer keeps a covariance it cannot take another step from (#121). A
+  predict, update or inflation that would make $P$ indefinite or singular returns
+  `FilterError::NotPositiveDefinite` and leaves the belief unchanged; it used to return `Ok`, and every
+  later step failed. Unscented weights that overflow, or underflow to zero, and sigma points that
+  overflow are `FilterError::NonFinite`; they used to drop $P$ or fill it with NaN.
+
 ## [0.4.1] - 2026-12-22
 
 Tools to tell whether a filter is working: a measurement gate, consistency statistics and health

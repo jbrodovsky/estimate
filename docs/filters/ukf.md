@@ -60,6 +60,11 @@ The default $\alpha = 1$ is deliberate: the often quoted $\alpha = 10^{-3}$ give
 near $-10^6$ for small $n$, which amplifies rounding error, can make $P$ indefinite, and keeps the
 sigma points too close to the mean to see the nonlinearity.
 
+A step that would leave $P$ without a Cholesky factor returns `FilterError::NotPositiveDefinite` and
+keeps the belief as it was, because the next sigma points come from that factor. A negative $w_0^c$ can
+cause it, and so can a step without noise that makes $P$ singular, such as a perfect measurement.
+Parameters whose weights overflow return `FilterError::NonFinite` at the first step.
+
 ```rust
 --8<-- "estimate/tests/filters_guide.rs:unscented"
 ```
