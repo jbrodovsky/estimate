@@ -29,9 +29,15 @@
 //!
 //! # With delayed measurements
 //!
-//! [`Rollback`](crate::fusion::Rollback) replays updates and drops their reports. To judge the
-//! replayed ones, keep the monitor in the same struct as the filter, as for a gate: it is then
-//! restored and replayed with the belief. Each stored predict then holds a copy of the window.
+//! [`Rollback`](crate::fusion::Rollback) replays updates, and
+//! [`DelayedHorizon`](crate::fusion::DelayedHorizon) runs them late. Feed the monitor from their
+//! methods whose names end in `_with`, such as
+//! [`update_with`](crate::fusion::Rollback::update_with): they pass on the report of each measurement
+//! once, with its final value.
+//!
+//! If the filter has to react to the monitor inside [`Models`](crate::fusion::Models), keep the monitor
+//! in the same struct as the filter, as for a gate: it is then restored and replayed with the belief.
+//! Each stored predict then holds a copy of the window.
 //!
 //! # Examples
 //!
