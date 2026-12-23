@@ -19,7 +19,7 @@
 
 Recursive Bayesian estimation in Rust, written the way the math is written.
 
-> **Status:** v0.4.1 is on [crates.io](https://crates.io/crates/estimate); the API may still
+> **Status:** v0.5.0 is on [crates.io](https://crates.io/crates/estimate); the API may still
 > change between minor versions before 1.0. Manifolds (ℝⁿ, SO(2), SO(3)), the model and filter
 > traits, every filter in the catalog below (KF/EKF/ESKF, UKF, information, particle, histogram,
 > EnKF and RBPF) and the delayed-measurement wrappers are implemented. Worked examples cover 2-D
@@ -211,6 +211,7 @@ mkdocs.yml         docs site config
 - **v0.2** — UKF, information filter, particle filter, histogram filter, delayed fusion *(released 2026-12-12)*
 - **v0.3** — EnKF, RBPF *(released 2026-12-14)*
 - **v0.4** — covariance reset for the UKF, batched late measurements, and one `no_std` build with no features; v0.4.1 adds measurement gating, consistency statistics and health checks *(released 2026-12-22)*
+- **v0.5** — reports of late measurements and times between predicts, and fixes for overflow, rounding and invalid covariances *(released 2026-12-23)*
 - **Next** — the remaining worked examples ([`example` issues](https://github.com/jbrodovsky/estimate/labels/example)), then the candidates after v0.3 listed under the filter catalog
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release contains.
