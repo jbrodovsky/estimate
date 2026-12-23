@@ -33,6 +33,17 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Fixed
 
+- `manifold::weighted_mean` converges with the default options at any size of state, in `f32` and `f64`.
+  It compared the step with an absolute tolerance, which one rounding of a large coordinate exceeds, and
+  returned `NotConverged`: in `f32` for most states of $10^4$ and nearly all of $10^5$ and more, and in `f64`
+  from about $10^9$. That failed `EnsembleKalmanFilter` updates, `UnscentedKalmanFilter` steps and the
+  `estimate` of `ParticleFilter` and `RaoBlackwellizedParticleFilter`. The tolerance now applies to what
+  rounding does not explain of the step. The weighted sum is compensated, so many particles, or many
+  copies of one after resampling, no longer add up to a rounding error above the tolerance. Means that
+  converged before are the same to rounding, and an iteration that does not settle is still
+  `NotConverged`.
+- `ParticleFilter::estimate` leaves out particles of weight zero, as the RBPF does. One so far away that
+  its distance overflows made the estimate `NonFinite`.
 - Sampling from a Gaussian process model, `InformationFilter::predict`, the EnKF's perturbed
   observations and the RBPF took a square root of the noise that dropped variances small next to the
   largest one, such as attitude beside position in `f32`, and returned `Ok` for noise that is not a

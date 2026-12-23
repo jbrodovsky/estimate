@@ -153,6 +153,14 @@ This page records the decisions that shape the code.
     weights only stops on a particle that raises them, wherever rounding puts the points. Shared
     pieces: `manifold::weighted_mean` (bounded iteration, new `FilterError::NotConverged`) and the
     `filter::Estimate` trait (a point estimate from any belief: mean, weighted manifold mean, MAP).
+    - **When the mean has converged:** the tolerance is absolute, but one rounding of a large
+      coordinate is larger ($10^{-3}$ at $10^4$ in `f32`), and `Manifold` gives no way to read a state's
+      size. So the mean measures it: $\delta - \big((\bar x \boxplus \delta) \boxminus \bar x\big)$ is what
+      $\boxplus$ rounded away, and a next step that only makes up for that is convergence. "The step no
+      longer shrinks" is not the test, because an iteration that oscillates or diverges passes it too.
+      The rounding is judged per tangent component, so a far position does not excuse a heading. A step
+      longer than the farthest point is never rounding: with weights of both signs, a step on a rotation
+      group can settle on whole turns, which $\boxplus$ also drops.
 22. **Histogram filter:** `discrete::HistogramFilter<T, S>` with state `usize` (a cell index;
     the model owns what a cell means) and belief `S: AsRef<[T]> + AsMut<[T]> + Clone` of
     normalized $\log p(j)$. Predict needs `TransitionDensity<usize> + Neighbourhood`, where

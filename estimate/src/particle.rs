@@ -667,12 +667,16 @@ where
     DefaultAllocator: Allocator<X::Dim>,
 {
     /// x̂ = mean_𝓜 {(xⁱ, wⁱ)}, started from the highest-weight particle.
+    ///
+    /// Particles of weight zero are left out. A zero weight does not remove an offset that overflows
+    /// from the sum: 0 · ∞ is a NaN.
     fn estimate(&self) -> Result<X, FilterError> {
         let particles = self.particles.as_ref();
         let start = highest_weight(particles)?;
         let points = particles
             .iter()
-            .map(|particle| (&particle.state, particle.log_weight.clone().exp()));
+            .map(|particle| (&particle.state, particle.log_weight.clone().exp()))
+            .filter(|(_, weight)| *weight > T::zero());
         Ok(weighted_mean(&start.state, &points, &self.mean_options)?)
     }
 }
@@ -1407,6 +1411,53 @@ mod tests {
         assert!((report.log_marginal_likelihood() + 1.125e8).abs() <= 8.0, "{report:?}");
         for particle in filter.belief() {
             assert!((particle.log_weight + 4.0_f32.ln()).abs() < 1e-6, "{particle:?}");
+        }
+    }
+
+    /// In `f32`, one rounding of a coordinate of 10⁴ is more than the mean's default tolerance.
+    #[test]
+    fn large_states_have_an_estimate_in_f32() {
+        let mut rng = Pcg64Mcg::new(8);
+        for size in [1e3_f32, 1e4, 1e5, 1e6] {
+            for _ in 0..50 {
+                let particles: [Particle<Vector1<f32>, f32>; 20] = core::array::from_fn(|_| Particle {
+                    state: Vector1::new(size + standard_normal::<f32, _>(&mut rng)),
+                    log_weight: standard_normal(&mut rng),
+                });
+                let filter = ParticleFilter::new(particles, Pcg64Mcg::new(0)).unwrap();
+                let weights = || {
+                    filter
+                        .belief()
+                        .iter()
+                        .map(|particle| f64::from(particle.log_weight).exp())
+                };
+                let expected = filter
+                    .belief()
+                    .iter()
+                    .zip(weights())
+                    .map(|(particle, weight)| f64::from(particle.state.x) * weight)
+                    .sum::<f64>()
+                    / weights().sum::<f64>();
+                let error = f64::from(filter.estimate().unwrap().x) - expected;
+                assert!(
+                    error.abs() <= f64::from(size * f32::EPSILON),
+                    "off by {error} at {size}"
+                );
+            }
+        }
+    }
+
+    /// The distance between the particles overflows, and 0 · ∞ is a NaN.
+    #[test]
+    fn zero_weight_particles_do_not_enter_the_estimate() {
+        // e⁻⁸⁰⁰ underflows, so that weight is zero too.
+        for log_weight in [f64::NEG_INFINITY, -800.0] {
+            let particles = [(-1e308, 0.0), (1e308, log_weight)].map(|(position, log_weight)| Particle {
+                state: Vector1::new(position),
+                log_weight,
+            });
+            let filter = ParticleFilter::new(particles, Pcg64Mcg::new(0)).unwrap();
+            assert_eq!(filter.estimate(), Ok(Vector1::new(-1e308)));
         }
     }
 

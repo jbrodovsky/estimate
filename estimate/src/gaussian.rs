@@ -3610,6 +3610,29 @@ mod tests {
         assert!(difference.m22.abs() < 1e-8);
     }
 
+    /// In `f32`, one rounding of a coordinate of 10⁴ is more than the mean's default tolerance, and the
+    /// motion moves the sigma points off the grid that their mean is stored on.
+    #[test]
+    fn ukf_tracks_a_large_state_in_f32() {
+        let motion = LinearProcess::new(
+            Matrix2::new(1.0_f32, 0.1, 0.0, 1.0),
+            Matrix2x1::zeros(),
+            Matrix2::identity() * 1e-2,
+        )
+        .unwrap();
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0_f32, 0.0), Matrix1::new(0.25)).unwrap();
+        for size in [1e3_f32, 1e4, 1e5, 1e6] {
+            let mut filter = Ukf::new(Vector2::new(size, 3.0), covariance(1.0)).unwrap();
+            for step in 1..=100_u8 {
+                filter.predict(&motion, &Vector1::zeros()).unwrap();
+                let position = size + f32::from(step) * 0.3;
+                filter.update(&sensor, &Vector1::new(position)).unwrap();
+                let error = filter.belief().mean().x - position;
+                assert!(error.abs() < 0.2, "off by {error} at {size}");
+            }
+        }
+    }
+
     /// Wide priors with every correlation, up to a deviation of several turns: the update succeeds,
     /// turns toward the measurement, and never makes the heading less certain (#121, #122).
     #[test]

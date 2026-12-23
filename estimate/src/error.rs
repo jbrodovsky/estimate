@@ -94,9 +94,9 @@ pub enum FilterError {
     ///
     /// Converted from [`MeanError::NotConverged`], raised by
     /// [`weighted_mean`](crate::manifold::weighted_mean) (the UKF's sigma-point mean,
-    /// the particle filter's point estimate) when the tangent step is still above the tolerance
-    /// after the maximum number of iterations, usually because the points are spread too widely
-    /// on a curved manifold.
+    /// the particle filter's point estimate) when the tangent step is still above the tolerance, and
+    /// above its rounding error, after the maximum number of iterations, usually because the points
+    /// are spread too widely on a curved manifold.
     NotConverged,
     /// A measurement is older than the stored history, so it cannot be fused.
     ///

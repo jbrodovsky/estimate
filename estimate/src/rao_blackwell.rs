@@ -2065,6 +2065,17 @@ mod tests {
         }
     }
 
+    /// One rounding of a coordinate of 10¹² is more than the mean's default tolerance.
+    #[test]
+    fn large_states_have_an_estimate() {
+        let filter = placed([(1e12, 0.0), (1e12 + 1.0, 0.3), (1e12 + 2.0, -0.4)]);
+        let weights = [1.0, 0.3_f64.exp(), (-0.4_f64).exp()];
+        let offset = (weights[1] + 2.0 * weights[2]) / weights.iter().sum::<f64>();
+        let (nonlinear, linear) = filter.estimate().unwrap();
+        assert!((nonlinear.x - 1e12 - offset).abs() < 2e-4);
+        assert!((linear.x - 1e12 - offset).abs() < 1e-3);
+    }
+
     #[test]
     fn mixture_moments_are_finite_or_an_error() {
         // The mean is zero; the covariance 10⁴⁰⁰ overflows.
