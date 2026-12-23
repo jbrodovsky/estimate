@@ -252,10 +252,14 @@ This page records the decisions that shape the code.
     $n \times n$ matrix now needs stack. Python bindings will have to compile a set of dimensions.
 31. **Consistency statistics (#105):** the `consistency` module has `nees`, `projected_nees`,
     `chi_squared_quantile`, `chi_squared_bounds` and `RunningMean`. The state is reached only through
-    `Manifold`, and part of a state is the caller's matrix $J$, never a named block. Quantiles are a
-    bisection over the incomplete gamma series in the caller's scalar, for setup only. Degrees of
-    freedom are whole numbers, so $\Gamma$ is an exact product for small $k$; from $k = 20$ Stirling's
-    series is used in a form without large cancelling terms, which keeps `f32` to $10^{-4}$. Bad
+    `Manifold`, and part of a state is the caller's matrix $J$, never a named block. Quantiles are solved
+    for in the caller's scalar, for setup only: Newton's method on the logarithm of the smaller tail,
+    $P$ or $Q = 1 - P$, so neither a tiny $p$ nor one next to 1 is rounded away (#130). $\ln P$ and
+    $\ln Q$ are concave in $\ln q$, so starting from a bound on the quantile the steps cannot pass it,
+    and need no bracket. Each tail is a continued fraction in $q - k$, which `f32` has for any $k$; a
+    series in $k/2 + j$ stops advancing at $2^{24}$, and needs $\sqrt{k}$ terms, not $\sqrt[3]{k}$.
+    Stirling's series gives $\Gamma$ in a form without large cancelling terms, stepped up to from a
+    small $k$, so there is no change of method over $k$. Bad
     arguments return the new `FilterError::InvalidArgument`. Rejected: a `Probability` type, whose
     constructor would need the same error and which would not cover a zero count. Monte Carlo
     bookkeeping, timing and CSV stay in `estimate-examples`.
