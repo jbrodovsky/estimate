@@ -487,9 +487,9 @@ pub trait InflateObserved<H: MeasurementModel<Self::State>>: Update<H> {
     ///
     /// # Errors
     ///
-    /// [`FilterError::InvalidArgument`] if the factor is below one or not finite, and otherwise
-    /// what the filter's `update` returns when it cannot predict the measurement. The belief is
-    /// then unchanged.
+    /// [`FilterError::InvalidArgument`] if the factor is below one or not finite,
+    /// [`FilterError::NotPositiveDefinite`] if $M$ is indefinite, and otherwise what the filter's
+    /// `update` returns when it cannot predict the measurement. The belief is then unchanged.
     ///
     /// # Examples
     ///

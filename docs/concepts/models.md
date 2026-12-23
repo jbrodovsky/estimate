@@ -193,7 +193,9 @@ The EKF and UKF take the models because they are Gaussian. The particle filter t
 Gaussian models get the sampling and likelihood capabilities for free:
 
 - every `GaussianProcess` is a `SampleProcess`: $x' = f(x, u) \boxplus L \xi$ with
-  $L L^\top = Q$ and $\xi \sim \mathcal{N}(0, I)$ ($Q$ may be rank-deficient);
+  $L L^\top = Q$ and $\xi \sim \mathcal{N}(0, I)$. $Q$ may be rank-deficient, and its components may
+  have any units, but a $Q$ with a negative variance or a correlation above one is an error
+  (`NotPositiveDefinite`);
 - every `GaussianMeasurement` is a `Likelihood`, through the residual $r = z \boxminus h(x)$:
   $\log p(z \mid x) = -\tfrac{1}{2}\left(r^\top R^{-1} r + \log \lvert 2\pi R \rvert\right)$.
 
