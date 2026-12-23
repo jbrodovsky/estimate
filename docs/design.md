@@ -165,6 +165,17 @@ This page records the decisions that shape the code.
       filter could have used, and it works for every `Covariance` without a new method. The cost is
       one more Cholesky factorization per step. Weights are checked at each step, since
       `UnscentedParameters::new` does not know $n$.
+    - **Sigma points that come round (#122):** past $\pi$ on a rotation, $\mathcal{X}_i \boxminus x$ is
+      not $\pm L_i$. $P_{xz}$ uses the offset read back through $\boxminus$, for each component that
+      came round, and $\pm L_i$ otherwise: on $\mathbb{R}^n$ the read-back offset loses the digits a
+      large $x$ cannot hold (most of them in `f32`), and $P - K S K^\top$ then goes negative. An
+      update reads back one step that bounds them all, and each point only if that one came round. After a
+      wrap the update starts from $P_\sigma + \operatorname{diag}(P - P_\sigma)$, with
+      $P_\sigma = \sum_i w_i (\mathcal{X}_i \boxminus x)(\cdot)^\top$. That reads
+      `dense()`, an exception to decision 10 on the rare path only. Rejected: $P$ itself, whose
+      correlations contradict the points, which made the posterior indefinite in simulations of a fast
+      vehicle with a poorly known heading, and $P_\sigma$ alone, which is overconfident near a full
+      turn.
 24. **Information filter:** `gaussian::InformationFilter<T, N>` on `OVector` states only
     ($y = Y x$ needs a vector space), needing `Gaussian` + `Linearize` models like the EKF.
     Belief `Information { vector, matrix }`, where $Y = 0$ is valid; `mean()`/`covariance()`

@@ -30,7 +30,7 @@
 //! ```
 
 use nalgebra::allocator::Allocator;
-use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
+use nalgebra::{Cholesky, DefaultAllocator, DimName, Matrix, OMatrix, OVector, RealField};
 
 use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain, inflate_covariance};
@@ -810,6 +810,108 @@ struct UnscentedWeights<T> {
     scale: T,
 }
 
+/// Where the sigma points are: $\mathcal{X}_{\pm i} \boxminus x$, one column per $i$.
+struct SigmaOffsets<T: RealField, N: DimName>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    plus: OMatrix<T, N, N>,
+    minus: OMatrix<T, N, N>,
+    /// Whether a sigma point came round, so that its offset is not $\pm L_i$.
+    has_wrapped: bool,
+}
+
+impl<T: RealField, N: DimName> SigmaOffsets<T, N>
+where
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    /// The offsets of $x \boxplus \pm L_i$: $\pm L_i$, unless the points come round.
+    ///
+    /// Reading every point back through $\boxminus$ is slow on a rotation. So one step is read back
+    /// first, which in each component $j$ is at least as long as every $L_i$:
+    /// $\sqrt{\sum_i L_{ji}^2}$. If it does not come round, no sigma point does.
+    fn new<X>(mean: &X, root: OMatrix<T, N, N>) -> Self
+    where
+        X: Manifold<Scalar = T, Dim = N>,
+    {
+        let longest_step = OVector::<T, N>::from_iterator(root.row_iter().map(|row| row.norm()));
+        let may_wrap = sigma_offset(mean, &longest_step) != longest_step;
+        let mut offsets = Self {
+            minus: -&root,
+            plus: root,
+            has_wrapped: false,
+        };
+        if may_wrap {
+            for mut column in offsets.plus.column_iter_mut().chain(offsets.minus.column_iter_mut()) {
+                let step = column.clone_owned();
+                let offset = sigma_offset(mean, &step);
+                offsets.has_wrapped |= offset != step;
+                column.copy_from(&offset);
+            }
+        }
+        offsets
+    }
+
+    /// The columns of both signs, in the order of [`SigmaImage::others`].
+    fn iter(&self) -> impl Iterator<Item = OVector<T, N>> + '_ {
+        self.plus
+            .column_iter()
+            .chain(self.minus.column_iter())
+            .map(Matrix::into_owned)
+    }
+
+    /// The covariance the update starts from: $P$, with the correlations of the sigma points where
+    /// they came round.
+    ///
+    /// ```math
+    /// P_\sigma + \operatorname{diag}(P - P_\sigma), \qquad
+    /// P_\sigma = \textstyle\sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{X}_i \boxminus x)^\top
+    /// ```
+    ///
+    /// $P_\sigma = P$ unless a point came round. Then $P_{xz}$ no longer has the correlations of
+    /// $P$, and $P - K S K^\top$ can be indefinite. $P_\sigma - K S K^\top$ cannot, but it takes the
+    /// shorter offsets for a narrower belief, so the variance they lost is added back.
+    fn prior_covariance<C>(&self, covariance: &C, weights: &UnscentedWeights<T>) -> Result<C, FilterError>
+    where
+        C: Covariance<T, N>,
+    {
+        if !self.has_wrapped {
+            return Ok(covariance.clone());
+        }
+        let mut sigma_covariance = OMatrix::<T, N, N>::zeros();
+        for offset in self.iter() {
+            sigma_covariance.ger(weights.other.clone(), &offset, &offset, T::one());
+        }
+        let lost_variance = (covariance.dense() - &sigma_covariance)
+            .diagonal()
+            .map(|variance| variance.max(T::zero()));
+        C::from_dense(sigma_covariance + OMatrix::from_diagonal(&lost_variance))
+    }
+}
+
+/// The offset $(x \boxplus \delta) \boxminus x$ of a sigma point from its step $\delta$.
+///
+/// Where $\boxminus$ undoes $\boxplus$, the offset is $\delta$. The step is then the better value:
+/// what is read back has lost the digits that a large $x$ cannot hold, and $K S K^\top$ could exceed
+/// $P$. Past that region (over $\pi$ on a rotation) the point has come round, and its offset is the
+/// shorter way there: at most a third of $\delta$, or opposite to it. Rounding alone gives zero, or
+/// at least half of $\delta$, which tells the two apart in any unit. Each component is judged by
+/// itself, since only some of them wrap in a product such as a pose.
+fn sigma_offset<T, X>(mean: &X, step: &Tangent<X>) -> Tangent<X>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    let half: T = nalgebra::convert(0.5);
+    step.zip_map(&mean.boxplus(step).boxminus(mean), |step, read_back| {
+        // read_back / step < 1/2, for a step that may be zero.
+        let has_wrapped =
+            !read_back.is_zero() && read_back.clone() * step.clone() < half.clone() * step.clone() * step.clone();
+        if has_wrapped { read_back } else { step }
+    })
+}
+
 /// Where $2n + 1$ sigma points landed under a function $g$: $g(\mathcal{X}_0)$, and the others as
 /// offsets from it, $g(\mathcal{X}_{\pm i}) \boxminus g(\mathcal{X}_0)$, one column per $i$.
 ///
@@ -905,27 +1007,22 @@ where
         covariance
     }
 
-    /// $P_{xz} = \sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{Y}_i \boxminus \bar y)^\top$, for
-    /// the sigma points $x \boxplus \pm L_i$ that `root` gave.
+    /// $P_{xz} = \sum_i w_i^c (\mathcal{X}_i \boxminus x)(\mathcal{Y}_i \boxminus \bar y)^\top$.
     fn cross_covariance(
         &self,
-        root: &OMatrix<T, N, N>,
+        state_offsets: &SigmaOffsets<T, N>,
         mean: &Y,
         weights: &UnscentedWeights<T>,
     ) -> OMatrix<T, N, Y::Dim>
     where
         DefaultAllocator: Allocator<N, N> + Allocator<N> + Allocator<N, Y::Dim>,
     {
-        // 𝒳_{±i} ⊟ x = ±Lᵢ and 𝒳₀ ⊟ x = 0.
+        // 𝒳₀ ⊟ x = 0. 𝒳ᵢ and 𝒳₋ᵢ are summed apart because their offsets need not be mirror images:
+        // a half turn either way is the same rotation, with one offset.
         let mut cross_covariance = OMatrix::<T, N, Y::Dim>::zeros();
-        for ((step, plus), minus) in root
-            .column_iter()
-            .zip(self.plus.column_iter())
-            .zip(self.minus.column_iter())
-        {
-            let forward = self.center.boxplus(&plus.into_owned()).boxminus(mean);
-            let backward = self.center.boxplus(&minus.into_owned()).boxminus(mean);
-            cross_covariance.ger(weights.other.clone(), &step, &(forward - backward), T::one());
+        for (state_offset, point) in state_offsets.iter().zip(self.others()) {
+            let deviation = point.boxminus(mean);
+            cross_covariance.ger(weights.other.clone(), &state_offset, &deviation, T::one());
         }
         cross_covariance
     }
@@ -957,6 +1054,24 @@ where
 /// `X` is the state and `C` the [`Covariance`] representation. The sigma-point images are kept as
 /// offsets in $n \times n$ (and $m \times n$) matrices, on the stack.
 /// The scaling is set by [`UnscentedParameters`].
+///
+/// # Wide beliefs on a rotation
+///
+/// On $SO(2)$ or $SO(3)$ a sigma point more than $\pi$ from the mean comes round to the other side,
+/// and $\mathcal{X}_i \boxminus x$ is the shorter way to it. The update uses that offset in $P_{xz}$,
+/// so it still moves toward the measurement. It then starts from the variances of $P$ with the
+/// correlations the points have, which are no longer those of $P$:
+///
+/// ```math
+/// P^- \leftarrow P_\sigma + \operatorname{diag}(P^- - P_\sigma), \qquad
+/// P_\sigma = \textstyle\sum_i w_i^c
+///   (\mathcal{X}_i^- \boxminus x^-)(\mathcal{X}_i^- \boxminus x^-)^\top
+/// ```
+///
+/// The prediction takes $P^-$ from the points alone, and at a full turn they are all back at the
+/// mean, so it can come out far too certain. Keep standard deviations below
+/// $\pi / \sqrt{n + \lambda}$ rad, which is $\pi / \sqrt{n}$ by default. For $n = 3$ that is
+/// 1.8 rad, as wide as a heading that is not known at all.
 ///
 /// # Covariance reset
 ///
@@ -1348,7 +1463,8 @@ where
         let measurement_noise = model.measurement_noise(prior);
         let innovation_covariance = image.covariance(&predicted_measurement, &weights) + measurement_noise;
 
-        let cross_covariance = image.cross_covariance(&root, &predicted_measurement, &weights);
+        let state_offsets = SigmaOffsets::new(prior, root);
+        let cross_covariance = image.cross_covariance(&state_offsets, &predicted_measurement, &weights);
         let gain = Gain::from_cross_covariance(&cross_covariance, innovation_covariance)?;
         let innovation = measurement.boxminus(&predicted_measurement);
         let report = GaussianReport::new(&gain, innovation)?;
@@ -1357,7 +1473,7 @@ where
         if !is_finite(&posterior) {
             return Err(FilterError::NonFinite);
         }
-        let mut covariance = self.belief.covariance.clone();
+        let mut covariance = state_offsets.prior_covariance(&self.belief.covariance, &weights)?;
         covariance.update_from_gain(&gain)?;
         if self.covariance_reset {
             reset_covariance(prior, &posterior, &mut covariance)?;
@@ -1391,7 +1507,8 @@ where
         let image = SigmaImage::new(&self.belief.mean, &root, |sigma_point: &X| model.observe(sigma_point))?;
         let predicted_measurement = image.mean(&weights, &self.mean_options)?;
         let predicted_covariance = image.covariance(&predicted_measurement, &weights);
-        let cross_covariance = image.cross_covariance(&root, &predicted_measurement, &weights);
+        let state_offsets = SigmaOffsets::new(&self.belief.mean, root);
+        let cross_covariance = image.cross_covariance(&state_offsets, &predicted_measurement, &weights);
         let mut covariance = self.belief.covariance.clone();
         inflate_covariance(
             &mut covariance,
@@ -2685,12 +2802,15 @@ mod tests {
 
     // ---- Unscented Kalman filter ----
 
-    use nalgebra::{RealField, U1};
+    use nalgebra::allocator::Allocator;
+    use nalgebra::{DefaultAllocator, RealField, U1, U3};
 
     use super::{Ukf, UnscentedParameters};
     use crate::filter::InflateObserved;
-    use crate::manifold::MeanOptions;
-    use crate::test_models::{Drift, Whole, covariance, scalar};
+    use crate::manifold::so2::So2;
+    use crate::manifold::so3::Left;
+    use crate::manifold::{MeanOptions, Tangent};
+    use crate::test_models::{Drift, Pose, Whole, covariance, scalar};
 
     /// On a linear model the unscented transform is exact, so the UKF is the KF.
     #[test]
@@ -3114,6 +3234,185 @@ mod tests {
             FilterError::NonFinite
         );
         assert_eq!(filter, before);
+    }
+
+    /// A direct observation moves the estimate toward it however wide the prior is, past a half
+    /// turn and past whole turns (#122).
+    #[test]
+    fn ukf_moves_toward_a_direct_observation_of_a_rotation() {
+        fn check<T: RealField, X: Manifold<Scalar = T>>(prior: &X, tolerance: f64)
+        where
+            DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+        {
+            let offset = Tangent::<X>::from_fn(|row, _| if row == 0 { scalar(0.5) } else { T::zero() });
+            let measurement = prior.boxplus(&offset);
+            for tenths in 1..200_u32 {
+                let deviation = f64::from(tenths) / 10.0;
+                let mut filter = Ukf::new(prior.clone(), covariance::<T, X::Dim>(deviation * deviation)).unwrap();
+                filter.update(&Whole(scalar::<T>(0.1)), &measurement).unwrap();
+                let moved = filter.belief().mean().boxminus(prior);
+                let along = moved.dot(&offset) / offset.norm_squared();
+                assert!(
+                    along >= scalar(-tolerance) && along <= scalar(1.0 + tolerance),
+                    "a deviation of {deviation} rad moved the estimate by {moved}"
+                );
+                assert!((moved - offset.clone() * along).norm() <= scalar(tolerance));
+            }
+        }
+        check(&So2::from_radians(0.0_f64), 1e-9);
+        check(&So2::from_radians(2.5_f64), 1e-9);
+        check(&So2::from_radians(2.5_f32), 1e-4);
+        let axis = Vector3::new(0.8, -1.3, 1.9);
+        check(&Attitude::from_rotation_vector(&axis), 1e-9);
+        check(&So3::<f64, Left>::from_rotation_vector(&axis), 1e-9);
+        check(&So3::<f32, Right>::from_rotation_vector(&nalgebra::convert(axis)), 1e-3);
+    }
+
+    /// The issue's two cases by hand: $d = 4 - 2\pi$ on $SO(2)$ and $\sqrt{12} - 2\pi$ on $SO(3)$,
+    /// so $P_{xz} = w \sum d^2$, $S = P_{xz} + R$ and the estimate moves by $K z$ (#122).
+    #[test]
+    fn ukf_gain_uses_the_offsets_the_sigma_points_have() {
+        let mut filter = Ukf::new(So2::from_radians(0.0), covariance::<f64, U1>(16.0)).unwrap();
+        filter.update(&Whole(0.1), &So2::from_radians(0.5)).unwrap();
+        let cross_covariance = (4.0 - 2.0 * PI).powi(2);
+        let gain = cross_covariance / (cross_covariance + 0.1);
+        assert!((filter.belief().mean().radians() - gain * 0.5).abs() < 1e-9);
+        let expected = 16.0 - gain * cross_covariance;
+        assert!((filter.belief().covariance().dense().x - expected).abs() < 1e-9);
+
+        let mut filter = Ukf::new(Attitude::identity(), covariance::<f64, U3>(4.0)).unwrap();
+        let measurement = Vector3::new(0.5, 0.0, 0.0);
+        filter
+            .update(&Whole(0.1), &Attitude::from_rotation_vector(&measurement))
+            .unwrap();
+        let cross_covariance = (12.0_f64.sqrt() - 2.0 * PI).powi(2) / 3.0;
+        let gain = cross_covariance / (cross_covariance + 0.1);
+        let moved = filter.belief().mean().boxminus(&Attitude::identity());
+        assert!((moved - measurement * gain).norm() < 1e-9);
+    }
+
+    /// At a spread of exactly $\pi$ both sigma points are the same half turn, so their offsets are
+    /// not mirror images. They say nothing about which way to turn, and the update must not either
+    /// (#122).
+    #[test]
+    fn ukf_offsets_that_are_not_mirror_images_cancel() {
+        let mut filter = Ukf::new(So2::from_radians(0.0), covariance::<f64, U1>(PI * PI)).unwrap();
+        filter.update(&Whole(0.1), &So2::from_radians(0.5)).unwrap();
+        assert!(filter.belief().mean().radians().abs() < 1e-9);
+        assert!((filter.belief().covariance().dense().x - PI * PI).abs() < 1e-9);
+    }
+
+    /// Observes the heading of a pose.
+    struct Compass;
+
+    impl MeasurementModel<Pose<f64>> for Compass {
+        type Z = So2<f64>;
+    }
+
+    impl GaussianMeasurement<Pose<f64>> for Compass {
+        fn observe(&self, state: &Pose<f64>) -> So2<f64> {
+            state.heading
+        }
+        fn measurement_noise(&self, _state: &Pose<f64>) -> Matrix1<f64> {
+            Matrix1::new(1.0)
+        }
+    }
+
+    /// A heading that wraps beside a position that does not, in one sigma point: each component
+    /// gets its own offset, whatever unit the position is in (#122).
+    #[test]
+    fn ukf_wraps_only_the_components_that_wrap() {
+        for unit in [1.0, 1e-3, 1e3, 1e6] {
+            // Heading deviation 4 rad, and a position that moves 100 units per radian with it.
+            let factor = Matrix3::new(4.0, 0.0, 0.0, 400.0 * unit, unit, 0.0, 0.0, 0.0, unit);
+            let prior = Pose {
+                heading: So2::from_radians(1.0),
+                position: Vector2::zeros(),
+            };
+            let mut filter = Ukf::new(prior.clone(), Dense::new(factor * factor.transpose()).unwrap()).unwrap();
+            filter.update(&Compass, &So2::from_radians(1.5)).unwrap();
+            // n + λ = 3: the heading's offset is 4√3 - 2π, and the position's is 400√3.
+            let offset = 4.0 * 3.0_f64.sqrt() - 2.0 * PI;
+            let innovation_covariance = offset * offset / 3.0 + 1.0;
+            let moved = filter.belief().mean().boxminus(&prior);
+            let turn = offset * offset / 3.0 / innovation_covariance * 0.5;
+            let shift = 400.0 * 3.0_f64.sqrt() * offset / 3.0 / innovation_covariance * 0.5;
+            assert!((moved.x - turn).abs() < 1e-9, "turned {} not {turn}", moved.x);
+            assert!(
+                (moved.y / unit - shift).abs() < 1e-9 * shift,
+                "moved {} not {shift}",
+                moved.y / unit
+            );
+        }
+    }
+
+    /// `f32` states so large that a sigma point cannot be stored where the spread puts it. The
+    /// offset read back is then the rounded one, and the filter must keep using the exact spread:
+    /// with the read-back offset, $K S K^\top$ exceeds $P$ (#122).
+    #[test]
+    fn ukf_keeps_the_exact_spread_of_a_large_euclidean_state() {
+        // 1e6 + 0.1 is stored as 1e6 + 0.125.
+        let mut filter = Ukf::new(Vector1::new(1e6_f32), covariance::<f32, U1>(0.01)).unwrap();
+        filter.update(&Whole(1e-4_f32), &Vector1::new(1e6_f32)).unwrap();
+        // K = 0.1 · 0.125 / (0.125² + R).
+        let gain = 0.1_f32 * 0.125 / (0.125 * 0.125 + 1e-4);
+        let expected = 0.01 - gain * 0.1 * 0.125;
+        assert!((filter.belief().covariance().dense().x - expected).abs() < 1e-8);
+
+        // The second state's deviation of 0.01 is lost in 1e6, but not its correlation with the first.
+        let prior = Matrix2::new(1.0_f32, 0.008, 0.008, 1e-4);
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0_f32, 0.0), Matrix1::new(0.25)).unwrap();
+        let mean = Vector2::new(0.0_f32, 1e6);
+        let mut unscented = Ukf::new(mean, Dense::new(prior).unwrap()).unwrap();
+        let mut kalman = Kf::new(mean, Dense::new(prior).unwrap()).unwrap();
+        unscented.update(&sensor, &Vector1::new(0.5)).unwrap();
+        kalman.update(&sensor, &Vector1::new(0.5)).unwrap();
+        let difference = unscented.belief().covariance().dense() - kalman.belief().covariance().dense();
+        assert!(difference.m11.abs() < 1e-6);
+        assert!(difference.m12.abs() < 1e-7);
+        assert!(difference.m22.abs() < 1e-8);
+    }
+
+    /// Wide priors with every correlation, up to a deviation of several turns: the update succeeds,
+    /// turns toward the measurement, and never makes the heading less certain (#121, #122).
+    #[test]
+    fn ukf_updates_from_wide_correlated_priors() {
+        let mut normal = Normal { seed: 7 };
+        let mut wrapped = 0_u32;
+        for _ in 0..2000_u32 {
+            let deviations = Vector3::new(6.0, 100.0, 0.1);
+            let factor = Matrix3::from_fn(|row, _| normal.sample() * deviations[row]);
+            let prior = factor * factor.transpose() + Matrix3::from_diagonal(&(deviations * 1e-3));
+            let start = Pose {
+                heading: So2::from_radians(normal.sample()),
+                position: Vector2::new(5.0, -3.0),
+            };
+            let mut filter = Ukf::new(start.clone(), Dense::new(prior).unwrap()).unwrap();
+            filter
+                .update(&Compass, &start.heading.boxplus(&Vector1::new(0.5)))
+                .unwrap();
+            let turned = filter.belief().mean().heading.boxminus(&start.heading).x;
+            assert!((-1e-9..=0.5 + 1e-9).contains(&turned), "turned {turned} from {prior}");
+            let posterior = filter.belief().covariance().dense();
+            for axis in 0..3 {
+                assert!(posterior[(axis, axis)] <= prior[(axis, axis)] * (1.0 + 1e-9));
+            }
+            if (3.0 * prior.m11).sqrt() > PI {
+                wrapped += 1;
+            }
+        }
+        assert!(wrapped > 1000, "only {wrapped} wide priors");
+    }
+
+    /// Inflation grows $P$ by $(\alpha - 1) P_{xz} M^{+} P_{xz}^\top$, with the offsets the sigma
+    /// points have (#122).
+    #[test]
+    fn ukf_inflation_uses_the_offsets_the_sigma_points_have() {
+        let mut filter = Ukf::new(So2::from_radians(0.0), covariance::<f64, U1>(16.0)).unwrap();
+        filter.inflate_observed(&Whole(0.1), 3.0).unwrap();
+        // P_xz = M = d².
+        let expected = 16.0 + 2.0 * (4.0 - 2.0 * PI).powi(2);
+        assert!((filter.belief().covariance().dense().x - expected).abs() < 1e-9);
     }
 
     /// An increase so large that $P$ rounds to a singular matrix is an error, like any other step

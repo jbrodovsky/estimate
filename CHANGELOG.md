@@ -15,6 +15,10 @@ minor version bump (0.x) may contain breaking changes.
   `FilterError::NotPositiveDefinite` and leaves the belief unchanged; it used to return `Ok`, and every
   later step failed. Unscented weights that overflow, or underflow to zero, and sigma points that
   overflow are `FilterError::NonFinite`; they used to drop $P$ or fill it with NaN.
+- `UnscentedKalmanFilter` moves toward the measurement when sigma points go more than $\pi$ from the
+  mean on $SO(2)$ or $SO(3)$ (#122). The gain used $\pm L_i$ where the point's offset was the shorter
+  way round, with the opposite sign. Results on $\mathbb{R}^n$, and on rotations within $\pi$, are
+  the same to rounding.
 
 ## [0.4.1] - 2026-12-22
 
