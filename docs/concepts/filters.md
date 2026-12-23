@@ -32,7 +32,7 @@ filter that returns an error **leaves its belief unchanged**.
 | `DimensionMismatch`   | an index or a buffer length is wrong, such as a histogram cell out of range; vector and matrix shapes are checked by the compiler |
 | `NotConverged`        | a mean on a manifold did not settle, usually because the points are spread too widely |
 | `OutsideHorizon`      | a late measurement is older than `Rollback`'s history                |
-| `UnalignedTime`       | a measurement's time is not one the filter stepped to                |
+| `UnalignedTime`       | a measurement's time is not one the filter stepped to, and the wrapper does not [split steps](../filters/fusion.md#times-between-predicts) |
 | `BufferFull`          | `DelayedHorizon` has no free measurement slot                        |
 | `InvalidArgument`     | a call to `consistency` or `gate` is wrong, such as a probability outside (0, 1) |
 
@@ -151,7 +151,8 @@ out-of-sequence measurements are handled by wrappers in `fusion` that work aroun
   measurements. Exact and general. You describe how to replay once, by implementing
   `fusion::Models` for your filter, with an `Input` type, a `Measurement` type (usually an
   enum over your sensors) and a `Report` type. Time is your own type (integer ticks or `f64`
-  seconds), and a late measurement must carry a time the filter actually stepped to.
+  seconds), and a late measurement must carry a time the filter actually stepped to, unless your
+  model can [split a predict](../filters/fusion.md#times-between-predicts) (`fusion::SplitInput`).
 - **Delayed horizon** (`fusion::DelayedHorizon`): run the filter a fixed `D` steps behind real
   time and propagate an output predictor to the present (the PX4 EKF2 approach), pulled toward
   the delayed estimate by a complementary correction. No snapshots and a fixed cost per step,

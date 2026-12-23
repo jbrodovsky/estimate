@@ -383,6 +383,56 @@ fn rollback() {
     assert!((nis.unwrap() - sum / 6.0).abs() < 1e-12);
 }
 
+/// The belief's mean and variance at the end.
+fn split_steps_page() -> Result<(f64, f64), FilterError> {
+    // --8<-- [start:split_steps]
+    use estimate::covariance::{Covariance, Dense};
+    use estimate::filter::{Filter, Predict, Update};
+    use estimate::fusion::{Models, Rollback, SplitInput};
+    use estimate::gaussian::{GaussianReport, Kf};
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, U1, Vector1};
+
+    /// A random walk whose variance grows by 2 per second. The input is a step's duration in ms.
+    struct Walk;
+    impl Models<Kf<Vector1<f64>>> for Walk {
+        type Input = u32;
+        type Measurement = f64;
+        type Report = GaussianReport<f64, U1>;
+        fn predict(&self, filter: &mut Kf<Vector1<f64>>, duration: &u32) -> Result<(), FilterError> {
+            let noise = Matrix1::new(2.0 * f64::from(*duration) / 1000.0);
+            let motion = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(0.0), noise)?;
+            filter.predict(&motion, &Vector1::zeros())
+        }
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+            let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
+            filter.update(&sensor, &Vector1::new(*position))
+        }
+    }
+    impl SplitInput<Kf<Vector1<f64>>, u32> for Walk {
+        fn split(&self, _duration: &u32, from: u32, at: u32, to: u32) -> Option<(u32, u32)> {
+            Some((at.checked_sub(from)?, to.checked_sub(at)?))
+        }
+    }
+
+    let filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    let mut estimator = Rollback::<_, _, u32, 8>::new(filter, Walk, 0).with_split_steps();
+    estimator.predict(100, 100)?;
+    estimator.predict(100, 200)?;
+    estimator.update(1.1, 130)?; // inside the second step, which becomes one of 30 ms and one of 70 ms
+    // --8<-- [end:split_steps]
+    let belief = estimator.belief();
+    Ok((belief.mean().x, belief.covariance().dense().x))
+}
+
+#[test]
+fn split_steps() {
+    let (mean, variance) = split_steps_page().unwrap();
+    // 1.26 is the variance after 130 ms, and the last 70 ms add 0.14.
+    assert!((mean - 1.1 * 1.26 / 1.76).abs() < 1e-12);
+    assert!((variance - (1.26 * 0.5 / 1.76 + 0.14)).abs() < 1e-12);
+}
+
 fn consistency_section() -> Result<bool, FilterError> {
     // --8<-- [start:consistency]
     use estimate::consistency::{RunningMean, chi_squared_bounds};
