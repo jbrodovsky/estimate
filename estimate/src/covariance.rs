@@ -557,7 +557,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$.
+    /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$: $y$ holds one, or
+    /// $y^\top S^{-1} y$ is too large for the scalar.
     ///
     /// # Examples
     ///
@@ -571,8 +572,7 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn nis(&self, innovation: &OVector<T, M>) -> Result<T, FilterError> {
-        let weighted_innovation = self.cholesky.solve(innovation);
-        finite(innovation.dot(&weighted_innovation))
+        squared_mahalanobis(innovation, &self.cholesky).ok_or(FilterError::NonFinite)
     }
 
     /// The log-likelihood of an innovation $y$ under $\mathcal{N}(0, S)$.
@@ -594,7 +594,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$.
+    /// [`FilterError::NonFinite`] if the result is a NaN or $\pm\infty$: $y$ holds one, or
+    /// $y^\top S^{-1} y$ is too large for the scalar.
     ///
     /// # Examples
     ///
@@ -908,8 +909,33 @@ fn finite<T: RealField>(value: T) -> Result<T, FilterError> {
     }
 }
 
+/// The squared Mahalanobis distance $e^\top \Sigma^{-1} e$, from the Cholesky factor of $\Sigma$.
+///
+/// ```math
+/// e^\top \Sigma^{-1} e = \lVert L^{-1} e \rVert^2, \qquad \Sigma = L L^\top
+/// ```
+///
+/// A sum of squares: it is never negative, and no step of it overflows unless the distance itself
+/// does. Forming $\Sigma^{-1} e$ first can overflow when the distance is finite, and loses digits to
+/// cancellation when $\Sigma$ is ill-conditioned.
+///
+/// `None` if the distance is not finite: $e$ holds a NaN or $\pm\infty$, or it is finite but too far
+/// away for the scalar.
+pub(crate) fn squared_mahalanobis<T: RealField, M: DimName>(
+    error: &OVector<T, M>,
+    cholesky: &Cholesky<T, M>,
+) -> Option<T>
+where
+    DefaultAllocator: Allocator<M> + Allocator<M, M>,
+{
+    // Only the lower triangle is read, which is all that is valid in a "dirty" factor.
+    let whitened = cholesky.l_dirty().solve_lower_triangular(error)?;
+    // An overflow in one row makes the later ones ±∞ or, through ∞ − ∞ and 0 · ∞, NaN.
+    Some(whitened.norm_squared()).filter(T::is_finite)
+}
+
 /// $\tfrac{1}{2} (P + P^\top)$.
-fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+pub(crate) fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
@@ -920,7 +946,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use nalgebra::{Matrix1, Matrix2, Matrix2x3, Matrix3, Matrix3x2, SMatrix, SVector, SymmetricEigen, Vector2};
+    use nalgebra::{
+        Matrix1, Matrix2, Matrix2x3, Matrix3, Matrix3x2, SMatrix, SVector, SymmetricEigen, Vector1, Vector2,
+    };
     use proptest::prelude::*;
 
     use super::{Covariance, Dense, FilterError, Gain};
@@ -1087,6 +1115,55 @@ mod tests {
             (representation.dense() - Matrix3::from_diagonal(&nalgebra::Vector3::new(0.5, 0.5, 1.0))).norm() < 1e-15
         );
         assert!((gain.nis(&Vector2::new(2.0, 0.0)).unwrap() - 2.0).abs() < 1e-15);
+    }
+
+    /// $S^{-1} y$ overflows here, but the NIS does not: it is $y^2 / S$, near the largest float.
+    #[test]
+    fn nis_is_finite_where_the_weighted_innovation_overflows() {
+        let double = Gain::new(Matrix1::new(0.0), Matrix1::new(1e-315_f64)).unwrap();
+        let nis = double.nis(&Vector1::new(1e-4)).unwrap();
+        assert!((nis / 1e307 - 1.0).abs() < 1e-6, "{nis}");
+        let log_likelihood = double.log_likelihood(&Vector1::new(1e-4)).unwrap();
+        assert!((log_likelihood / -0.5e307 - 1.0).abs() < 1e-6, "{log_likelihood}");
+
+        let single = Gain::new(Matrix1::new(0.0), Matrix1::new(1e-42_f32)).unwrap();
+        let nis = single.nis(&Vector1::new(0.01)).unwrap();
+        assert!((nis / 1e38 - 1.0).abs() < 1e-2, "{nis}");
+        assert!(single.log_likelihood(&Vector1::new(0.01)).unwrap().is_finite());
+    }
+
+    /// $S = L L^\top$ with $L = \begin{bmatrix} 1 & 0 \\ 1 & 2^{-26} \end{bmatrix}$ and $y = L v$, all
+    /// exact in `f64`, so the NIS is $\lVert v \rVert^2$. The terms of $y^\top (S^{-1} y)$ are $2^{26}$
+    /// times larger, so their sum loses digits to cancellation.
+    #[test]
+    fn nis_keeps_its_digits_when_s_is_ill_conditioned() {
+        let small = 2.0_f64.powi(-26);
+        let gain = Gain::new(Matrix2::zeros(), Matrix2::new(1.0, 1.0, 1.0, 1.0 + small * small)).unwrap();
+        let whitened = Vector2::new(699_051.0 * 2.0_f64.powi(-20), 9_586_981.0 * 2.0_f64.powi(-26));
+        let innovation = Vector2::new(whitened.x, whitened.x + small * whitened.y);
+        let nis = gain.nis(&innovation).unwrap();
+        assert!((nis / whitened.norm_squared() - 1.0).abs() < 1e-15, "{nis}");
+    }
+
+    /// A NIS past the largest float is an error, and so is an innovation that is not finite.
+    #[test]
+    fn nis_that_is_not_finite_is_an_error() {
+        // The first row of L⁻¹ y overflows, and the second row then computes ∞ − ∞.
+        let gain = Gain::new(Matrix2::zeros(), Matrix2::new(1e-300, 1e-151, 1e-151, 1.0)).unwrap();
+        for innovation in [
+            Vector2::new(1e200, 1e200),
+            Vector2::new(1e10, 0.0),
+            Vector2::new(f64::INFINITY, 0.0),
+            Vector2::new(0.0, f64::NEG_INFINITY),
+            Vector2::new(0.0, f64::NAN),
+        ] {
+            assert_eq!(gain.nis(&innovation), Err(FilterError::NonFinite), "{innovation}");
+            assert_eq!(
+                gain.log_likelihood(&innovation),
+                Err(FilterError::NonFinite),
+                "{innovation}"
+            );
+        }
     }
 
     /// Symmetrizing halves before adding, so a finite covariance near the largest float stays finite.

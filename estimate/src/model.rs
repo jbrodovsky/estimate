@@ -113,6 +113,7 @@ use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField}
 use rand_core::Rng;
 
 use crate::FilterError;
+use crate::covariance::{squared_mahalanobis, symmetrize};
 use crate::manifold::{Manifold, Tangent};
 
 /// The process (motion) model for state type `X`: names only the input type.
@@ -871,6 +872,8 @@ pub trait TransitionDensity<X>: ProcessModel<X> {
 /// \qquad r = z \boxminus h(x)
 /// ```
 ///
+/// $R$ is symmetrized first, as the Gaussian filters do with $S$.
+///
 /// A model with non-Gaussian noise (counts, outliers, several peaks) implements it directly.
 ///
 /// # Examples
@@ -965,13 +968,13 @@ where
         check_finite(measurement_noise.iter())?;
         let residual = measurement.boxminus(&predicted);
         check_finite(residual.iter())?;
-        let cholesky = Cholesky::new(measurement_noise).ok_or(FilterError::NotPositiveDefinite)?;
-        let mahalanobis = residual.dot(&cholesky.solve(&residual));
+        let cholesky = Cholesky::new(symmetrize(&measurement_noise)).ok_or(FilterError::NotPositiveDefinite)?;
+        let squared_distance = squared_mahalanobis(&residual, &cholesky).ok_or(FilterError::NonFinite)?;
         let log_2pi = T::two_pi().ln();
         // m log 2π, summed rather than multiplied so that m (a usize) needs no cast.
         let m_log_2pi = (0..<H::Z as Manifold>::Dim::DIM).fold(T::zero(), |sum, _| sum + log_2pi.clone());
         let half: T = nalgebra::convert(0.5);
-        let log_likelihood = -half * (mahalanobis + cholesky.ln_determinant() + m_log_2pi);
+        let log_likelihood = -half * (squared_distance + cholesky.ln_determinant() + m_log_2pi);
         if log_likelihood.is_finite() {
             Ok(log_likelihood)
         } else {
@@ -1249,7 +1252,7 @@ where
 }
 
 /// `Ok` if every value is finite.
-fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Result<(), FilterError> {
+pub(crate) fn check_finite<'a, T: RealField>(mut values: impl Iterator<Item = &'a T>) -> Result<(), FilterError> {
     if values.all(T::is_finite) {
         Ok(())
     } else {
@@ -1759,6 +1762,29 @@ mod tests {
             Broken.log_likelihood(&Vector1::new(-1.0), &Vector1::new(0.0)),
             Err(FilterError::NonFinite)
         );
+    }
+
+    /// $R^{-1} r$ overflows here, but $r^\top R^{-1} r$ does not.
+    #[test]
+    fn gaussian_likelihood_is_finite_where_the_weighted_residual_overflows() {
+        let double = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-315_f64)).unwrap();
+        let log_likelihood = double.log_likelihood(&Vector1::new(0.0), &Vector1::new(1e-4)).unwrap();
+        assert!((log_likelihood / -0.5e307 - 1.0).abs() < 1e-6, "{log_likelihood}");
+        let single = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(1e-42_f32)).unwrap();
+        let log_likelihood = single.log_likelihood(&Vector1::new(0.0), &Vector1::new(0.01)).unwrap();
+        assert!((log_likelihood / -0.5e38 - 1.0).abs() < 1e-2, "{log_likelihood}");
+    }
+
+    /// Both triangles of $R$ count, as in the Gaussian filters.
+    #[test]
+    fn gaussian_likelihood_symmetrizes_the_noise() {
+        let log_likelihood = |measurement_noise| {
+            LinearMeasurement::new(Matrix2::identity(), measurement_noise)?
+                .log_likelihood(&Vector2::zeros(), &Vector2::new(1.0, -2.0))
+        };
+        let expected = log_likelihood(Matrix2::new(2.0, 0.25, 0.25, 1.0)).unwrap();
+        assert_eq!(log_likelihood(Matrix2::new(2.0, 0.5, 0.0, 1.0)), Ok(expected));
+        assert_eq!(log_likelihood(Matrix2::new(2.0, 0.0, 0.5, 1.0)), Ok(expected));
     }
 
     #[test]
