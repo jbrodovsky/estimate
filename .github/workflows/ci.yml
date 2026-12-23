@@ -35,6 +35,20 @@ jobs:
         run: rustup toolchain install && rustup show
       - run: cargo fmt --all --check
 
+  deny:
+    name: dependencies (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup toolchain install && rustup show
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # No copyleft licenses, crates.io sources only, one copy of the crates that must be shared.
+      # Rules and reasons: deny.toml. Security advisories are in audit.yml.
+      - run: cargo deny --locked check bans licenses sources
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest
