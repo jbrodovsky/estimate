@@ -8,6 +8,16 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `EnsembleKalmanFilter` (#127):
+  - `Analysis::Adjustment` returns `NonFinite` when the observed variance overflows, instead of `Ok`
+    with the members unmoved. It no longer divides by that variance, so a tiny one neither fails nor
+    loses the update.
+  - With `So2` or `So3` measurements, both analyses move the whole ensemble the way the innovation
+    turns. Members more than a half turn from the measurement used to turn the other way.
+  - `covariance()` returns `NonFinite` when it overflows, instead of infinite entries.
+
 ## [0.4.1] - 2026-12-22
 
 Tools to tell whether a filter is working: a measurement gate, consistency statistics and health

@@ -101,24 +101,29 @@ pub enum Analysis {
     /// The stochastic EnKF: each member moves toward its own perturbed copy of the measurement.
     ///
     /// $x^i \boxplus K ((z \boxminus h(x^i)) + v^i)$ with $v^i \sim \mathcal{N}(0, R)$.
-    /// Simple, and correct in distribution, but the perturbations add sampling noise.
+    /// Simple, and correct in distribution, but the perturbations add sampling noise. On a rotation
+    /// group, $z \boxminus h(x^i)$ turns the way the ensemble mean's innovation $z \boxminus \bar z$
+    /// does, even where that is not the shortest way for a single member.
     #[default]
     PerturbedObservations,
     /// The ensemble adjustment Kalman filter (EAKF), deterministic and serial.
     ///
-    /// The measurement is whitened with $R = L L^\top$, then each whitened component
-    /// $y = (L^{-1} (h(x) \boxminus z))_j$ (observed value $0$, variance $1$) is assimilated in
-    /// turn. The observed ensemble is shifted and shrunk to the exact scalar posterior,
+    /// The measurement is whitened with $R = L L^\top$ about the mean prediction $\bar z$, then each
+    /// component $y = (L^{-1} (h(x) \boxminus \bar z))_j$ (observed value
+    /// $d = (L^{-1} (z \boxminus \bar z))_j$, variance $1$) is assimilated in turn. The observed
+    /// ensemble is shifted and shrunk to the exact scalar posterior,
     ///
     /// ```math
     /// \sigma_a^2 = \frac{\sigma^2}{\sigma^2 + 1}, \qquad
-    /// \bar y_a = \frac{\bar y}{\sigma^2 + 1}, \qquad
+    /// \bar y_a = \frac{\bar y + \sigma^2 d}{\sigma^2 + 1}, \qquad
     /// \Delta y^i = \bar y_a + \frac{\sigma_a}{\sigma} (y^i - \bar y) - y^i,
     /// ```
     ///
     /// and each member moves by regression, $x^i \boxplus \frac{\operatorname{cov}(x, y)}{\sigma^2}
-    /// \Delta y^i$. No perturbations, so less sampling noise at small $N$; the variant used in
-    /// epidemic forecasting. A correlated $R$ is handled by the whitening.
+    /// \Delta y^i$, computed without the division by $\sigma^2$. No perturbations, so less sampling
+    /// noise at small $N$; the variant used in epidemic forecasting. A correlated $R$ is handled by
+    /// the whitening, but a singular one is [`FilterError::NotPositiveDefinite`]. An ensemble so
+    /// wide next to the noise that $\sigma^2$ overflows is [`FilterError::NonFinite`].
     Adjustment,
 }
 
@@ -426,7 +431,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotConverged`] if the manifold mean does not converge.
+    /// [`FilterError::NotConverged`] if the manifold mean does not converge, and
+    /// [`FilterError::NonFinite`] if the mean or an entry of $P$ overflows.
     ///
     /// # Examples
     ///
@@ -450,6 +456,9 @@ where
         for member in members {
             let anomaly = member.boxminus(&mean);
             covariance.ger(sample_weight.clone(), &anomaly, &anomaly, T::one());
+        }
+        if !covariance.iter().all(T::is_finite) {
+            return Err(FilterError::NonFinite);
         }
         Ok(covariance)
     }
@@ -606,7 +615,12 @@ where
                 for member in updated.as_mut() {
                     let perturbation =
                         OVector::<T, <H::Z as Manifold>::Dim>::from_fn(|_, _| standard_normal(&mut self.rng));
-                    let residual = measurement.boxminus(&model.observe(member)) + &noise_root * perturbation;
+                    let residual = residual_beside_mean(
+                        measurement,
+                        &model.observe(member),
+                        &moments.predicted_mean,
+                        report.innovation(),
+                    ) + &noise_root * perturbation;
                     let next = member.boxplus(&(gain.kalman_gain() * residual));
                     check_state(&next)?;
                     *member = next;
@@ -616,7 +630,8 @@ where
                 adjust(
                     updated.as_mut(),
                     model,
-                    measurement,
+                    &moments.predicted_mean,
+                    report.innovation(),
                     &measurement_noise,
                     &self.mean_options,
                 )?;
@@ -661,11 +676,64 @@ where
     }
 }
 
+/// $z \boxminus h(x^i)$, turning the same way as the innovation $z \boxminus \bar z$.
+///
+/// When $z$ is nearly a half turn from $\bar z$, the shortest way from some members' predictions to
+/// $z$ goes round the other side, which would tear the ensemble apart. So the residual is taken from
+/// a point $m$ halfway between $h(x^i)$ and $z$, on the side where $\bar z$ is:
+///
+/// ```math
+/// \begin{aligned}
+/// m &= \bar z \boxplus \tfrac{1}{2} \left( (h(x^i) \boxminus \bar z) + (z \boxminus \bar z) \right), \\
+/// m &\leftarrow m \boxplus \tfrac{1}{2} \left( (h(x^i) \boxminus m) + (z \boxminus m) \right), \\
+/// r^i &= (z \boxminus m) - (h(x^i) \boxminus m)
+/// \end{aligned}
+/// ```
+///
+/// On a vector space $r^i = z - h(x^i)$ for any $m$. On a rotation group the tangent vector along a
+/// geodesic is the same at all of its points, so $r^i$ is $z \boxminus h(x^i)$ while that is the
+/// shortest way, and goes on growing past the half turn. The second line, a step of the mean of the
+/// two points, takes $m$ onto the geodesic where rotations do not commute.
+fn residual_beside_mean<Z: Manifold>(
+    measurement: &Z,
+    prediction: &Z,
+    predicted_mean: &Z,
+    innovation: &Tangent<Z>,
+) -> Tangent<Z>
+where
+    DefaultAllocator: Allocator<Z::Dim>,
+{
+    let half: Z::Scalar = nalgebra::convert(0.5);
+    let midpoint = predicted_mean.boxplus(&((prediction.boxminus(predicted_mean) + innovation) * half.clone()));
+    let midpoint = midpoint.boxplus(&((prediction.boxminus(&midpoint) + measurement.boxminus(&midpoint)) * half));
+    measurement.boxminus(&midpoint) - prediction.boxminus(&midpoint)
+}
+
 /// The serial EAKF analysis, one whitened measurement component at a time.
+///
+/// With $y^i$, $d$ and $\sigma^2$ as in [`Analysis::Adjustment`], and
+/// $\sigma_a / \sigma = 1 / \sqrt{\sigma^2 + 1}$, the observed increment has a factor $\sigma^2$,
+///
+/// ```math
+/// \Delta y^i = \sigma^2 \left( \frac{d - \bar y}{\sigma^2 + 1}
+///   - \frac{y^i - \bar y}{\sqrt{\sigma^2 + 1} \left( \sqrt{\sigma^2 + 1} + 1 \right)} \right),
+/// ```
+///
+/// which cancels the regression's division by it:
+///
+/// ```math
+/// x^i \leftarrow x^i \boxplus \operatorname{cov}(x, y) \left( \frac{d - \bar y}{\sigma^2 + 1}
+///   - \frac{y^i - \bar y}{\sqrt{\sigma^2 + 1} \left( \sqrt{\sigma^2 + 1} + 1 \right)} \right)
+/// ```
+///
+/// So $\sigma^2$ may be as small as it likes, zero included. Each component evaluates $h$ on the
+/// members as the ones before it left them. All of them keep the prior $\bar z$ as the base point,
+/// because the whitened components are independent in one tangent space, not across several.
 fn adjust<T, X, H>(
     members: &mut [X],
     model: &H,
-    measurement: &H::Z,
+    predicted_mean: &H::Z,
+    innovation: &Tangent<H::Z>,
     measurement_noise: &OMatrix<T, <H::Z as Manifold>::Dim, <H::Z as Manifold>::Dim>,
     mean_options: &MeanOptions<T>,
 ) -> Result<(), FilterError>
@@ -683,15 +751,16 @@ where
         .l();
     let sample_weight = unbiased_weight::<T>(members.len())?;
     let member_weight = T::one() / count_as_scalar(members.len())?;
-    // y = (L⁻¹ (h(x) ⊟ z))_component: observed value 0, variance 1.
-    let observed = |state: &X, component: usize| -> Result<T, FilterError> {
-        let residual = model.observe(state).boxminus(measurement);
+    // (L⁻¹ δ)_component, which has unit noise.
+    let whitened = |offset: &Tangent<H::Z>, component: usize| -> Result<T, FilterError> {
         lower
-            .solve_lower_triangular(&residual)
+            .solve_lower_triangular(offset)
             .and_then(|whitened| whitened.get(component).cloned())
             .filter(T::is_finite)
             .ok_or(FilterError::NonFinite)
     };
+    // y = (L⁻¹ (h(x) ⊟ z̄))_component.
+    let observed = |state: &X, component: usize| whitened(&model.observe(state).boxminus(predicted_mean), component);
     for component in 0..<H::Z as Manifold>::Dim::DIM {
         let mut observed_mean = T::zero();
         for member in members.iter() {
@@ -706,18 +775,20 @@ where
             observed_variance += deviation.clone() * deviation;
         }
         observed_variance *= sample_weight.clone();
-        if observed_variance <= T::zero() {
-            // The ensemble does not see this component: nothing to learn from it.
-            continue;
+        covariance *= sample_weight.clone();
+        // An infinite σ² would shrink every increment to zero, and pass for an update.
+        if !observed_variance.is_finite() || !covariance.iter().all(T::is_finite) {
+            return Err(FilterError::NonFinite);
         }
-        let regression = covariance * (sample_weight.clone() / observed_variance.clone());
         let denominator = observed_variance + T::one();
-        let posterior_mean = observed_mean.clone() / denominator.clone();
-        let shrink = (T::one() / denominator).sqrt();
+        let root = denominator.clone().sqrt();
+        let shift = (whitened(innovation, component)? - observed_mean.clone()) / denominator;
+        // 1 / (√(σ² + 1) (√(σ² + 1) + 1)), without a product that could overflow.
+        let shrink = T::one() / root.clone() / (root + T::one());
         for member in members.iter_mut() {
-            let value = observed(member, component)?;
-            let increment = posterior_mean.clone() + shrink.clone() * (value.clone() - observed_mean.clone()) - value;
-            let next = member.boxplus(&(&regression * increment));
+            let deviation = observed(member, component)? - observed_mean.clone();
+            let increment = shift.clone() - shrink.clone() * deviation;
+            let next = member.boxplus(&(&covariance * increment));
             check_state(&next)?;
             *member = next;
         }
@@ -768,15 +839,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix3, SMatrix, SVector, Vector1, Vector2, Vector3};
+    use nalgebra::allocator::Allocator;
+    use nalgebra::{
+        DefaultAllocator, Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix3, OMatrix, SMatrix, SVector, Vector1, Vector2,
+        Vector3,
+    };
     use rand_pcg::Pcg64Mcg;
 
-    use super::{Analysis, EnsembleKalmanFilter};
+    use super::{Analysis, EnsembleKalmanFilter, residual_beside_mean};
     use crate::FilterError;
     use crate::covariance::{Covariance, Dense};
-    use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
+    use crate::filter::{Estimate, Filter, InflateObserved, Predict, Update, UpdateReport};
     use crate::gaussian::Kf;
     use crate::manifold::Manifold;
+    use crate::manifold::so2::So2;
     use crate::manifold::so3::{Right, So3};
     use crate::model::{
         GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel,
@@ -1069,5 +1145,294 @@ mod tests {
         assert!((filter.estimate().unwrap() - Vector1::new(1.0)).norm() < 1e-12);
         assert_eq!(filter.belief().len(), 3);
         assert!(filter.clone().with_inflation(f64::NAN).is_err());
+    }
+
+    /// Every pair of components of a nonlinear measurement, with correlated noise.
+    struct Curved;
+
+    impl MeasurementModel<Vector2<f64>> for Curved {
+        type Z = Vector2<f64>;
+    }
+
+    impl GaussianMeasurement<Vector2<f64>> for Curved {
+        fn observe(&self, state: &Vector2<f64>) -> Vector2<f64> {
+            Vector2::new(state.x + 0.2 * state.y * state.y, state.x * state.y)
+        }
+        fn measurement_noise(&self, _state: &Vector2<f64>) -> Matrix2<f64> {
+            Matrix2::new(0.5, 0.2, 0.2, 0.3)
+        }
+    }
+
+    /// The EAKF as textbooks write it: the scalar posterior first, then a regression that divides
+    /// by the observed variance.
+    fn textbook_adjustment(members: &mut [Vector2<f64>], measurement: &Vector2<f64>) {
+        let count = members.iter().map(|_| 1.0).sum::<f64>();
+        let noise_root = Curved.measurement_noise(&Vector2::zeros()).cholesky().unwrap().l();
+        for component in 0..2 {
+            let observed: std::vec::Vec<f64> = members
+                .iter()
+                .map(|member| {
+                    let residual = Curved.observe(member) - measurement;
+                    noise_root.solve_lower_triangular(&residual).unwrap()[component]
+                })
+                .collect();
+            let observed_mean = observed.iter().sum::<f64>() / count;
+            let state_mean = members.iter().sum::<Vector2<f64>>() / count;
+            let (mut variance, mut covariance) = (0.0, Vector2::zeros());
+            for (member, value) in members.iter().zip(&observed) {
+                variance += (value - observed_mean).powi(2) / (count - 1.0);
+                covariance += (member - state_mean) * (value - observed_mean) / (count - 1.0);
+            }
+            let posterior_variance = variance / (variance + 1.0);
+            let posterior_mean = observed_mean / (variance + 1.0);
+            for (member, value) in members.iter_mut().zip(&observed) {
+                let moved = posterior_mean + (posterior_variance / variance).sqrt() * (value - observed_mean);
+                *member += covariance / variance * (moved - value);
+            }
+        }
+    }
+
+    /// The second component must see the members that the first has moved.
+    #[test]
+    fn adjustment_matches_the_textbook_equations() {
+        let mut rng = Pcg64Mcg::new(21);
+        let covariance = Matrix2::new(1.0, 0.3, 0.3, 0.5);
+        for (index, measurement) in [Vector2::new(1.5, 0.4), Vector2::new(-2.0, 3.0), Vector2::new(0.0, 0.0)]
+            .iter()
+            .enumerate()
+        {
+            let members = samples(&Vector2::new(1.0, -0.5), &covariance, 12, &mut rng);
+            let mut expected = members.clone();
+            textbook_adjustment(&mut expected, measurement);
+            let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(0))
+                .unwrap()
+                .with_analysis(Analysis::Adjustment);
+            filter.update(&Curved, measurement).unwrap();
+            for (member, expected) in filter.members().iter().zip(&expected) {
+                assert!(
+                    (member - expected).norm() < 1e-12,
+                    "case {index}: {member} vs {expected}"
+                );
+            }
+        }
+    }
+
+    /// On a linear problem the EAKF turns the sample moments into the Kalman posterior exactly.
+    #[test]
+    fn adjustment_gives_the_exact_kalman_posterior() {
+        let mut rng = Pcg64Mcg::new(8);
+        let sensor =
+            LinearMeasurement::new(Matrix2::new(1.0, 0.5, -0.3, 2.0), Matrix2::new(0.5, 0.2, 0.2, 0.3)).unwrap();
+        let members = samples(
+            &Vector2::new(1.0, -0.5),
+            &Matrix2::new(1.0, 0.3, 0.3, 0.5),
+            10,
+            &mut rng,
+        );
+        let mut filter = EnsembleKalmanFilter::new(members, rng)
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        let sample_covariance = Dense::new(filter.covariance().unwrap()).unwrap();
+        let mut kalman = Kf::new(filter.estimate().unwrap(), sample_covariance).unwrap();
+        let measurement = Vector2::new(2.5, -3.0);
+        filter.update(&sensor, &measurement).unwrap();
+        kalman.update(&sensor, &measurement).unwrap();
+        assert!((filter.estimate().unwrap() - kalman.belief().mean()).norm() < 1e-12);
+        let difference = filter.covariance().unwrap() - kalman.belief().covariance().dense();
+        assert!(difference.norm() < 1e-12, "{difference}");
+    }
+
+    /// The observed variance, in units of the noise, is past the largest float.
+    #[test]
+    fn adjustment_overflow_is_an_error() {
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0_f64), Matrix1::new(1e-300)).unwrap();
+        let members = [Vector1::new(0.0), Vector1::new(1e10)];
+        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        assert_eq!(
+            filter.update(&sensor, &Vector1::new(0.0)).err(),
+            Some(FilterError::NonFinite)
+        );
+        assert_eq!(filter.members(), members);
+
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0_f32), Matrix1::new(2e-38)).unwrap();
+        let members = [Vector1::new(0.0), Vector1::new(100.0)];
+        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        assert_eq!(
+            filter.update(&sensor, &Vector1::new(0.0)).err(),
+            Some(FilterError::NonFinite)
+        );
+        assert_eq!(filter.members(), members);
+
+        // The variance is finite, but the covariance with the second component is not.
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0_f64, 0.0), Matrix1::new(1e-240)).unwrap();
+        let members = [Vector2::new(0.0, 0.0), Vector2::new(1.0, 1e200)];
+        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        assert_eq!(
+            filter.update(&sensor, &Vector1::new(0.5)).err(),
+            Some(FilterError::NonFinite)
+        );
+        assert_eq!(filter.members(), members);
+    }
+
+    /// The members barely differ in what is observed, next to its noise.
+    #[test]
+    fn adjustment_handles_a_tiny_observed_variance() {
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0_f64, 0.0), Matrix1::new(1.0)).unwrap();
+        // The variance, 5e-321, is subnormal.
+        let members = [Vector2::new(0.0, 0.0), Vector2::new(1e-160, 1.0)];
+        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        filter.update(&sensor, &Vector1::new(0.0)).unwrap();
+        for (member, before) in filter.members().iter().zip(&members) {
+            assert!((member - before).norm() < 1e-15, "{member} vs {before}");
+        }
+
+        // The variance, 5e-17, vanishes next to the noise's 1, but not its covariance of 0.5 with
+        // the second component. The innovation is −1.
+        let members = [Vector2::new(1.0, 0.0), Vector2::new(1.0 + 1e-8, 1e8)];
+        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        let before = filter.estimate().unwrap();
+        filter.update(&sensor, &Vector1::new(0.0)).unwrap();
+        let shift = (filter.estimate().unwrap() - before).y;
+        assert!((shift + 0.5).abs() < 1e-7, "{shift}");
+
+        // The same in f32: a variance of 5e-9 and a covariance of 0.5.
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0_f32, 0.0), Matrix1::new(1.0)).unwrap();
+        let members = [Vector2::new(0.0, -5e3), Vector2::new(1e-4, 5e3)];
+        let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1))
+            .unwrap()
+            .with_analysis(Analysis::Adjustment);
+        filter.update(&sensor, &Vector1::new(-1.0)).unwrap();
+        let shift = filter.estimate().unwrap().y;
+        assert!((shift + 0.5).abs() < 1e-3, "{shift}");
+    }
+
+    /// The state itself, with this noise variance on every component.
+    struct Direct(f64);
+
+    impl<X> MeasurementModel<X> for Direct {
+        type Z = X;
+    }
+
+    impl<X> GaussianMeasurement<X> for Direct
+    where
+        X: Manifold<Scalar = f64>,
+        DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+    {
+        fn observe(&self, state: &X) -> X {
+            state.clone()
+        }
+        fn measurement_noise(&self, _state: &X) -> OMatrix<f64, X::Dim, X::Dim> {
+            OMatrix::<f64, X::Dim, X::Dim>::identity() * self.0
+        }
+    }
+
+    /// Headings a half turn or less from their mean behave like numbers on a line, also when some of
+    /// the members are more than a half turn from the measurement.
+    #[test]
+    fn headings_match_numbers_on_a_line() {
+        let sensor = Direct(0.05);
+        for analysis in [Analysis::PerturbedObservations, Analysis::Adjustment] {
+            // About 2.9 rad, so on both sides of ±π.
+            let line = [2.6, 2.7, 2.9, 3.1, 3.2].map(Vector1::new);
+            let headings = line.map(|angle| So2::from_radians(angle.x));
+            let mut on_line = EnsembleKalmanFilter::new(line, Pcg64Mcg::new(4))
+                .unwrap()
+                .with_analysis(analysis);
+            let mut on_circle = EnsembleKalmanFilter::new(headings, Pcg64Mcg::new(4))
+                .unwrap()
+                .with_analysis(analysis);
+            for turn in [3.0, -3.0, 0.5] {
+                let measurement = on_line.estimate().unwrap() + Vector1::new(turn);
+                let expected = on_line.update(&sensor, &measurement).unwrap();
+                let report = on_circle.update(&sensor, &So2::from_radians(measurement.x)).unwrap();
+                assert!((report.innovation() - expected.innovation()).norm() < 1e-9);
+                on_line.inflate_observed(&sensor, 4.0).unwrap();
+                on_circle.inflate_observed(&sensor, 4.0).unwrap();
+                for (heading, angle) in on_circle.members().iter().zip(on_line.members()) {
+                    let error = heading.boxminus(&So2::from_radians(angle.x)).norm();
+                    assert!(
+                        error < 1e-9,
+                        "{analysis:?}, turn {turn}: {} vs {}",
+                        heading.radians(),
+                        angle.x
+                    );
+                }
+                let difference = on_circle.covariance().unwrap() - on_line.covariance().unwrap();
+                assert!(difference.norm() < 1e-9, "{analysis:?}, turn {turn}: {difference}");
+            }
+        }
+    }
+
+    /// Attitudes spread about one axis, and measured nearly a half turn away about the same axis:
+    /// a gain of 1.8 / 2.8, so they turn by 1.93 rad.
+    #[test]
+    fn attitudes_turn_toward_a_measurement_near_a_half_turn_away() {
+        let start = Attitude::from_rotation_vector(&Vector3::new(0.3, -1.2, 0.8));
+        let axis = Vector3::new(2.0, -1.0, 2.0) / 3.0;
+        let members = [start.boxplus(&(axis * -0.3)), start.boxplus(&(axis * 0.3))];
+        let measurement = start.boxplus(&(axis * 3.0));
+        for analysis in [Analysis::PerturbedObservations, Analysis::Adjustment] {
+            for seed in 0..10 {
+                let mut filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(seed))
+                    .unwrap()
+                    .with_analysis(analysis);
+                filter.update(&Direct(0.1), &measurement).unwrap();
+                let expected = start.boxplus(&(axis * (3.0 * 1.8 / 2.8)));
+                // The perturbations have a standard deviation of 0.2 rad after the gain.
+                let (mean_bound, spread_bound) = match analysis {
+                    Analysis::Adjustment => (1e-9, 0.3 / 2.8_f64.sqrt() + 1e-9),
+                    Analysis::PerturbedObservations => (0.6, 0.9),
+                };
+                let mean = filter.estimate().unwrap();
+                assert!(mean.boxminus(&expected).norm() < mean_bound, "{analysis:?}");
+                for member in filter.members() {
+                    assert!(member.boxminus(&mean).norm() < spread_bound, "{analysis:?}");
+                }
+            }
+        }
+    }
+
+    /// Away from the half turn, the residual is $z \boxminus h(x^i)$, also where rotations do not
+    /// commute; past it, it keeps turning the ensemble's way.
+    #[test]
+    fn residual_continues_past_the_half_turn() {
+        let mut rng = Pcg64Mcg::new(17);
+        let mut direction = || Vector3::from_fn(|_, _| standard_normal::<f64, _>(&mut rng)).normalize();
+        let mean = Attitude::from_rotation_vector(&Vector3::new(0.3, -1.2, 0.8));
+        for turn in [0.1, 0.5, 1.0] {
+            for _ in 0..20 {
+                let (prediction, innovation) = (mean.boxplus(&(direction() * 0.5)), direction() * turn);
+                let measurement = mean.boxplus(&innovation);
+                let residual = residual_beside_mean(&measurement, &prediction, &mean, &innovation);
+                let error = (residual - measurement.boxminus(&prediction)).norm();
+                assert!(error < 1e-3 * turn, "turn {turn}: {error}");
+            }
+        }
+        let [mean, prediction, measurement] = [0.0_f64, -0.3, 3.0].map(So2::from_radians);
+        let residual = residual_beside_mean(&measurement, &prediction, &mean, &Vector1::new(3.0));
+        assert!((residual.x - 3.3).abs() < 1e-12);
+        let [mean, prediction, measurement] = [2.0, -3.0, 1e6].map(Vector1::new);
+        let residual = residual_beside_mean(&measurement, &prediction, &mean, &(measurement - mean));
+        assert_eq!(residual, Vector1::new(1e6 + 3.0));
+    }
+
+    #[test]
+    fn covariance_overflow_is_an_error() {
+        let members = [Vector1::new(-1e200_f64), Vector1::new(1e200)];
+        let filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1)).unwrap();
+        assert_eq!(filter.covariance(), Err(FilterError::NonFinite));
+        let members = [Vector1::new(-1e30_f32), Vector1::new(1e30)];
+        let filter = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(1)).unwrap();
+        assert_eq!(filter.covariance(), Err(FilterError::NonFinite));
     }
 }
