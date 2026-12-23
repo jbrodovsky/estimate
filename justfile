@@ -46,7 +46,7 @@ fmt-fix:
     cargo fmt --all
 
 # Rules and reasons are in deny.toml. Needs `cargo install cargo-deny`.
-# dependencies: no copyleft licenses, crates.io sources only, one copy of the shared crates.
+# dependencies: no GPL, LGPL or AGPL, crates.io sources only, one copy of the shared crates.
 deny:
     cargo deny --locked check bans licenses sources
 
