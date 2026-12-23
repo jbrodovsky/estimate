@@ -8,6 +8,17 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `So3` accepts every finite rotation vector (#129). One whose length is above the largest scalar
+  gave a NaN quaternion, in `from_rotation_vector` and in $\boxplus$; it now gives a unit
+  quaternion about the right axis. Shorter vectors give the same result as before, to rounding.
+- `So2::from_degrees` and `So3::from_axis_degrees` no longer overflow to NaN for angles above
+  $1/\pi$ of the largest scalar, and round less for all others (#129).
+- `manifold::weighted_mean` returns `MeanError::NonFinite` when its last step carries the mean to
+  NaN or $\pm\infty$, instead of returning that mean. Its documentation now says that the start
+  comes back when there are no points or every weight is zero (#129).
+
 ## [0.4.1] - 2026-12-22
 
 Tools to tell whether a filter is working: a measurement gate, consistency statistics and health
