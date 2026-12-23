@@ -106,7 +106,9 @@ pub enum FilterError {
     /// A time does not match a step the filter took.
     ///
     /// Raised by [`Rollback`](crate::fusion::Rollback) for a measurement stamped between stored
-    /// step times or after the latest one, and for a predict to a time before the latest.
+    /// step times or after the latest one, and for a predict to a time before the latest. A
+    /// measurement between step times is accepted if the model can split the step
+    /// ([`SplitInput`](crate::fusion::SplitInput)).
     UnalignedTime,
     /// A fixed-capacity buffer has no free slot.
     ///

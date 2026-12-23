@@ -1180,9 +1180,9 @@ mod tests {
         assert!(single.log_likelihood(&Vector1::new(0.01)).unwrap().is_finite());
     }
 
-    /// $S = L L^\top$ with $L = \begin{bmatrix} 1 & 0 \\ 1 & 2^{-26} \end{bmatrix}$ and $y = L v$, all
-    /// exact in `f64`, so the NIS is $\lVert v \rVert^2$. The terms of $y^\top (S^{-1} y)$ are $2^{26}$
-    /// times larger, so their sum loses digits to cancellation.
+    /// $S = L L^\top$, where the rows of $L$ are $(1, 0)$ and $(1, 2^{-26})$, and $y = L v$, all exact
+    /// in `f64`, so the NIS is $\lVert v \rVert^2$. The terms of $y^\top (S^{-1} y)$ are $2^{26}$ times
+    /// larger, so their sum loses digits to cancellation.
     #[test]
     fn nis_keeps_its_digits_when_s_is_ill_conditioned() {
         let small = 2.0_f64.powi(-26);

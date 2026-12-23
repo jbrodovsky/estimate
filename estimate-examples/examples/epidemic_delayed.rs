@@ -69,7 +69,7 @@ use std::path::PathBuf;
 use estimate::FilterError;
 use estimate::filter::{Filter, Predict, Update};
 use estimate::fusion::{Models, Rollback};
-use estimate::particle::{Particle, ParticleFilter};
+use estimate::particle::{Particle, ParticleFilter, ParticleReport};
 use estimate_examples::epidemic::{
     DelayedReports, Outbreak, Parameters, ReportingDelay, Reports, Scenario, SeirChain, log_space_belief,
     positive_compartments, weighted_quantiles,
@@ -155,13 +155,14 @@ struct Surveillance {
 impl Models<ParticleFilterSeir> for Surveillance {
     type Input = ();
     type Measurement = Reports;
+    type Report = ParticleReport<f64>;
 
     fn predict(&self, filter: &mut ParticleFilterSeir, _input: &()) -> Result<(), FilterError> {
         filter.predict(&self.chain, &())
     }
 
-    fn update(&self, filter: &mut ParticleFilterSeir, reports: &Reports) -> Result<(), FilterError> {
-        filter.update(&self.reports, reports).map(|_| ())
+    fn update(&self, filter: &mut ParticleFilterSeir, reports: &Reports) -> Result<Self::Report, FilterError> {
+        filter.update(&self.reports, reports)
     }
 }
 // --8<-- [end:models]

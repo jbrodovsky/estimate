@@ -216,10 +216,10 @@ This page records the decisions that shape the code.
     before it (or, as the oldest entry, with the horizon), so a late measurement always restarts
     at a predict.
     **Time** is a user type `Time: PartialOrd + Copy`. A late measurement must be stamped with a
-    time the filter was at (a stored step or the horizon); splitting a predict interval is left
-    to the model. **Models** are not stored: the user implements `fusion::Models<F>` once, with
+    time the filter was at (a stored step or the horizon), unless the model can split a predict
+    (35). **Models** are not stored: the user implements `fusion::Models<F>` once, with
     `Input` and `Measurement` types (an enum over sensors) and `predict`/`update` that match on
-    them, so replay is static dispatch. Updates' reports are dropped. A late measurement
+    them, so replay is static dispatch. Updates' reports reach the caller once (34). A late measurement
     restores the snapshot, updates, replays later steps and inserts itself; if the ring is full
     and it would be the oldest entry, it is folded into the snapshots and not kept. On a failed
     replay the overwritten snapshots are recomputed from the original, so `Models` must be
@@ -339,9 +339,9 @@ This page records the decisions that shape the code.
       to form $G$, an exception to decision 10 on the rare path only. The EnKF moves its members instead,
       $a_i \leftarrow a_i + (\sqrt{\alpha} - 1)\, G M^{+} \zeta_i$, which gives the same covariance.
     - **Replay:** the count of failures belongs to the snapshot, so the caller wraps one struct with the
-      filter and its gates in `Rollback`. A rejection is `Ok(())` from `Models::update`, so a replay
-      carries on past it and no late measurement is lost. `fusion` needed no change; an `Err`, `Gated`
-      included, still fails the late measurement.
+      filter and its gates in `Rollback`. A rejection is `Ok` from `Models::update`, with the
+      `GateOutcome` as its report (34), so a replay carries on past it and no late measurement is lost.
+      An `Err`, `Gated` included, still fails the late measurement.
     - Rejected: a threshold inside each filter (one cannot suit every sensor), and a wrapper that is
       itself a `Filter` (it would tie one gate to one filter and hide the outcome).
 33. **Health checks (#107):** `health` has independent pieces: `NisMonitor<T, M, W>` (one per stream),
@@ -364,6 +364,64 @@ This page records the decisions that shape the code.
       variance is not: unlimited means unlimited.
     - The checks only observe, count updates and not time, and say `Undecided` until the window is full.
       The condition number of $P$ was rejected, since it depends on units.
+34. **Reports of late measurements (#112):** `fusion::Models` has an associated `Report`, returned by
+    `update`, and the wrappers pass each measurement's report to the caller once, with its final value.
+    It has no bound, so a `GateOutcome`, an enum over sensors or `()` all work.
+    - **`Rollback` reports when final, and only then.** A replay changes the report of every update
+      after the late one, so a value at first use is provisional, and counting it is the mistake to
+      prevent. A caller who wants it anyway can keep the last report in the struct with the filter.
+      Rejected: both with a marker, which makes every caller filter, and which is easy to overlook.
+    - **Final** means that nothing can be fused before it any more. A late measurement goes after every
+      step at or before its time, so that is when the predict before it leaves the history, which moves
+      the horizon to its time; at once for a measurement stamped at the horizon, for one folded into the
+      snapshots (25), and with `N = 0`. `flush` empties the history at the end of a run.
+      `DelayedHorizon` fuses each measurement once, so its reports are final as they come.
+    - **Nothing is stored.** The snapshot of the predict that leaves is run again through it and the
+      updates after it, which repeats the last replay exactly because `Models` is deterministic (25). So
+      the wrappers keep their size, equality and bounds, a failed replay has no reports to undo, and only
+      calls that ask for reports pay: one predict and its updates per step that has any. Rejected: a
+      report in each history entry. `update_batch` stores its measurements only after the replay has
+      succeeded, so there is no place to keep an unlimited number of their reports without allocating.
+    - **A callback, `FnMut(Report, Time)`,** in new methods beside the old ones: `predict_with`,
+      `update_with`, `update_batch_with`, `step_with`, `measure_with`. It is called after everything
+      that can fail, in order of time, so an `Err` has reported nothing. Rejected: a return value, since
+      one batch can finalize any number of reports, and it would change every signature; a queue in the
+      wrapper, which needs a capacity that a batch can exceed, and then an error or a lost report; and a
+      hook on `Models`, which would put the caller's statistics inside a value that must behave the same
+      on every replay. The price is a second name for each method, and that calling the plain one drops
+      the reports that become final in it.
+    - **`StepReport` does not count gated measurements apart.** `fused` counts every `Ok`, `rejected`
+      every `Err`. Telling a gated one apart needs a trait bound on `Report`, which every model would
+      pay for, and the report itself says so already. A failed update has no report, only the count.
+35. **Measurements between predicts (#112):** the capability `fusion::SplitInput<F, Time>: Models<F>`
+    splits the input of a step from `from` to `to` at a time `at` between them, or returns `None`
+    (`UnalignedTime`). `with_split_steps()` switches it on for either wrapper. A model without it, and
+    a wrapper that does not ask, behave as before and need no new code.
+    - **What the model guarantees.** The two parts do what the whole step does,
+      $f(f(x, u_1), u_2) = f(x, u)$ and $F_2 Q(u_1) F_2^\top + Q(u_2) = Q(u)$; a part can be split
+      again, with the same result in any order; and splitting is deterministic. No wrapper can check
+      the first. If it fails, the result is still that of a run split there from the start. `split` gets
+      the three times and not a fraction: differences of times do not depend on the order of the splits,
+      while a product of fractions does in its last bits.
+    - **In `Rollback` a split predict uses a history slot.** The history is then exactly that of a run
+      split from the start, so equality, later late measurements and reports (34) need no new case. In a
+      full history the oldest steps fall off as for any stored step, so one such measurement can drop two.
+      Rejected: one entry with the measurements inside it, which every replay would split again, and
+      which has no snapshot between the parts; and an error when full, since a ring that is full is the
+      normal state.
+    - **In `DelayedHorizon` it uses none.** The measurement waits with its own time, and the delayed
+      filter splits its predict when it gets there. `D` counts whole steps, as before. Splitting on
+      arrival was rejected, because the input ring has no room for a second part. The second part can fail
+      after the first has worked, so the step runs on a copy of the filter, and again to report. An input
+      replaced through `oldest_input_mut` that no longer splits costs the measurement, counted as rejected,
+      and not the step.
+    - **A type parameter with a default** says which: `Rollback<F, M, Time, N, S = WholeSteps>`, or
+      `SplitSteps`. The choice is static, and a wrapper with whole steps does not carry the code (2-state
+      `f32` KF on a Cortex-M4F: 6.0 kB against 6.5 kB with splits). Rejected: a function pointer set by
+      `with_split_steps`, which saves three public names but is a dynamic call and puts the code into every
+      firmware; a provided method on `Models`, which cannot name the wrapper's `Time`; separate methods
+      bounded by `SplitInput`, which would double the ones of (34); and an explicit `split(time)`, which
+      costs a second replay and leaves the split behind if the update then fails.
 
 ## Constraints
 

@@ -304,28 +304,31 @@ fn rao_blackwellized() {
     assert!(rao_blackwellized_page().unwrap() > 0.9);
 }
 
-fn rollback_page() -> Result<f64, FilterError> {
+/// The mean at the end of the run, the average NIS and how many fixes it is over.
+fn rollback_page() -> Result<(f64, Option<f64>, u32), FilterError> {
     // --8<-- [start:rollback]
+    use estimate::consistency::RunningMean;
     use estimate::covariance::Dense;
     use estimate::filter::{Filter, Predict, Update};
     use estimate::fusion::{Models, Rollback};
-    use estimate::gaussian::Kf;
+    use estimate::gaussian::{GaussianReport, Kf};
     use estimate::model::{LinearMeasurement, LinearProcess};
-    use nalgebra::{Matrix1, Vector1};
+    use nalgebra::{Matrix1, U1, Vector1};
 
     /// How to replay: which model each stored input and measurement goes to.
     struct Walk {
-        motion: LinearProcess<f64, nalgebra::U1, nalgebra::U1>,
-        sensor: LinearMeasurement<f64, nalgebra::U1, nalgebra::U1>,
+        motion: LinearProcess<f64, U1, U1>,
+        sensor: LinearMeasurement<f64, U1, U1>,
     }
     impl Models<Kf<Vector1<f64>>> for Walk {
         type Input = ();
         type Measurement = f64;
+        type Report = GaussianReport<f64, U1>;
         fn predict(&self, filter: &mut Kf<Vector1<f64>>, _input: &()) -> Result<(), FilterError> {
             filter.predict(&self.motion, &Vector1::zeros())
         }
-        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<(), FilterError> {
-            filter.update(&self.sensor, &Vector1::new(*position)).map(|_| ())
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+            filter.update(&self.sensor, &Vector1::new(*position))
         }
     }
 
@@ -341,15 +344,93 @@ fn rollback_page() -> Result<f64, FilterError> {
     estimator.predict((), 2)?;
     estimator.predict((), 3)?;
     estimator.update(1.1, 1)?; // stamped t = 1, arrives at t = 3: same belief as on time
-    let mean = estimator.belief().mean();
+    let mean = estimator.belief().mean().x;
     // --8<-- [end:rollback]
-    Ok(mean.x)
+
+    // --8<-- [start:rollback_reports]
+    // Average the NIS over the run, with each fix counted once and at its final value.
+    let mut average = RunningMean::new();
+    let mut count = |report: GaussianReport<f64, U1>, _time| {
+        let _ = average.update(report.nis()); // refuses only a value that is not finite
+    };
+    for (time, stamp, late_fix) in [(4, 2, 1.0), (5, 3, 0.7), (6, 4, 1.3), (7, 5, 1.2), (8, 6, 0.8)] {
+        // Reports the fixes that no older one can change any more: here, the first ones.
+        estimator.predict_with((), time, &mut count)?;
+        estimator.update_with(late_fix, stamp, &mut count)?; // two steps late
+    }
+    estimator.flush(&mut count); // the run is over: the rest
+    // --8<-- [end:rollback_reports]
+    Ok((mean, average.mean(), average.count()))
 }
 
 #[test]
 fn rollback() {
+    let (mean, nis, count) = rollback_page().unwrap();
     // K = 1.1 / (1.1 + 0.5), and the walk then predicts no change.
-    assert!((rollback_page().unwrap() - 1.1 * 1.1 / 1.6).abs() < 1e-12);
+    assert!((mean - 1.1 * 1.1 / 1.6).abs() < 1e-12);
+
+    // The scalar filter by hand, with every fix on time, which the reports must match.
+    let (mut mean, mut variance, mut sum) = (0.0_f64, 1.0_f64, 0.0_f64);
+    let fixes = [1.1, 1.0, 0.7, 1.3, 1.2, 0.8];
+    for fix in fixes {
+        variance += 0.1;
+        let innovation_variance = variance + 0.5;
+        sum += (fix - mean).powi(2) / innovation_variance;
+        mean += variance / innovation_variance * (fix - mean);
+        variance *= 0.5 / innovation_variance;
+    }
+    assert_eq!(count, 6);
+    assert!((nis.unwrap() - sum / 6.0).abs() < 1e-12);
+}
+
+/// The belief's mean and variance at the end.
+fn split_steps_page() -> Result<(f64, f64), FilterError> {
+    // --8<-- [start:split_steps]
+    use estimate::covariance::{Covariance, Dense};
+    use estimate::filter::{Filter, Predict, Update};
+    use estimate::fusion::{Models, Rollback, SplitInput};
+    use estimate::gaussian::{GaussianReport, Kf};
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, U1, Vector1};
+
+    /// A random walk whose variance grows by 2 per second. The input is a step's duration in ms.
+    struct Walk;
+    impl Models<Kf<Vector1<f64>>> for Walk {
+        type Input = u32;
+        type Measurement = f64;
+        type Report = GaussianReport<f64, U1>;
+        fn predict(&self, filter: &mut Kf<Vector1<f64>>, duration: &u32) -> Result<(), FilterError> {
+            let noise = Matrix1::new(2.0 * f64::from(*duration) / 1000.0);
+            let motion = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(0.0), noise)?;
+            filter.predict(&motion, &Vector1::zeros())
+        }
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+            let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.5))?;
+            filter.update(&sensor, &Vector1::new(*position))
+        }
+    }
+    impl SplitInput<Kf<Vector1<f64>>, u32> for Walk {
+        fn split(&self, _duration: &u32, from: u32, at: u32, to: u32) -> Option<(u32, u32)> {
+            Some((at.checked_sub(from)?, to.checked_sub(at)?))
+        }
+    }
+
+    let filter = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    let mut estimator = Rollback::<_, _, u32, 8>::new(filter, Walk, 0).with_split_steps();
+    estimator.predict(100, 100)?;
+    estimator.predict(100, 200)?;
+    estimator.update(1.1, 130)?; // inside the second step, which becomes one of 30 ms and one of 70 ms
+    // --8<-- [end:split_steps]
+    let belief = estimator.belief();
+    Ok((belief.mean().x, belief.covariance().dense().x))
+}
+
+#[test]
+fn split_steps() {
+    let (mean, variance) = split_steps_page().unwrap();
+    // 1.26 is the variance after 130 ms, and the last 70 ms add 0.14.
+    assert!((mean - 1.1 * 1.26 / 1.76).abs() < 1e-12);
+    assert!((variance - (1.26 * 0.5 / 1.76 + 0.14)).abs() < 1e-12);
 }
 
 fn consistency_section() -> Result<bool, FilterError> {
