@@ -923,10 +923,15 @@ fn residual<X: Clone, T: RealField, R: Rng + ?Sized>(
     walk_ascending(source, remainder, points, writer)
 }
 
-/// Normalizes log weights in place with log-sum-exp and returns $\log \sum_i w^i$.
-pub(crate) fn normalize<X, T: RealField>(particles: &mut [Particle<X, T>]) -> Result<T, FilterError> {
+/// The largest log weight, $\max_i \log w^i$: the finite scale that log-sum-exp needs.
+///
+/// # Errors
+///
+/// [`FilterError::NonFinite`] if a log weight is NaN or $+\infty$, and [`FilterError::Degenerate`] if
+/// there are no particles or every log weight is $-\infty$.
+fn largest_log_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> Result<T, FilterError> {
     let mut largest: Option<T> = None;
-    for particle in particles.iter() {
+    for particle in particles {
         let log_weight = &particle.log_weight;
         if is_nan_or_positive_infinity(log_weight) {
             return Err(FilterError::NonFinite);
@@ -936,20 +941,32 @@ pub(crate) fn normalize<X, T: RealField>(particles: &mut [Particle<X, T>]) -> Re
             _ => log_weight.clone(),
         });
     }
-    let largest = largest.ok_or(FilterError::Degenerate)?;
-    if !largest.is_finite() {
-        // Every log weight is −∞.
-        return Err(FilterError::Degenerate);
-    }
-    let sum = particles.iter().fold(T::zero(), |sum, particle| {
-        sum + (particle.log_weight.clone() - largest.clone()).exp()
-    });
-    let log_sum = largest + sum.ln();
+    // Not finite: every log weight is −∞.
+    largest.filter(T::is_finite).ok_or(FilterError::Degenerate)
+}
+
+/// Normalizes log weights in place with log-sum-exp and returns $\log \sum_i w^i$.
+///
+/// ```math
+/// \log w^i \leftarrow (\log w^i - m) - \log \textstyle\sum_j e^{\log w^j - m}, \qquad m = \max_j \log w^j
+/// ```
+///
+/// $m$ is subtracted first, on its own. Next to a large $m$ the log of the sum rounds away, and the
+/// weights would each become one.
+pub(crate) fn normalize<X, T: RealField>(particles: &mut [Particle<X, T>]) -> Result<T, FilterError> {
+    let largest = largest_log_weight(particles)?;
+    let log_relative_sum = particles
+        .iter()
+        .fold(T::zero(), |sum, particle| {
+            sum + (particle.log_weight.clone() - largest.clone()).exp()
+        })
+        .ln();
+    let log_sum = largest.clone() + log_relative_sum.clone();
     if !log_sum.is_finite() {
         return Err(FilterError::NonFinite);
     }
     for particle in particles.iter_mut() {
-        particle.log_weight -= log_sum.clone();
+        particle.log_weight = (particle.log_weight.clone() - largest.clone()) - log_relative_sum.clone();
     }
     Ok(log_sum)
 }
@@ -1003,9 +1020,10 @@ mod tests {
     use std::vec::Vec;
 
     use nalgebra::{Matrix1, Vector1};
+    use proptest::prelude::*;
     use rand_pcg::Pcg64Mcg;
 
-    use super::{Particle, ParticleFilter, Resampling, resample};
+    use super::{Particle, ParticleFilter, Resampling, normalize, resample};
     use crate::FilterError;
     use crate::covariance::{Covariance, Dense};
     use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
@@ -1014,6 +1032,7 @@ mod tests {
     use crate::model::{
         Likelihood, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, SampleProcess, standard_normal,
     };
+    use crate::test_models::scalar;
 
     /// Heap storage, as a desktop caller would bring.
     type ParticleVec<X> = Vec<Particle<X, f64>>;
@@ -1261,5 +1280,58 @@ mod tests {
         let mean = filter.estimate().unwrap();
         assert!((mean.radians().abs() - PI).abs() < 1e-9, "{}", mean.radians());
         assert!((filter.highest_weight_state().unwrap().radians() - (PI - 0.1)).abs() < 1e-12);
+    }
+
+    /// Particles whose state is their index.
+    fn indexed<T: Copy>(log_weights: &[T]) -> Vec<Particle<usize, T>> {
+        log_weights
+            .iter()
+            .enumerate()
+            .map(|(state, log_weight)| Particle {
+                state,
+                log_weight: *log_weight,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn equal_particles_stay_equal_under_a_very_unlikely_measurement() {
+        // log p(z | x) = −1.125e8, where neighbouring `f32`s are 8 apart: ln 4 is lost next to it.
+        let particles = [Particle::new(Vector1::new(0.0_f32)); 4];
+        let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(1)).unwrap();
+        let sensor = LinearMeasurement::new(Matrix1::new(1.0_f32), Matrix1::new(1.0)).unwrap();
+        let report = filter.update(&sensor, &Vector1::new(15_000.0)).unwrap();
+        assert!((report.effective_sample_size() - 4.0).abs() < 1e-5, "{report:?}");
+        assert!((report.effective_fraction() - 1.0).abs() < 1e-5, "{report:?}");
+        assert!(!report.resampled());
+        assert!((report.log_marginal_likelihood() + 1.125e8).abs() <= 8.0, "{report:?}");
+        for particle in filter.belief() {
+            assert!((particle.log_weight + 4.0_f32.ln()).abs() < 1e-6, "{particle:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn normalized_weights_sum_to_one_whatever_the_offset(
+            log_weights in prop::collection::vec(prop_oneof![4 => -30.0..0.0_f64, 1 => Just(f64::NEG_INFINITY)], 0..50),
+            mantissa in -1.0..1.0_f64,
+            exponent in 0..37_i32,
+        ) {
+            let offset = mantissa * 10.0_f64.powi(exponent);
+            // At least one particle is alive.
+            let shifted = || log_weights.iter().chain([&0.0]).map(|log_weight| log_weight + offset);
+            let mut double = indexed(&shifted().collect::<Vec<f64>>());
+            let largest = shifted().fold(f64::NEG_INFINITY, f64::max);
+            let relative_sum: f64 = shifted().map(|log_weight| (log_weight - largest).exp()).sum();
+            let evidence = normalize(&mut double).unwrap();
+            prop_assert!((evidence - (largest + relative_sum.ln())).abs() <= 1e-14 * largest.abs() + 1e-13);
+            let sum: f64 = double.iter().map(|particle| particle.log_weight.exp()).sum();
+            prop_assert!((sum - 1.0).abs() < 1e-13, "{sum}");
+
+            let mut single = indexed(&shifted().map(scalar::<f32>).collect::<Vec<f32>>());
+            normalize(&mut single).unwrap();
+            let sum: f32 = single.iter().map(|particle| particle.log_weight.exp()).sum();
+            prop_assert!((sum - 1.0).abs() < 1e-5, "{sum}");
+        }
     }
 }

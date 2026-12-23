@@ -660,10 +660,14 @@ impl<T: RealField> LogSumExp<T> {
 }
 
 /// Normalizes log-probabilities in place and returns $\log \sum_j p(j)$.
+///
+/// ```math
+/// \log p(j) \leftarrow (\log p(j) - m) - \log \textstyle\sum_i e^{\log p(i) - m}, \qquad m = \max_i \log p(i)
+/// ```
+///
+/// $m$ is subtracted first, on its own. Next to a large $m$ the log of the sum rounds away, and the
+/// probabilities would each become one.
 fn normalize<T: RealField>(log_probabilities: &mut [T]) -> Result<T, FilterError> {
-    if log_probabilities.is_empty() {
-        return Err(FilterError::Degenerate);
-    }
     let mut sum = LogSumExp::default();
     for log_probability in log_probabilities.iter() {
         if is_nan_or_positive_infinity(log_probability) {
@@ -671,15 +675,13 @@ fn normalize<T: RealField>(log_probabilities: &mut [T]) -> Result<T, FilterError
         }
         sum.add(log_probability.clone());
     }
-    let log_total = sum.total();
-    if !log_total.is_finite() {
-        // Every cell is −∞: the measurement is impossible under every cell.
-        return Err(FilterError::Degenerate);
-    }
+    // None: there are no cells, or the measurement is impossible under every cell.
+    let largest = sum.largest.ok_or(FilterError::Degenerate)?;
+    let log_scaled_sum = sum.scaled_sum.ln();
     for log_probability in log_probabilities.iter_mut() {
-        *log_probability -= log_total.clone();
+        *log_probability = (log_probability.clone() - largest.clone()) - log_scaled_sum.clone();
     }
-    Ok(log_total)
+    Ok(largest + log_scaled_sum)
 }
 
 /// NaN or $+\infty$: not a usable log-probability ($-\infty$ is, as probability zero).
@@ -964,5 +966,43 @@ mod tests {
         let empty: [f64; 0] = [];
         assert_eq!(HistogramFilter::new(empty), Err(FilterError::Degenerate));
         assert_eq!(HistogramFilter::new([f64::NAN]), Err(FilterError::NonFinite));
+    }
+
+    #[test]
+    fn equal_cells_stay_equal_at_any_magnitude() {
+        // ln 4 is lost next to these: neighbouring floats are 8, 16 and 1.5e284 apart.
+        for magnitude in [-1e8_f32, 1e8] {
+            let filter = HistogramFilter::new([magnitude; 4]).unwrap();
+            for cell in 0..4 {
+                assert!((filter.probability(cell).unwrap() - 0.25).abs() < 1e-7, "{filter:?}");
+            }
+        }
+        for magnitude in [-1e17_f64, 1e300] {
+            let filter = HistogramFilter::new([magnitude, f64::NEG_INFINITY, magnitude]).unwrap();
+            assert!((filter.probability(0).unwrap() - 0.5).abs() < 1e-15, "{filter:?}");
+            assert_eq!(filter.probability(1), Ok(0.0));
+        }
+    }
+
+    /// The same log-likelihood in every cell.
+    struct Constant(f32);
+    impl MeasurementModel<usize> for Constant {
+        type Z = ();
+    }
+    impl Likelihood<usize> for Constant {
+        type Scalar = f32;
+        fn log_likelihood(&self, _cell: &usize, _z: &()) -> Result<f32, FilterError> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_very_unlikely_measurement_keeps_the_probabilities_normalized() {
+        let mut filter = HistogramFilter::new([0.0_f32; 4]).unwrap();
+        let report = filter.update(&Constant(-1e8), &()).unwrap();
+        assert!((report.log_marginal_likelihood() + 1e8).abs() <= 8.0, "{report:?}");
+        for cell in 0..4 {
+            assert!((filter.probability(cell).unwrap() - 0.25).abs() < 1e-7, "{filter:?}");
+        }
     }
 }
