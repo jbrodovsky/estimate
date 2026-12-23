@@ -19,7 +19,9 @@
 //! ordered. A late measurement must be stamped with a time the filter was at, the time of a stored
 //! predict or the horizon; the wrapper does not split a predict interval, since only the model
 //! knows how. With floating-point times, stamp measurements with the exact value passed to
-//! `predict`.
+//! `predict`. Time never runs backwards, and a wrapper cannot tell a wrong time from a right one:
+//! after a step to a time far in the future (or to $+\infty$), it refuses every step before that
+//! time.
 //!
 //! # Examples
 //!
@@ -1135,11 +1137,12 @@ pub trait PropagateEstimate<F: Filter>: Models<F> {
     ///
     /// # Returns
     ///
-    /// $f(\hat x, u)$.
+    /// $f(\hat x, u)$. It need not be checked here: [`DelayedHorizon::step`] refuses a state with a
+    /// NaN or $\pm\infty$.
     ///
     /// # Errors
     ///
-    /// Any [`FilterError`], for example [`FilterError::NonFinite`] for a model that overflows.
+    /// Any [`FilterError`], for example for an input the model does not accept.
     ///
     /// # Examples
     ///
@@ -1235,8 +1238,13 @@ struct Buffered<Time, Z> {
 /// - **Measurements** go in a `K`-slot buffer until the delayed filter reaches their time; one
 ///   stamped at the delayed filter's current time is fused at once. A rejected buffered
 ///   measurement is dropped and counted in the [`StepReport`].
+/// - **Corrections.** $e$ is measured afresh each time the delayed filter changes. When it cannot
+///   be applied, because the filter has no finite estimate or the output would overflow, the
+///   output runs on by itself, and the next correction starts from the whole error.
 /// - **Errors.** On `Err` from [`step`](Self::step) or [`measure`](Self::measure), the estimator
-///   is unchanged.
+///   is unchanged, waiting inputs included. So an input that the output predictor takes and the
+///   delayed filter refuses `D` steps later fails every `step` from then on, until it is repaired
+///   through [`oldest_input_mut`](Self::oldest_input_mut).
 ///
 /// # Examples
 ///
@@ -1330,7 +1338,8 @@ where
     ///
     /// # Errors
     ///
-    /// Whatever the filter's [`Estimate::estimate`] returns.
+    /// Whatever the filter's [`Estimate::estimate`] returns, and [`FilterError::NonFinite`] if the
+    /// estimate has a NaN or $\pm\infty$.
     ///
     /// # Examples
     ///
@@ -1356,7 +1365,7 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(filter: F, models: M, time: Time) -> Result<Self, FilterError> {
-        let output = filter.estimate()?;
+        let output = finite(filter.estimate()?)?;
         Ok(Self {
             filter,
             models,
@@ -1440,9 +1449,14 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::UnalignedTime`] if `time` is before the present (or unordered), and whatever
+    /// [`FilterError::UnalignedTime`] if `time` is before the present (or unordered),
+    /// [`FilterError::NonFinite`] if the propagated output has a NaN or $\pm\infty$, and whatever
     /// the output propagation or the delayed filter's predict returns. The estimator is then
     /// unchanged. Rejected measurements are not errors.
+    ///
+    /// The delayed filter predicts with the oldest waiting input, not with `input`, so its error
+    /// comes back at every step until that input is repaired: see
+    /// [`oldest_input_mut`](Self::oldest_input_mut).
     ///
     /// # Examples
     ///
@@ -1472,7 +1486,7 @@ where
         if !matches!(time.partial_cmp(&self.time), Some(Ordering::Greater | Ordering::Equal)) {
             return Err(FilterError::UnalignedTime);
         }
-        let output = self.models.propagate(&self.output, &input)?;
+        let output = finite(self.models.propagate(&self.output, &input)?)?;
         let pending = Pending {
             time,
             input,
@@ -1586,6 +1600,64 @@ where
         });
         self.arrivals = arrival.wrapping_add(1);
         Ok(())
+    }
+
+    /// The oldest waiting input, the one the delayed filter takes next, to inspect or repair.
+    ///
+    /// The output predictor may take an input that the delayed filter refuses `D` steps later: it
+    /// never sees the input's noise, for example, and its state is not the filter's.
+    /// [`step`](Self::step) then returns the filter's error and changes nothing, so the input
+    /// stays first in line and every later `step` fails too. The error is about this input, not
+    /// the new one, when [`propagate`](PropagateEstimate::propagate) gives a finite state for the
+    /// new one.
+    ///
+    /// Repair the input here, or replace it, and step again. The delayed filter predicts with the
+    /// new value. The output keeps the movement it made with the old one until the next
+    /// correction pulls it to the filter. If the filter refuses every input, the fault is in the
+    /// filter: start again with [`new`](Self::new).
+    ///
+    /// # Returns
+    ///
+    /// The input, or `None` when none is waiting: before the first step, and always for $D = 0$,
+    /// where the filter takes each input as it comes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Predict;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::Kf;
+    /// # use estimate::model::LinearProcess;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// /// A random walk whose input is a drift and that step's variance.
+    /// struct Walk;
+    /// # impl Models<Kf<Vector1<f64>>> for Walk {
+    /// #     type Input = (f64, f64);
+    /// #     type Measurement = ();
+    /// #     fn predict(&self, filter: &mut Kf<Vector1<f64>>, (drift, variance): &(f64, f64)) -> Result<(), FilterError> {
+    /// #         let walk = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(1.0), Matrix1::new(*variance))?;
+    /// #         filter.predict(&walk, &Vector1::new(*drift))
+    /// #     }
+    /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Walk {
+    /// #     fn propagate(&self, state: &Vector1<f64>, (drift, _): &(f64, f64)) -> Result<Vector1<f64>, FilterError> { Ok(state.add_scalar(*drift)) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 1, 4>::new(start, Walk, 0)?;
+    /// estimator.step((1.0, f64::NAN), 1)?; // the output predictor reads only the drift
+    /// assert_eq!(estimator.step((1.0, 0.1), 2), Err(FilterError::NonFinite));
+    ///
+    /// if let Some((_, variance)) = estimator.oldest_input_mut() {
+    ///     *variance = 0.1;
+    /// }
+    /// assert!(estimator.step((1.0, 0.1), 2)?.advanced);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn oldest_input_mut(&mut self) -> Option<&mut M::Input> {
+        self.inputs.get_mut(0).map(|pending| &mut pending.input)
     }
 
     /// The inner filter, at [`delayed_time`](Self::delayed_time).
@@ -1821,7 +1893,9 @@ where
     }
 
     /// Pulls the output predictor toward the delayed estimate: every stored output state moves by
-    /// $\tau (\hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d))$.
+    /// $\tau (\hat x_{\text{delayed}} \boxminus \hat x_{\text{out}}(t - d))$. If the filter has no finite
+    /// estimate or the output would overflow, none of them moves, so the next correction sees the
+    /// whole error.
     fn correct(&mut self) {
         let Ok(delayed) = self.filter.estimate() else {
             return;
@@ -1830,13 +1904,31 @@ where
         if !correction.iter().all(ComplexField::is_finite) {
             return;
         }
+        // Every later step starts from the output. A waiting state that overflows matters less: it
+        // only costs the correction at its own step.
+        let Ok(output) = finite(self.output.boxplus(&correction)) else {
+            return;
+        };
+        self.output = output;
         self.delayed_output = self.delayed_output.boxplus(&correction);
-        self.output = self.output.boxplus(&correction);
         for index in 0..self.inputs.len() {
             if let Some(pending) = self.inputs.get_mut(index) {
                 pending.output = pending.output.boxplus(&correction);
             }
         }
+    }
+}
+
+/// Passes a state through if it is finite, checked through $x \boxminus x$ so it works on any
+/// manifold: a NaN or $\pm\infty$ anywhere in $x$ makes it NaN.
+fn finite<X: Manifold>(state: X) -> Result<X, FilterError>
+where
+    DefaultAllocator: Allocator<X::Dim>,
+{
+    if state.boxminus(&state).iter().all(ComplexField::is_finite) {
+        Ok(state)
+    } else {
+        Err(FilterError::NonFinite)
     }
 }
 
@@ -2830,5 +2922,280 @@ mod tests {
         assert!(std::format!("{delayed:?}").starts_with("DelayedHorizon"));
         assert_eq!(delayed.models(), &Tracking::new());
         assert_eq!((delayed.time(), delayed.correction_gain()), (4, 1.0));
+    }
+
+    // ---- Non-finite values ----
+
+    use std::fmt::Debug;
+
+    use nalgebra::allocator::Allocator;
+    use nalgebra::{DefaultAllocator, Vector3};
+
+    use crate::manifold::{Manifold, Tangent};
+    use crate::model::{LinearizeProcess, ProcessModel, StateMatrix};
+    use crate::test_models::{Attitude, Pose, Whole, covariance};
+
+    /// A filter that is only its estimate, which may be missing: enough to run a wrapper on any
+    /// manifold.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Point<X>(Option<X>);
+
+    impl<X> Filter for Point<X> {
+        type State = X;
+        type Belief = Option<X>;
+        fn belief(&self) -> &Option<X> {
+            &self.0
+        }
+    }
+
+    impl<X: Clone> Estimate for Point<X> {
+        fn estimate(&self) -> Result<X, FilterError> {
+            self.0.clone().ok_or(FilterError::NotConverged)
+        }
+    }
+
+    /// Moves a [`Point`] by each input and to each measurement, and checks nothing.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Reckoning;
+
+    impl<X: Manifold> Models<Point<X>> for Reckoning
+    where
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        type Input = Tangent<X>;
+        type Measurement = Option<X>;
+        fn predict(&self, point: &mut Point<X>, movement: &Tangent<X>) -> Result<(), FilterError> {
+            point.0 = point.0.as_ref().map(|state| state.boxplus(movement));
+            Ok(())
+        }
+        fn update(&self, point: &mut Point<X>, fix: &Option<X>) -> Result<(), FilterError> {
+            point.0.clone_from(fix);
+            Ok(())
+        }
+    }
+
+    impl<X: Manifold> PropagateEstimate<Point<X>> for Reckoning
+    where
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        fn propagate(&self, state: &X, movement: &Tangent<X>) -> Result<X, FilterError> {
+            Ok(state.boxplus(movement))
+        }
+    }
+
+    /// A movement that makes the output non-finite is refused, before and after the buffer fills,
+    /// and changes nothing; the good one that follows is taken.
+    fn refuses_non_finite_movements<X>(start: X, movement: &Tangent<X>, bad: impl Fn(X::Scalar) -> Tangent<X>)
+    where
+        X: Manifold + Debug + PartialEq,
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(Point(Some(start)), Reckoning, 0).unwrap();
+        for time in 1..=6 {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let before = estimator.clone();
+                assert_eq!(
+                    estimator.step(bad(nalgebra::convert(value)), time),
+                    Err(FilterError::NonFinite)
+                );
+                assert_eq!(estimator, before);
+            }
+            assert_eq!(estimator.step(movement.clone(), time).unwrap().advanced, time > 2);
+        }
+        assert_eq!((estimator.delayed_time(), estimator.time()), (4, 6));
+    }
+
+    #[test]
+    fn step_refuses_a_non_finite_output_on_any_manifold() {
+        refuses_non_finite_movements(Vector1::new(1.0_f64), &Vector1::new(0.5), Vector1::new);
+        refuses_non_finite_movements(Vector2::new(1.0_f32, 2.0), &Vector2::new(0.5, 0.0), |bad| {
+            Vector2::new(0.0, bad)
+        });
+        refuses_non_finite_movements(Attitude::<f64>::identity(), &Vector3::new(0.1, 0.2, 0.3), |bad| {
+            Vector3::new(0.0, bad, 0.0)
+        });
+        let pose = Pose {
+            heading: crate::manifold::so2::So2::from_radians(0.3_f32),
+            position: Vector2::new(1.0, 2.0),
+        };
+        refuses_non_finite_movements(pose.clone(), &Vector3::new(0.1, 0.2, 0.3), |bad| {
+            Vector3::new(bad, 0.0, 0.0)
+        });
+        refuses_non_finite_movements(pose, &Vector3::new(0.1, 0.2, 0.3), |bad| Vector3::new(0.0, 0.0, bad));
+    }
+
+    /// The case of #131: one NaN input among good ones, around a Kalman filter.
+    #[test]
+    fn a_nan_input_does_not_reach_the_buffer_or_the_output() {
+        let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(start_filter(), Tracking::new(), 0).unwrap();
+        let mut expected = estimator.clone();
+        assert_eq!(estimator.step(f64::NAN, 1), Err(FilterError::NonFinite));
+        assert_eq!(estimator, expected);
+        for time in 1..=STEPS {
+            assert_eq!(
+                estimator.step(acceleration(time), time),
+                expected.step(acceleration(time), time)
+            );
+        }
+        assert_eq!(estimator, expected);
+        assert_eq!(estimator.delayed_time(), STEPS - 2);
+    }
+
+    /// A random walk whose input is a drift and the variance of that step. The output predictor
+    /// reads only the drift, so it takes an input with a bad variance.
+    #[derive(Clone, Debug, PartialEq)]
+    struct NoisyDrift;
+
+    impl ProcessModel<Vector1<f64>> for NoisyDrift {
+        type Input = (f64, f64);
+    }
+
+    impl GaussianProcess<Vector1<f64>> for NoisyDrift {
+        fn transition(&self, state: &Vector1<f64>, (drift, _): &(f64, f64)) -> Vector1<f64> {
+            state.add_scalar(*drift)
+        }
+        fn process_noise(&self, _state: &Vector1<f64>, (_, variance): &(f64, f64)) -> StateMatrix<Vector1<f64>> {
+            Matrix1::new(*variance)
+        }
+    }
+
+    impl LinearizeProcess<Vector1<f64>> for NoisyDrift {}
+
+    impl Models<Kf<Vector1<f64>>> for NoisyDrift {
+        type Input = (f64, f64);
+        type Measurement = f64;
+        fn predict(&self, filter: &mut Kf<Vector1<f64>>, input: &(f64, f64)) -> Result<(), FilterError> {
+            filter.predict(self, input)
+        }
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<(), FilterError> {
+            filter.update(&Whole(0.25), &Vector1::new(*position)).map(|_| ())
+        }
+    }
+
+    impl PropagateEstimate<Kf<Vector1<f64>>> for NoisyDrift {
+        fn propagate(&self, state: &Vector1<f64>, input: &(f64, f64)) -> Result<Vector1<f64>, FilterError> {
+            Ok(self.transition(state, input))
+        }
+    }
+
+    /// An input that `propagate` takes and the delayed filter refuses `D` steps later stops every
+    /// `step`, until the caller repairs it where it waits.
+    #[test]
+    fn a_waiting_input_the_filter_refuses_can_be_repaired() {
+        let start = Kf::new(Vector1::new(0.0), covariance(1.0)).unwrap();
+        let mut expected = DelayedHorizon::<_, _, u32, 2, 4>::new(start, NoisyDrift, 0).unwrap();
+        let mut estimator = expected.clone();
+        assert_eq!(estimator.oldest_input_mut(), None);
+
+        expected.step((0.5, 0.1), 1).unwrap();
+        estimator.step((0.5, f64::INFINITY), 1).unwrap();
+        for estimator in [&mut estimator, &mut expected] {
+            estimator.step((0.5, 0.1), 2).unwrap();
+            estimator.measure(0.7, 1).unwrap();
+        }
+        let before = estimator.clone();
+        for time in [3, 3, 4] {
+            assert_eq!(estimator.step((0.5, 0.1), time), Err(FilterError::NonFinite));
+            assert_eq!(estimator, before);
+        }
+
+        let waiting = estimator.oldest_input_mut().unwrap();
+        assert_eq!(*waiting, (0.5, f64::INFINITY));
+        waiting.1 = 0.1;
+        for time in 3..=8 {
+            assert_eq!(estimator.step((0.5, 0.1), time), expected.step((0.5, 0.1), time));
+        }
+        assert_eq!(estimator, expected);
+
+        // Another drift moves the delayed filter elsewhere, and the output follows it.
+        *estimator.oldest_input_mut().unwrap() = (-3.0, 0.1);
+        estimator.step((0.5, 0.1), 9).unwrap();
+        let mean = estimator.filter().belief().mean().x;
+        assert!((mean - (expected.filter().belief().mean().x - 3.0)).abs() < 1e-12);
+        assert!((estimator.output().x - (mean + 1.0)).abs() < 1e-12);
+    }
+
+    /// With no delay the filter takes each input as it comes, so none waits.
+    #[test]
+    fn zero_delay_has_no_waiting_input() {
+        let start = Kf::new(Vector1::new(0.0), covariance(1.0)).unwrap();
+        let mut estimator = DelayedHorizon::<_, _, u32, 0, 1>::new(start, NoisyDrift, 0).unwrap();
+        let before = estimator.clone();
+        assert_eq!(estimator.step((0.5, f64::NAN), 1), Err(FilterError::NonFinite));
+        assert_eq!(estimator, before);
+        estimator.step((0.5, 0.1), 1).unwrap();
+        assert_eq!(estimator.oldest_input_mut(), None);
+    }
+
+    /// While the delayed filter has no usable estimate, the output runs on by itself. The error is
+    /// measured afresh at each correction, so the next one that works removes all of it.
+    #[test]
+    fn the_output_recovers_after_skipped_corrections() {
+        for lost in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            let start = Point(Some(Vector1::new(0.0)));
+            let mut estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(start, Reckoning, 0).unwrap();
+            for time in 1..=3 {
+                estimator.step(Vector1::new(1.0), time).unwrap();
+            }
+            estimator.measure(lost.map(Vector1::new), 1).unwrap();
+            for time in 4..=6 {
+                estimator.step(Vector1::new(1.0), time).unwrap();
+                assert_eq!(*estimator.output(), Vector1::new(f64::from(time)));
+            }
+            estimator.measure(Some(Vector1::new(10.0)), 4).unwrap();
+            assert_eq!(*estimator.output(), Vector1::new(12.0));
+        }
+    }
+
+    /// A finite correction can still carry the output past the largest scalar. The output feeds
+    /// every later step, so it stays where it was.
+    #[test]
+    fn a_correction_that_overflows_the_output_is_skipped() {
+        let start = Point(Some(Vector1::new(0.0_f32)));
+        let mut estimator = DelayedHorizon::<_, _, u32, 1, 1>::new(start, Reckoning, 0).unwrap();
+        estimator.step(Vector1::new(3e38), 1).unwrap();
+        estimator.measure(Some(Vector1::new(1e38)), 0).unwrap();
+        assert_eq!(*estimator.output(), Vector1::new(3e38));
+        estimator.measure(Some(Vector1::new(-1e38)), 0).unwrap();
+        assert_eq!(*estimator.output(), Vector1::new(3e38 - 1e38));
+        estimator.step(Vector1::new(-1e38), 2).unwrap();
+        assert!((estimator.output().x - 1e38).abs() < 1e32);
+    }
+
+    #[test]
+    fn a_delayed_horizon_does_not_start_from_a_non_finite_estimate() {
+        for (start, error) in [
+            (Some(Vector1::new(f64::NAN)), FilterError::NonFinite),
+            (Some(Vector1::new(f64::INFINITY)), FilterError::NonFinite),
+            (None, FilterError::NotConverged),
+        ] {
+            let estimator = DelayedHorizon::<_, _, u32, 2, 4>::new(Point(start), Reckoning, 0);
+            assert_eq!(estimator.unwrap_err(), error);
+        }
+    }
+
+    /// `Rollback` gives each input and measurement to the filter before it stores it, so one that
+    /// the filter refuses never enters the history.
+    #[test]
+    fn rollback_never_stores_a_refused_input_or_measurement() {
+        let mut rollback = short_history();
+        let mut expected = rollback.clone();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rollback.predict(bad, 7), Err(FilterError::NonFinite));
+            for time in [6, 4, 2] {
+                assert_eq!(
+                    rollback.update(Reading::Position(bad), time),
+                    Err(FilterError::NonFinite)
+                );
+                let batch = [(Reading::Position(5.0), 6), (Reading::Position(bad), time)];
+                assert_eq!(rollback.update_batch(&batch), Err(FilterError::NonFinite));
+            }
+            assert_eq!(rollback, expected);
+        }
+        for rollback in [&mut rollback, &mut expected] {
+            rollback.predict(0.1, 7).unwrap();
+            rollback.update(Reading::Position(5.2), 5).unwrap();
+        }
+        assert_eq!(rollback, expected);
     }
 }

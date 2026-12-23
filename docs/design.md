@@ -202,6 +202,12 @@ This page records the decisions that shape the code.
     error is the caller's); buffered ones that the filter rejects are dropped and counted in
     `StepReport`. New error `BufferFull`. `Rollback` and `DelayedHorizon` share a private
     `Ring<E, N>`.
+    - **The output is always finite (#131).** `new`, `step` and the correction check it through
+      $x \boxminus x$, because a NaN there would spread to every later output.
+    - **A waiting input the filter refuses** stays first in line, since `Err` changes nothing, and
+      fails every `step`. `oldest_input_mut` lets the caller repair it. Only the caller knows what
+      a sane input is; dropping it inside `step` would either break the contract or hide the error,
+      and leave the filter without that step's motion and noise.
 27. **EnKF:** `ensemble::EnsembleKalmanFilter<X, S, R>` in its own `ensemble` module. Members
     are `S: AsRef<[X]> + AsMut<[X]> + Clone` (the particle filter's storage axis without
     weights: `EnsembleArray`, or the caller's own `Vec<X>`); the filter owns its RNG. `Predict` needs only

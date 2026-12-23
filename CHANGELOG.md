@@ -8,6 +8,14 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `fusion::DelayedHorizon` could be stopped for good by one bad input (#131). `step` now returns
+  `NonFinite` for an input that makes the output non-finite, and changes nothing, where it stored the
+  NaN and reported success. `new` refuses a filter with a non-finite estimate, and a correction that
+  would overflow the output is skipped. An input that only the delayed filter refuses, `D` steps
+  later, still fails every `step`, but the new `oldest_input_mut` gives access to it for repair.
+
 ## [0.4.1] - 2026-12-22
 
 Tools to tell whether a filter is working: a measurement gate, consistency statistics and health
