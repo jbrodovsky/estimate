@@ -181,7 +181,7 @@ This page records the decisions that shape the code.
     time the filter was at (a stored step or the horizon); splitting a predict interval is left
     to the model. **Models** are not stored: the user implements `fusion::Models<F>` once, with
     `Input` and `Measurement` types (an enum over sensors) and `predict`/`update` that match on
-    them, so replay is static dispatch. Updates' reports are dropped. A late measurement
+    them, so replay is static dispatch. Updates' reports reach the caller once (34). A late measurement
     restores the snapshot, updates, replays later steps and inserts itself; if the ring is full
     and it would be the oldest entry, it is folded into the snapshots and not kept. On a failed
     replay the overwritten snapshots are recomputed from the original, so `Models` must be
@@ -284,9 +284,9 @@ This page records the decisions that shape the code.
       an exception to decision 10 on the rare path only. The EnKF moves its members instead,
       $a_i \leftarrow a_i + (\sqrt{\alpha} - 1)\, G M^{+} \zeta_i$, which gives the same covariance.
     - **Replay:** the count of failures belongs to the snapshot, so the caller wraps one struct with the
-      filter and its gates in `Rollback`. A rejection is `Ok(())` from `Models::update`, so a replay
-      carries on past it and no late measurement is lost. `fusion` needed no change; an `Err`, `Gated`
-      included, still fails the late measurement.
+      filter and its gates in `Rollback`. A rejection is `Ok` from `Models::update`, with the
+      `GateOutcome` as its report (34), so a replay carries on past it and no late measurement is lost.
+      An `Err`, `Gated` included, still fails the late measurement.
     - Rejected: a threshold inside each filter (one cannot suit every sensor), and a wrapper that is
       itself a `Filter` (it would tie one gate to one filter and hide the outcome).
 33. **Health checks (#107):** `health` has independent pieces: `NisMonitor<T, M, W>` (one per stream),
@@ -300,6 +300,35 @@ This page records the decisions that shape the code.
       rounding error behind when it drops out.
     - The checks only observe, count updates and not time, and say `Undecided` until the window is full.
       The condition number of $P$ was rejected, since it depends on units.
+34. **Reports of late measurements (#112):** `fusion::Models` has an associated `Report`, returned by
+    `update`, and the wrappers pass each measurement's report to the caller once, with its final value.
+    It has no bound, so a `GateOutcome`, an enum over sensors or `()` all work.
+    - **`Rollback` reports when final, and only then.** A replay changes the report of every update
+      after the late one, so a value at first use is provisional, and counting it is the mistake to
+      prevent. A caller who wants it anyway can keep the last report in the struct with the filter.
+      Rejected: both with a marker, which makes every caller filter, and which is easy to overlook.
+    - **Final** means that nothing can be fused before it any more. A late measurement goes after every
+      step at or before its time, so that is when the predict before it leaves the history, which moves
+      the horizon to its time; at once for a measurement stamped at the horizon, for one folded into the
+      snapshots (25), and with `N = 0`. `flush` empties the history at the end of a run.
+      `DelayedHorizon` fuses each measurement once, so its reports are final as they come.
+    - **Nothing is stored.** The snapshot of the predict that leaves is run again through it and the
+      updates after it, which repeats the last replay exactly because `Models` is deterministic (25). So
+      the wrappers keep their size, equality and bounds, a failed replay has no reports to undo, and only
+      calls that ask for reports pay: one predict and its updates per step that has any. Rejected: a
+      report in each history entry. `update_batch` stores its measurements only after the replay has
+      succeeded, so there is no place to keep an unlimited number of their reports without allocating.
+    - **A callback, `FnMut(Report, Time)`,** in new methods beside the old ones: `predict_with`,
+      `update_with`, `update_batch_with`, `step_with`, `measure_with`. It is called after everything
+      that can fail, in order of time, so an `Err` has reported nothing. Rejected: a return value, since
+      one batch can finalize any number of reports, and it would change every signature; a queue in the
+      wrapper, which needs a capacity that a batch can exceed, and then an error or a lost report; and a
+      hook on `Models`, which would put the caller's statistics inside a value that must behave the same
+      on every replay. The price is a second name for each method, and that calling the plain one drops
+      the reports that become final in it.
+    - **`StepReport` does not count gated measurements apart.** `fused` counts every `Ok`, `rejected`
+      every `Err`. Telling a gated one apart needs a trait bound on `Report`, which every model would
+      pay for, and the report itself says so already. A failed update has no report, only the count.
 
 ## Constraints
 

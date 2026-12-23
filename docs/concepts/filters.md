@@ -104,8 +104,8 @@ overconfident. The [attitude example](../examples/attitude.md) shows a gate that
 locks the filter out.
 
 Inside `Rollback` or `DelayedHorizon`, keep the filter and its gates in one struct and wrap that, so a
-replay restores the count of rejections too. Return `Ok(())` from `Models::update` on a rejection, or
-the replay stops there.
+replay restores the count of rejections too. Return the `GateOutcome` from `Models::update` as the
+report. An error would stop the replay there.
 
 A particle filter has no NIS; use a [heavy-tailed
 likelihood](models.md#when-the-noise-is-not-gaussian) instead.
@@ -136,8 +136,9 @@ the chance that a consistent filter passes one look at a full window. A monitor 
 looks many times, so expect an occasional false alarm, and slightly more behind a tight gate. The
 checks count updates, not seconds: noticing that a sensor has gone silent takes your own clock.
 
-An overconfident filter can pass `UncertaintyLimits` and be far off, so use both checks. Inside
-`Rollback`, keep the monitors in the struct with the filter and its gates.
+An overconfident filter can pass `UncertaintyLimits` and be far off, so use both checks. Around
+`Rollback` or `DelayedHorizon`, give the monitors the [reports](../filters/fusion.md#reports) that the
+`_with` methods pass on: each measurement's once, when it is final.
 
 ## Time
 
@@ -148,9 +149,9 @@ out-of-sequence measurements are handled by wrappers in `fusion` that work aroun
   snapshot before each predict. On a late measurement, restore the snapshot before it, update,
   and replay every later predict and update; `update_batch` does that once for several late
   measurements. Exact and general. You describe how to replay once, by implementing
-  `fusion::Models` for your filter, with an `Input` type and a `Measurement` type (usually an
-  enum over your sensors). Time is your own type (integer ticks or `f64` seconds), and a late
-  measurement must carry a time the filter actually stepped to.
+  `fusion::Models` for your filter, with an `Input` type, a `Measurement` type (usually an
+  enum over your sensors) and a `Report` type. Time is your own type (integer ticks or `f64`
+  seconds), and a late measurement must carry a time the filter actually stepped to.
 - **Delayed horizon** (`fusion::DelayedHorizon`): run the filter a fixed `D` steps behind real
   time and propagate an output predictor to the present (the PX4 EKF2 approach), pulled toward
   the delayed estimate by a complementary correction. No snapshots and a fixed cost per step,

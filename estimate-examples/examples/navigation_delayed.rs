@@ -55,9 +55,9 @@
 //! and the sweep. It writes one CSV per run under `target/examples/navigation_delayed/`, and
 //! `--figure` redraws `docs/examples/figures/navigation_delayed_*.svg`. It exits with an error if
 //! rollback does not end a run on the reference's belief, if the delayed filter ever differs from
-//! the reference at its own time, if a wrapper rejects a reading, if no fix arrives out of order,
-//! if the reference or rollback is inconsistent, or if applying fixes on arrival shows no
-//! along-track bias.
+//! the reference at its own time, if a wrapper does not report every fix once with the reference's
+//! NIS, if it rejects a reading, if no fix arrives out of order, if the reference or rollback is
+//! inconsistent, or if applying fixes on arrival shows no along-track bias.
 
 use std::error::Error;
 use std::mem::size_of;
@@ -173,18 +173,22 @@ struct Navigation {
 // `fusion::Models` is not a model trait. It is the recipe a wrapper replays: which process model
 // predicts the filter, and which measurement model each stored reading goes to. Both methods
 // forward to the EKF's own `predict` and `update` with the v0.1 models.
+//
+// The report is what an update has to tell the caller: here, the NIS of a GNSS fix, which the
+// example scores.
 impl Models<Ekf<Pose>> for Navigation {
     type Input = Odometry;
     type Measurement = Reading;
+    type Report = Option<f64>;
 
     fn predict(&self, filter: &mut Ekf<Pose>, odometry: &Odometry) -> Result<(), FilterError> {
         filter.predict(&self.unicycle, odometry)
     }
 
-    fn update(&self, filter: &mut Ekf<Pose>, reading: &Reading) -> Result<(), FilterError> {
+    fn update(&self, filter: &mut Ekf<Pose>, reading: &Reading) -> Result<Option<f64>, FilterError> {
         match reading {
-            Reading::Gnss(fix) => filter.update(&self.gnss, fix).map(|_| ()),
-            Reading::Compass(heading) => filter.update(&self.compass, heading).map(|_| ()),
+            Reading::Gnss(fix) => filter.update(&self.gnss, fix).map(|report| Some(report.nis())),
+            Reading::Compass(heading) => filter.update(&self.compass, heading).map(|_| None),
         }
     }
 }
@@ -199,36 +203,69 @@ impl PropagateEstimate<Ekf<Pose>> for Navigation {
 }
 // --8<-- [end:models]
 
-/// What a strategy does with each tick's readings.
+/// The NIS of each GNSS fix a strategy has reported, with the tick the fix is stamped at.
+type Innovations = Vec<(usize, f64)>;
+
+/// What to do with each report: keep the NIS of a fix, with its stamp.
+fn score(innovations: &mut Innovations) -> impl FnMut(Option<f64>, usize) {
+    |nis, stamp| innovations.extend(nis.map(|nis| (stamp, nis)))
+}
+
+/// What a strategy does with each tick's readings. It adds the NIS of each fix to `innovations`
+/// when it has the final value.
 trait Strategy {
     /// Predicts to `tick` with the odometry reading that ends there.
     ///
     /// Returns the number of buffered readings the strategy rejected on the way.
-    fn odometry(&mut self, navigation: &Navigation, odometry: &Odometry, tick: usize) -> Result<usize, FilterError>;
+    fn odometry(
+        &mut self,
+        navigation: &Navigation,
+        odometry: &Odometry,
+        tick: usize,
+        innovations: &mut Innovations,
+    ) -> Result<usize, FilterError>;
 
-    /// Takes the compass heading read at `tick`, the present.
-    fn compass(&mut self, navigation: &Navigation, heading: &So2<f64>, tick: usize) -> Result<(), FilterError>;
+    /// Takes a reading stamped at tick `stamp`: a compass heading at the present, or a GNSS fix.
+    fn reading(
+        &mut self,
+        navigation: &Navigation,
+        reading: Reading,
+        stamp: usize,
+        innovations: &mut Innovations,
+    ) -> Result<(), FilterError>;
 
-    /// Takes the GNSS fix stamped at tick `stamp`. Returns its NIS, if the strategy reports one.
-    fn fix(&mut self, navigation: &Navigation, fix: &Vector2<f64>, stamp: usize) -> Result<Option<f64>, FilterError>;
+    /// Ends the run: adds the fixes not reported yet.
+    fn finish(&mut self, innovations: &mut Innovations);
 
     /// The estimate at the present, with its covariance if the strategy has one there.
     fn present(&self) -> (Pose, Option<Matrix3<f64>>);
 }
 
-/// The plain EKF: on arrival or the reference, depending on when it is handed the fixes.
+/// The plain EKF: on arrival or the reference, depending on when it is handed the fixes. It takes
+/// every reading at once, and just once.
 impl Strategy for Ekf<Pose> {
-    fn odometry(&mut self, navigation: &Navigation, odometry: &Odometry, _tick: usize) -> Result<usize, FilterError> {
-        self.predict(&navigation.unicycle, odometry).map(|()| 0)
+    fn odometry(
+        &mut self,
+        navigation: &Navigation,
+        odometry: &Odometry,
+        _tick: usize,
+        _innovations: &mut Innovations,
+    ) -> Result<usize, FilterError> {
+        navigation.predict(self, odometry).map(|()| 0)
     }
 
-    fn compass(&mut self, navigation: &Navigation, heading: &So2<f64>, _tick: usize) -> Result<(), FilterError> {
-        self.update(&navigation.compass, heading).map(|_| ())
+    fn reading(
+        &mut self,
+        navigation: &Navigation,
+        reading: Reading,
+        stamp: usize,
+        innovations: &mut Innovations,
+    ) -> Result<(), FilterError> {
+        score(innovations)(navigation.update(self, &reading)?, stamp);
+        Ok(())
     }
 
-    fn fix(&mut self, navigation: &Navigation, fix: &Vector2<f64>, _stamp: usize) -> Result<Option<f64>, FilterError> {
-        self.update(&navigation.gnss, fix).map(|report| Some(report.nis()))
-    }
+    fn finish(&mut self, _innovations: &mut Innovations) {}
 
     fn present(&self) -> (Pose, Option<Matrix3<f64>>) {
         (*self.belief().mean(), Some(self.belief().covariance().dense()))
@@ -237,19 +274,33 @@ impl Strategy for Ekf<Pose> {
 
 // --8<-- [start:rollback]
 // Rollback owns the EKF and the models, so its calls take the input or the reading and a time
-// stamp, and no model.
+// stamp, and no model. Each may replay fixes it has applied before, so the NIS comes through a
+// closure, once per fix, when no older fix can change it any more.
 impl<const N: usize> Strategy for Rollback<Ekf<Pose>, Navigation, usize, N> {
-    fn odometry(&mut self, _navigation: &Navigation, odometry: &Odometry, tick: usize) -> Result<usize, FilterError> {
-        self.predict(*odometry, tick).map(|()| 0)
-    }
-
-    fn compass(&mut self, _navigation: &Navigation, heading: &So2<f64>, tick: usize) -> Result<(), FilterError> {
-        self.update(Reading::Compass(*heading), tick)
+    fn odometry(
+        &mut self,
+        _navigation: &Navigation,
+        odometry: &Odometry,
+        tick: usize,
+        innovations: &mut Innovations,
+    ) -> Result<usize, FilterError> {
+        self.predict_with(*odometry, tick, score(innovations)).map(|()| 0)
     }
 
     /// A fix stamped in the past rolls the EKF back to `stamp`, applies it and replays.
-    fn fix(&mut self, _navigation: &Navigation, fix: &Vector2<f64>, stamp: usize) -> Result<Option<f64>, FilterError> {
-        self.update(Reading::Gnss(*fix), stamp).map(|()| None)
+    fn reading(
+        &mut self,
+        _navigation: &Navigation,
+        reading: Reading,
+        stamp: usize,
+        innovations: &mut Innovations,
+    ) -> Result<(), FilterError> {
+        self.update_with(reading, stamp, score(innovations))
+    }
+
+    /// No fix is still to come, so those in the history are final too.
+    fn finish(&mut self, innovations: &mut Innovations) {
+        self.flush(score(innovations));
     }
 
     fn present(&self) -> (Pose, Option<Matrix3<f64>>) {
@@ -260,20 +311,33 @@ impl<const N: usize> Strategy for Rollback<Ekf<Pose>, Navigation, usize, N> {
 
 // --8<-- [start:horizon]
 // The delayed horizon is stepped once per tick with that tick's odometry. Readings are handed
-// over as they arrive and wait in its buffer.
+// over as they arrive and wait in its buffer. Each is fused once, and its NIS is final then.
 impl<const D: usize, const K: usize> Strategy for DelayedHorizon<Ekf<Pose>, Navigation, usize, D, K> {
-    fn odometry(&mut self, _navigation: &Navigation, odometry: &Odometry, tick: usize) -> Result<usize, FilterError> {
-        self.step(*odometry, tick).map(|report| report.rejected)
+    fn odometry(
+        &mut self,
+        _navigation: &Navigation,
+        odometry: &Odometry,
+        tick: usize,
+        innovations: &mut Innovations,
+    ) -> Result<usize, FilterError> {
+        self.step_with(*odometry, tick, score(innovations))
+            .map(|report| report.rejected)
     }
 
-    fn compass(&mut self, _navigation: &Navigation, heading: &So2<f64>, tick: usize) -> Result<(), FilterError> {
-        self.measure(Reading::Compass(*heading), tick)
+    /// A reading waits in the buffer until the delayed EKF reaches `stamp`. One that arrives just
+    /// then is fused at once.
+    fn reading(
+        &mut self,
+        _navigation: &Navigation,
+        reading: Reading,
+        stamp: usize,
+        innovations: &mut Innovations,
+    ) -> Result<(), FilterError> {
+        self.measure_with(reading, stamp, score(innovations))
     }
 
-    /// A fix waits in the buffer until the delayed EKF reaches `stamp`.
-    fn fix(&mut self, _navigation: &Navigation, fix: &Vector2<f64>, stamp: usize) -> Result<Option<f64>, FilterError> {
-        self.measure(Reading::Gnss(*fix), stamp).map(|()| None)
-    }
+    /// The drive runs on for $\tau_{\max}$ after the last fix, so the delayed EKF has fused them all.
+    fn finish(&mut self, _innovations: &mut Innovations) {}
 
     /// The output predictor's point estimate; the EKF's covariance is $\tau_{\max}$ old.
     fn present(&self) -> (Pose, Option<Matrix3<f64>>) {
@@ -441,7 +505,7 @@ fn advance<S: Strategy>(
     drive: &Drive,
     epoch: usize,
     on_time: bool,
-    innovations: &mut Vec<(usize, f64)>,
+    innovations: &mut Innovations,
 ) -> Result<usize, Box<dyn Error>> {
     let last = stamp(epoch);
     let first = last.saturating_sub(TICKS_PER_EPOCH).saturating_add(1);
@@ -452,22 +516,20 @@ fn advance<S: Strategy>(
             .checked_sub(1)
             .and_then(|index| drive.odometry.get(index))
             .ok_or("no odometry for this tick")?;
-        rejected = rejected.saturating_add(strategy.odometry(navigation, odometry, tick)?);
+        rejected = rejected.saturating_add(strategy.odometry(navigation, odometry, tick, innovations)?);
         let reading = drive.epochs.get(epoch).filter(|_| tick == last);
         if let Some(reading) = reading {
-            strategy.compass(navigation, &reading.heading, tick)?;
-            if on_time && let Some(nis) = strategy.fix(navigation, &reading.fix, tick)? {
-                innovations.push((epoch, nis));
+            strategy.reading(navigation, Reading::Compass(reading.heading), tick, innovations)?;
+            if on_time {
+                strategy.reading(navigation, Reading::Gnss(reading.fix), tick, innovations)?;
             }
         }
         // The late fixes that reach the filter at this tick, each with the stamp of when it was
         // taken. What a strategy does with that stamp is the whole difference between them.
         if !on_time {
             for &index in drive.arrivals.get(tick).into_iter().flatten() {
-                let fix = drive.epochs.get(index).ok_or("an arrival with no fix")?;
-                if let Some(nis) = strategy.fix(navigation, &fix.fix, stamp(index))? {
-                    innovations.push((index, nis));
-                }
+                let fix = drive.epochs.get(index).ok_or("an arrival with no fix")?.fix;
+                strategy.reading(navigation, Reading::Gnss(fix), stamp(index), innovations)?;
             }
         }
     }
@@ -579,6 +641,8 @@ struct Outcome {
     overtaking: u32,
     /// Readings the delayed horizon rejected, over every run.
     rejected: usize,
+    /// Whether both wrappers reported the reference's NIS for every fix, bit for bit, in every run.
+    same_innovations: bool,
     /// The largest difference between rollback and the reference once every fix is in.
     rollback_difference: f64,
     /// The largest difference between the delayed EKF and the reference at the delayed time.
@@ -637,6 +701,7 @@ fn experiment<const D: usize, const N: usize, const K: usize>(
         // --8<-- [end:memory]
         overtaking: 0,
         rejected: 0,
+        same_innovations: true,
         rollback_difference: 0.0,
         horizon_difference: 0.0,
         epoch_times: Vec::new(),
@@ -667,6 +732,8 @@ struct Strategies<const D: usize, const N: usize, const K: usize> {
     horizon: DelayedHorizon<Ekf<Pose>, Navigation, usize, D, K>,
     /// The plain EKF, handed each fix at its stamp.
     reference: Ekf<Pose>,
+    /// What each has reported so far, in printing order.
+    innovations: [Innovations; 4],
 }
 
 impl<const D: usize, const N: usize, const K: usize> Strategies<D, N, K> {
@@ -687,11 +754,11 @@ impl<const D: usize, const N: usize, const K: usize> Strategies<D, N, K> {
             rollback,
             horizon,
             reference,
+            innovations: [const { Vec::new() }; 4],
         })
     }
 
-    /// Advances every strategy through one epoch of the drive, each timed for the runtime column,
-    /// and records the GNSS NIS of the two plain EKFs.
+    /// Advances every strategy through one epoch of the drive, each timed for the runtime column.
     fn step(
         &mut self,
         navigation: &Navigation,
@@ -699,35 +766,51 @@ impl<const D: usize, const N: usize, const K: usize> Strategies<D, N, K> {
         epoch: usize,
         outcome: &mut Outcome,
     ) -> Result<(), Box<dyn Error>> {
-        // The fixes each strategy took this epoch, as (epoch of the fix, NIS). Only the plain EKF
-        // reports a NIS; the wrappers apply their fixes later or more than once.
-        let mut innovations = Vec::new();
+        let [on_arrival, rollback, horizon, reference] = &mut self.innovations;
         outcome
             .on_arrival
             .estimate
-            .time(|| advance(&mut self.on_arrival, navigation, drive, epoch, false, &mut innovations))?;
-        for &(index, nis) in &innovations {
-            outcome.on_arrival.gnss.record_nis(index, nis, 2);
-        }
-        innovations.clear();
+            .time(|| advance(&mut self.on_arrival, navigation, drive, epoch, false, on_arrival))?;
         // The reference is the only strategy handed its fixes on time.
         outcome
             .reference
             .estimate
-            .time(|| advance(&mut self.reference, navigation, drive, epoch, true, &mut innovations))?;
-        for &(index, nis) in &innovations {
-            outcome.reference.gnss.record_nis(index, nis, 2);
-        }
+            .time(|| advance(&mut self.reference, navigation, drive, epoch, true, reference))?;
         outcome
             .rollback
             .estimate
-            .time(|| advance(&mut self.rollback, navigation, drive, epoch, false, &mut innovations))?;
+            .time(|| advance(&mut self.rollback, navigation, drive, epoch, false, rollback))?;
         let rejected = outcome
             .horizon
             .estimate
-            .time(|| advance(&mut self.horizon, navigation, drive, epoch, false, &mut innovations))?;
+            .time(|| advance(&mut self.horizon, navigation, drive, epoch, false, horizon))?;
         outcome.rejected = outcome.rejected.saturating_add(rejected);
         Ok(())
+    }
+
+    /// Ends the run and records the GNSS NIS of every fix, once for each strategy. The two wrappers
+    /// must report what the reference does: each fix once, in order of time, with the NIS it has when
+    /// every fix is in its place.
+    fn finish(&mut self, outcome: &mut Outcome) {
+        let [on_arrival, rollback, horizon, reference] = &mut self.innovations;
+        self.on_arrival.finish(on_arrival);
+        self.rollback.finish(rollback);
+        self.horizon.finish(horizon);
+        self.reference.finish(reference);
+        outcome.same_innovations &= rollback == reference && horizon == reference;
+        let metrics = [
+            &mut outcome.on_arrival,
+            &mut outcome.rollback,
+            &mut outcome.horizon,
+            &mut outcome.reference,
+        ];
+        for (metrics, innovations) in metrics.into_iter().zip(&self.innovations) {
+            for &(stamp, nis) in innovations {
+                // The inverse of `stamp`: the epoch whose last tick it is.
+                let epoch = stamp.saturating_div(TICKS_PER_EPOCH).saturating_sub(1);
+                metrics.gnss.record_nis(epoch, nis, 2);
+            }
+        }
     }
 
     /// Each strategy's estimate at the present, in printing order.
@@ -796,6 +879,7 @@ fn run_drive<const D: usize, const N: usize, const K: usize>(
     outcome.rollback_difference = outcome
         .rollback_difference
         .max(difference(strategies.rollback.filter(), &strategies.reference));
+    strategies.finish(outcome);
     if let Some(csv) = csv {
         csv.finish()?;
     }
@@ -915,6 +999,10 @@ fn print_main(outcome: &Outcome) {
         1000.0 * outcome.longest_delay(),
         outcome.horizon_difference
     );
+    println!(
+        "both wrappers report each fix once, with the reference's NIS: {}",
+        if outcome.same_innovations { "yes" } else { "no" }
+    );
 }
 
 /// Prints the sweep over the longest delay: position RMSE, memory and runtime per epoch.
@@ -1001,6 +1089,7 @@ fn figures(main: &Outcome, sweep: &[&Outcome], runs: u32) -> Result<Vec<PathBuf>
 ///
 /// - Rollback is exact: once every fix is in, its belief is the reference's, at every delay.
 /// - The delayed EKF is exact at its own time: the reference $\tau_{\max}$ earlier.
+/// - Both report every fix once, with the NIS the reference has for it.
 /// - Neither wrapper rejects a reading, so the capacities from [`rollback_capacity`] and
 ///   [`measurement_slots`] suffice.
 /// - Some fixes arrive out of order, so the scenario tests that.
@@ -1024,6 +1113,9 @@ fn check(main: &Outcome, sweep: &[&Outcome]) -> Result<(), Box<dyn Error>> {
                 outcome.horizon_difference
             )
             .into());
+        }
+        if !outcome.same_innovations {
+            return Err(format!("τ_max {delay} s: a wrapper's NIS of a fix is not the reference's").into());
         }
         if outcome.rejected > 0 {
             return Err(format!(

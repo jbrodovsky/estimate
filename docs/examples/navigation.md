@@ -1350,7 +1350,8 @@ The example drives all four through one small trait of its own, `Strategy`, so o
 them all. Its impls show how each wrapper is called. Both own the EKF and the models, so their
 calls take an input or a reading and a time stamp, and no model.
 A compass reading is on time for rollback and an ordinary update. A late fix makes it restore,
-update and replay. The delayed horizon buffers both until its EKF reaches their stamp:
+update and replay. The delayed horizon buffers both until its EKF reaches their stamp. Both hand
+the NIS of each fix to a closure when it is final; `score` keeps it:
 
 ```rust
 --8<-- "estimate-examples/examples/navigation_delayed.rs:rollback"
@@ -1390,7 +1391,9 @@ filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % 
 on arrival       0.9006  11.661 [2.539, 3.499]   0.5%       -                                  1.32
   GNSS                -  -                                   2.188 [1.627, 2.411]  81.0%       -
 rollback         0.4661   3.003 [2.539, 3.499]  97.2%       -                                  4.28
+  GNSS                -  -                                   1.999 [1.627, 2.411]  95.5%       -
 delayed horizon        -  -                                  -                                  4.76
+  GNSS                -  -                                   1.999 [1.627, 2.411]  95.5%       -
 reference        0.4230   2.998 [2.539, 3.499]  98.0%       -                                  1.30
   GNSS                -  -                                   1.999 [1.627, 2.411]  95.5%       -
   on arrival: after 5 s, position RMSE 0.841 m, heading RMSE 0.445°, mean along-track error -0.490 m
@@ -1401,6 +1404,7 @@ reference        0.4230   2.998 [2.539, 3.499]  98.0%       -                   
 memory: EKF 112 B; rollback, N = 36: 5152 B; delayed horizon, D = 30, K = 6: 2496 B
 rollback ends every run on the reference's belief: largest difference 0.0e0
 the delayed EKF is the reference 300 ms earlier: largest difference 0.0e0
+both wrappers report each fix once, with the reference's NIS: yes
 ```
 
 A step is an epoch: ten odometry predictions, a compass reading and, on average, one fix. The
@@ -1414,6 +1418,12 @@ fixes arrived in. The delayed horizon's EKF is exact at its own time. At every e
 reference 300 ms earlier, again bit for bit, because every fix is on time for it. At the present,
 both are a little less accurate than the reference (0.376 m against 0.366 m). The newest fixes are
 still in flight, and no strategy can use a fix before it arrives.
+
+**The wrappers' innovations are the reference's too.** Rollback applies a fix again for every older
+one that arrives after it, and the NIS changes each time. The example asks both wrappers for the
+[reports](../filters/fusion.md#reports) and gets one per fix: 60 000 values, each equal to the
+reference's bit for bit. So a NIS test on the live system works as it does with a plain filter, up to
+$\tau_{\max}$ later.
 
 **Applying fixes on arrival lags the vehicle.** A fix taken $\tau$ ago says where the vehicle was,
 not where it is, so on a straight road the estimate settles $v \bar\tau$ behind the truth. With the

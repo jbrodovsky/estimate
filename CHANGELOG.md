@@ -8,6 +8,22 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `fusion::Rollback` and `fusion::DelayedHorizon` pass on the report of each measurement, once and with
+  its final value, so that consistency statistics and health checks count it right (#112).
+  `Rollback::predict_with`, `update_with` and `update_batch_with`, and `DelayedHorizon::step_with` and
+  `measure_with`, do what the methods without `_with` do and call a closure with each report and its
+  measurement's time. `Rollback::flush` passes on the rest at the end of a run.
+
+### Changed
+
+- **Breaking:** `fusion::Models` has an associated type `Report`, and `update` returns it instead of `()`
+  (#112). To keep an implementation as it is, add `type Report = ();`. To get the reports, name the
+  filter's report type instead, `type Report = GaussianReport<f64, U1>;` for example, return it from
+  `update` by dropping the `.map(|_| ())`, and call the new `_with` methods. With a gate, return the
+  `GateOutcome`.
+
 ### Fixed
 
 - `fusion::DelayedHorizon` could be stopped for good by one bad input (#131). `step` now returns
