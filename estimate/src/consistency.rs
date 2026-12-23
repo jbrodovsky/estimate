@@ -634,8 +634,8 @@ fn log_gamma_density<T: RealField>(half_value: &T, shape: &T, correction: &T) ->
 ///     + \frac{1}{1188 a^9} - \cdots
 /// ```
 ///
-/// The series is for a large $a$. A small one steps up to it with $\Gamma(a + 2) = (a + 1)\,
-/// \Gamma(a + 1)$:
+/// The series is for a large $a$. A small one steps up to it with
+/// $\Gamma(a + 2) = (a + 1) \Gamma(a + 1)$:
 ///
 /// ```math
 /// \delta(a) = \delta(a + 1) + \big(a + \tfrac{1}{2}\big) \ln\!\big(1 + \tfrac{1}{a}\big) - 1
