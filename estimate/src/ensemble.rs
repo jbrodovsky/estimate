@@ -860,6 +860,7 @@ mod tests {
         GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel,
         standard_normal,
     };
+    use crate::test_models::Whole;
 
     /// Samples of N(mean, covariance).
     fn samples<const N: usize>(
@@ -1454,6 +1455,30 @@ mod tests {
         let [mean, prediction, measurement] = [2.0, -3.0, 1e6].map(Vector1::new);
         let residual = residual_beside_mean(&measurement, &prediction, &mean, &(measurement - mean));
         assert_eq!(residual, Vector1::new(1e6 + 3.0));
+    }
+
+    /// In `f32`, one rounding of a coordinate of 10⁴ is more than the mean's default tolerance.
+    #[test]
+    fn large_states_update_in_f32() {
+        let mut rng = Pcg64Mcg::new(8);
+        for size in [1e3_f32, 1e4, 1e5, 1e6] {
+            for analysis in [Analysis::PerturbedObservations, Analysis::Adjustment] {
+                for _ in 0..20 {
+                    let centre = Vector2::new(size, -size);
+                    let members: [Vector2<f32>; 20] =
+                        core::array::from_fn(|_| centre + Vector2::from_fn(|_, _| standard_normal::<f32, _>(&mut rng)));
+                    let mut filter = EnsembleKalmanFilter::new(members, rng.clone())
+                        .unwrap()
+                        .with_analysis(analysis);
+                    let prior = filter.estimate().unwrap();
+                    let measurement = prior + Vector2::new(1.0, -1.0);
+                    filter.update(&Whole(1e-2_f32), &measurement).unwrap();
+                    // With so little noise, the members end up at the measurement.
+                    let distance = (filter.estimate().unwrap() - measurement).amax();
+                    assert!(distance < 0.2, "{analysis:?} at {size}: {distance}");
+                }
+            }
+        }
     }
 
     #[test]

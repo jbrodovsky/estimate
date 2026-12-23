@@ -327,7 +327,11 @@ where
 /// Settings for [`weighted_mean`]: when the iteration stops, and how long it may run.
 ///
 /// The defaults are a tolerance of $\sqrt{\varepsilon}$ on the norm of the tangent step (about
-/// $1.5 \times 10^{-8}$ in `f64`) and at most 20 iterations.
+/// $1.5 \times 10^{-8}$ in `f64` and $3.5 \times 10^{-4}$ in `f32`) and at most 20 iterations.
+///
+/// The tolerance is absolute, in the units of the tangent space, and covers only what is left of the
+/// step once its rounding error is taken out. So it needs no adjusting to the size of the state: where
+/// one rounding of a coordinate is larger than the tolerance, the mean is as good as the scalar allows.
 ///
 /// # Examples
 ///
@@ -339,7 +343,7 @@ where
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeanOptions<T> {
-    /// Stop once the tangent step $\lVert \delta \rVert$ is at most this.
+    /// Stop once the tangent step $\lVert \delta \rVert$, less its rounding error, is at most this.
     pub tolerance: T,
     /// Give up with [`MeanError::NotConverged`] after this many steps.
     pub max_iterations: usize,
@@ -374,7 +378,8 @@ impl<T: RealField> Default for MeanOptions<T> {
 pub enum MeanError {
     /// The tangent step was still above the tolerance after the last iteration.
     ///
-    /// Usually because the points are spread too widely on a curved manifold.
+    /// Usually because the points are spread too widely on a curved manifold. Rounding error alone does
+    /// not count, however large the state.
     NotConverged,
     /// A tangent step, or the mean itself, was NaN or $\pm\infty$.
     NonFinite,
@@ -423,10 +428,33 @@ impl core::error::Error for MeanError {}
 ///
 /// # Errors
 ///
-/// [`MeanError::NotConverged`] if the step is still larger than the tolerance after
-/// `options.max_iterations` steps, and [`MeanError::NonFinite`] if a step or the mean is NaN or
+/// [`MeanError::NotConverged`] if the step is still larger than the tolerance, and than its rounding
+/// error, after `options.max_iterations` steps, and [`MeanError::NonFinite`] if a step or the mean is NaN or
 /// $\pm\infty$. Each converts into the [`FilterError`](crate::FilterError) variant of the same
 /// name, so `?` works inside a filter.
+///
+/// # Rounding
+///
+/// A mean with large coordinates cannot be stored to within the tolerance: in `f32`, the numbers next
+/// to $10^4$ are $10^{-3}$ apart. The step then never gets shorter than what the last $\boxplus$
+/// rounded away,
+///
+/// ```math
+/// \rho = \delta_{k-1} - \left( \bar x_k \boxminus \bar x_{k-1} \right)
+/// ```
+///
+/// so the iteration also stops once $\lVert \delta_k - \rho \rVert \le \text{tolerance}$. A component
+/// of $\delta_k - \rho$ within the rounding error of the sum counts as zero, that is, within
+///
+/// ```math
+/// 4 \varepsilon \textstyle\sum_i \lvert w_i \left( x_i \boxminus \bar x \right) \rvert
+/// ```
+///
+/// The sum is compensated (Kahan, 1965), so its error does not grow with the number of points.
+///
+/// A component of the step that is longer than the farthest point's is never taken for rounding. With
+/// weights of both signs, a step on a rotation group can settle on whole turns, which $\boxplus$ drops
+/// as it drops a rounding error, and such a point is not a mean.
 ///
 /// # Examples
 ///
@@ -452,22 +480,110 @@ where
     DefaultAllocator: Allocator<X::Dim>,
 {
     let mut mean = start.clone();
+    // ρ = δₖ₋₁ − (x̄ₖ ⊟ x̄ₖ₋₁)
+    let mut rounded_away = mean.boxminus(&mean);
     for _ in 0..options.max_iterations {
-        let mut step = mean.boxminus(&mean);
-        for (point, weight) in points.clone() {
-            step += point.borrow().boxminus(&mean) * weight;
-        }
-        if !step.iter().all(T::is_finite) {
+        let sum = OffsetSum::around(&mean, points);
+        if !sum.step.iter().all(T::is_finite) {
             return Err(MeanError::NonFinite);
         }
-        mean = mean.boxplus(&step);
-        if step.norm() <= options.tolerance {
+        let next = mean.boxplus(&sum.step);
+        if sum.step.norm() <= options.tolerance || sum.beyond_rounding(&rounded_away).norm() <= options.tolerance {
             // x ⊟ x is NaN if anything in x is NaN or ±∞, on any manifold.
-            let is_finite = mean.boxminus(&mean).iter().all(T::is_finite);
-            return if is_finite { Ok(mean) } else { Err(MeanError::NonFinite) };
+            let is_finite = next.boxminus(&next).iter().all(T::is_finite);
+            return if is_finite { Ok(next) } else { Err(MeanError::NonFinite) };
         }
+        rounded_away = sum.step - next.boxminus(&mean);
+        mean = next;
     }
     Err(MeanError::NotConverged)
+}
+
+/// The weighted offsets of points from a base point $\bar x$, summed, with what it takes to judge the
+/// rounding of that sum.
+struct OffsetSum<T: RealField, D: DimName>
+where
+    DefaultAllocator: Allocator<D>,
+{
+    /// $\delta = \sum_i w_i (x_i \boxminus \bar x)$.
+    step: OVector<T, D>,
+    /// $\sum_i \lvert w_i (x_i \boxminus \bar x) \rvert$, by component.
+    magnitude: OVector<T, D>,
+    /// $\max_i \lvert x_i \boxminus \bar x \rvert$, by component.
+    farthest: OVector<T, D>,
+}
+
+impl<T: RealField, D: DimName> OffsetSum<T, D>
+where
+    DefaultAllocator: Allocator<D>,
+{
+    /// Sums the offsets from `base`, carrying the low digits $c$ that each addition loses (Kahan, 1965).
+    ///
+    /// ```math
+    /// t = w_i (x_i \boxminus \bar x) - c, \qquad
+    /// \delta' = \delta + t, \qquad
+    /// c \leftarrow (\delta' - \delta) - t, \qquad
+    /// \delta \leftarrow \delta'
+    /// ```
+    ///
+    /// The error is within $2 \varepsilon \sum_i \lvert w_i (x_i \boxminus \bar x) \rvert$ for any number of
+    /// points. In a plain sum it grows with that number, and quickly when many points are copies of one,
+    /// as after resampling, because each addition then rounds the same way.
+    fn around<X, P, I>(base: &X, points: &I) -> Self
+    where
+        X: Manifold<Scalar = T, Dim = D>,
+        P: Borrow<X>,
+        I: IntoIterator<Item = (P, T)> + Clone,
+    {
+        // x̄ ⊟ x̄ is zero, or NaN if anything in x̄ is NaN or ±∞.
+        let mut step = base.boxminus(base);
+        let mut lost = OVector::<T, D>::zeros();
+        let mut magnitude = OVector::<T, D>::zeros();
+        let mut farthest = OVector::<T, D>::zeros();
+        for (point, weight) in points.clone() {
+            let offset = point.borrow().boxminus(base);
+            farthest.zip_apply(&offset, |largest, offset| *largest = largest.clone().max(offset.abs()));
+            let term = offset * weight;
+            magnitude += term.abs();
+            let term = term - &lost;
+            let sum = &step + &term;
+            lost = (&sum - &step) - term;
+            step = sum;
+        }
+        Self {
+            step,
+            magnitude,
+            farthest,
+        }
+    }
+
+    /// The part of the step that rounding does not explain, given what the last $\boxplus$ rounded away.
+    ///
+    /// ```math
+    /// r_j = \begin{cases}
+    ///   \delta_j & \text{if } \lvert \delta_j \rvert > \max_i \lvert x_i \boxminus \bar x \rvert_j \\
+    ///   0 & \text{if } \lvert \delta_j - \rho_j \rvert
+    ///     \le 4 \varepsilon \sum_i \lvert w_i (x_i \boxminus \bar x) \rvert_j \\
+    ///   \delta_j - \rho_j & \text{otherwise}
+    /// \end{cases}
+    /// ```
+    ///
+    /// By component, because components differ in scale: a far position must not excuse a heading that
+    /// is still turning. The factor 4 is for two sums, this one and the one behind $\rho$.
+    fn beyond_rounding(&self, rounded_away: &OVector<T, D>) -> OVector<T, D> {
+        let sum_rounding = T::default_epsilon() * nalgebra::convert(4.0);
+        (&self.step - rounded_away)
+            .zip_map(&self.magnitude, |rest, magnitude| {
+                if rest.clone().abs() <= magnitude * sum_rounding.clone() {
+                    T::zero()
+                } else {
+                    rest
+                }
+            })
+            .zip_zip_map(&self.step, &self.farthest, |rest, step, farthest| {
+                if step.clone().abs() <= farthest { rest } else { step }
+            })
+    }
 }
 
 /// Checks of the $\boxplus$/$\boxminus$ axioms for any [`Manifold`], for property-based tests.
@@ -2254,11 +2370,17 @@ pub mod so3 {
 #[cfg(test)]
 mod mean_tests {
     use core::f64::consts::PI;
+    use std::vec::Vec;
 
-    use nalgebra::{U1, Vector1, Vector2, Vector3};
+    use nalgebra::allocator::Allocator;
+    use nalgebra::{DefaultAllocator, RealField, U1, Vector1, Vector2, Vector3};
+    use rand_pcg::Pcg64Mcg;
 
-    use super::so3::{Right, So3};
+    use super::so2::So2;
+    use super::so3::{Left, Right, So3};
     use super::{Manifold, MeanError, MeanOptions, weighted_mean};
+    use crate::model::standard_normal;
+    use crate::test_models::{Pose, perturb, scalar};
 
     #[test]
     fn euclidean_mean_is_the_weighted_sum() {
@@ -2355,5 +2477,181 @@ mod mean_tests {
             ),
             Err(MeanError::NonFinite)
         );
+    }
+
+    /// The mean with equal weights and the default options, from the first point.
+    fn default_mean<T: RealField, X: Manifold<Scalar = T>>(points: &[X]) -> Result<X, MeanError>
+    where
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        let weight = T::one() / T::from_usize(points.len()).unwrap();
+        let weighted = points.iter().map(|point| (point, weight.clone()));
+        weighted_mean(points.first().unwrap(), &weighted, &MeanOptions::default())
+    }
+
+    /// Points with the deviation `spread` in each coordinate around `(centre, -centre)`.
+    fn scattered<T: RealField>(centre: f64, spread: f64, count: usize, rng: &mut Pcg64Mcg) -> Vec<Vector2<T>> {
+        (0..count)
+            .map(|_| {
+                let offset = Vector2::from_fn(|_, _| standard_normal::<f64, _>(rng) * spread);
+                (Vector2::new(centre, -centre) + offset).map(scalar::<T>)
+            })
+            .collect()
+    }
+
+    /// The default options find the mean of these points to the rounding of the largest one.
+    fn check_vector_mean<T: RealField>(points: &[Vector2<T>]) {
+        let mean = default_mean(points).unwrap_or_else(|error| panic!("{error} from {:?}", points.first()));
+        // Offsets from a point are exact where the points are close, and a compensated sum keeps them so.
+        let origin = points.first().unwrap();
+        let weight = T::one() / T::from_usize(points.len()).unwrap();
+        let (mut offset, mut lost) = (Vector2::<T>::zeros(), Vector2::<T>::zeros());
+        for point in points {
+            let term = (point - origin) * weight.clone() - &lost;
+            let sum = &offset + &term;
+            lost = (&sum - &offset) - term;
+            offset = sum;
+        }
+        let largest = points
+            .iter()
+            .fold(T::zero(), |largest, point| largest.max(point.amax()));
+        let error = (&mean - (origin + offset)).amax();
+        assert!(
+            error <= largest.clone() * T::default_epsilon() * scalar(4.0),
+            "off by {error} at {largest}"
+        );
+    }
+
+    /// One rounding of a large coordinate is more than $\sqrt{\varepsilon}$, and so is the rounding
+    /// of the sum over widely spread points.
+    #[test]
+    fn default_options_converge_on_vectors_of_any_size() {
+        let mut rng = Pcg64Mcg::new(1);
+        for exponent in -3..=37 {
+            let size = 10.0_f64.powi(exponent);
+            for (centre, spread) in [(size, 1.0), (size, 1e-3 * size), (size, size), (0.0, size)] {
+                for count in [2, 3, 20] {
+                    for _ in 0..10 {
+                        check_vector_mean(&scattered::<f32>(centre, spread, count, &mut rng));
+                    }
+                }
+            }
+        }
+        for exponent in (-3..=307).step_by(5) {
+            let size = 10.0_f64.powi(exponent);
+            for (centre, spread) in [(size, 1.0), (size, 1e-9 * size), (size, size), (0.0, size)] {
+                for count in [2, 3, 20] {
+                    for _ in 0..10 {
+                        check_vector_mean(&scattered::<f64>(centre, spread, count, &mut rng));
+                    }
+                }
+            }
+        }
+    }
+
+    /// As resampling leaves them: many copies of one point. Each addition of the same term rounds the
+    /// same way, so the error of a plain sum grows with their number.
+    #[test]
+    fn many_copies_of_a_point_do_not_stop_the_mean() {
+        let mut rng = Pcg64Mcg::new(2);
+        for spread in [1e3, 1e6] {
+            for _ in 0..5 {
+                let mut points = scattered::<f32>(0.0, spread, 4000, &mut rng);
+                let copy = *points.first().unwrap();
+                points.iter_mut().take(2000).for_each(|point| *point = copy);
+                check_vector_mean(&points);
+            }
+        }
+    }
+
+    /// The default options find a point that the weighted offsets cancel around.
+    fn check_rotation_mean<T: RealField, X: Manifold<Scalar = T>>(centre: &X)
+    where
+        DefaultAllocator: Allocator<X::Dim>,
+    {
+        let mut rng = Pcg64Mcg::new(3);
+        for deviation in [1e-3, 0.1, 0.5] {
+            for count in [2, 3, 20, 200] {
+                let points: Vec<X> = (0..count)
+                    .map(|_| perturb(centre, &scalar(deviation * deviation), &mut rng))
+                    .collect();
+                let mean = default_mean(&points).unwrap();
+                let weight = T::one() / T::from_usize(count).unwrap();
+                let mut residual = mean.boxminus(&mean);
+                for point in &points {
+                    residual += point.boxminus(&mean) * weight.clone();
+                }
+                assert!(residual.norm() <= T::default_epsilon().sqrt(), "{residual}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_options_converge_on_rotations_in_either_scalar() {
+        fn check<T: RealField>() {
+            for angle in [0.0, -2.0, PI, 1e4, 1e30] {
+                check_rotation_mean(&So2::<T>::from_radians(scalar(angle)));
+                let rotation_vector = Vector3::new(angle, -0.5 * angle, 0.1).map(scalar::<T>);
+                check_rotation_mean(&So3::<T, Right>::from_rotation_vector(&rotation_vector));
+                check_rotation_mean(&So3::<T, Left>::from_rotation_vector(&rotation_vector));
+            }
+        }
+        check::<f32>();
+        check::<f64>();
+    }
+
+    /// The rounding of a far position is much larger than the tolerance, but it does not excuse a
+    /// heading that is still turning.
+    #[test]
+    fn a_far_position_does_not_stop_the_heading_early() {
+        let mut rng = Pcg64Mcg::new(4);
+        for size in [1e4, 1e6, 1e8] {
+            for spread in [1.0, 1e3] {
+                for _ in 0..50 {
+                    let positions = scattered::<f32>(size, spread, 5, &mut rng);
+                    let poses: Vec<Pose<f32>> = positions
+                        .iter()
+                        .map(|position| Pose {
+                            heading: So2::from_radians(standard_normal::<f32, _>(&mut rng)),
+                            position: *position,
+                        })
+                        .collect();
+                    let headings: Vec<So2<f32>> = poses.iter().map(|pose| pose.heading).collect();
+                    let expected = default_mean(&headings).unwrap();
+                    let turn = default_mean(&poses).unwrap().heading.boxminus(&expected).x;
+                    assert!(turn.abs() < 1e-6, "{turn}");
+                }
+            }
+        }
+    }
+
+    /// A step of whole turns comes back to where it began, like a step lost to rounding, but the point
+    /// is no mean: the weighted offsets add up to $2 \pi$ there, not to zero.
+    #[test]
+    fn a_step_of_whole_turns_is_not_convergence() {
+        fn check<T: RealField>() {
+            let start = So2::<T>::identity();
+            let points = [
+                (start.clone(), scalar::<T>(1.0 - PI)),
+                (So2::from_radians(scalar(2.0)), scalar(PI)),
+            ];
+            let result = weighted_mean(&start, &points, &MeanOptions::default());
+            assert_eq!(result.unwrap_err(), MeanError::NotConverged);
+        }
+        check::<f32>();
+        check::<f64>();
+    }
+
+    /// Weights that sum to two throw the mean from one side of the point to the other for ever, by a
+    /// step that never shrinks.
+    #[test]
+    fn an_oscillation_is_not_convergence_at_any_size() {
+        for size in [0.0_f32, 1.0, 1e4, 1e6, 1e8, 1e30] {
+            let point = Vector2::new(size, -size);
+            let start = point + Vector2::new(1.0, 2.0) * size.max(1.0) * 1e-3;
+            assert_ne!(start, point);
+            let result = weighted_mean(&start, &[(point, 2.0)], &MeanOptions::default());
+            assert_eq!(result.unwrap_err(), MeanError::NotConverged, "at {size}");
+        }
     }
 }
