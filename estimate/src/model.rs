@@ -1557,64 +1557,6 @@ where
     }
 }
 
-/// The lower-triangular factor of a symmetric matrix, with a zero column for each pivot that is at
-/// most `null_below`.
-///
-/// # Errors
-///
-/// [`FilterError::NotPositiveDefinite`] for a pivot below `indefinite_below`; with `None` a
-/// negative pivot counts as null, for a matrix that is singular and carries rounding error.
-/// [`FilterError::NonFinite`] for a NaN or infinite entry.
-pub(crate) fn cholesky_with_null_pivots<T: RealField, N: DimName>(
-    matrix: &OMatrix<T, N, N>,
-    null_below: &T,
-    indefinite_below: Option<&T>,
-) -> Result<OMatrix<T, N, N>, FilterError>
-where
-    DefaultAllocator: Allocator<N, N>,
-{
-    check_finite(matrix.iter())?;
-    let dim = N::DIM;
-    // Every index below is in 0..n, so the error is never returned; it stands in for a panic.
-    let entry = |source: &OMatrix<T, N, N>, row: usize, column: usize| {
-        source
-            .get((row, column))
-            .cloned()
-            .ok_or_else(|| FilterError::DimensionMismatch {
-                expected: dim,
-                found: row.max(column),
-            })
-    };
-    let mut factor = OMatrix::<T, N, N>::zeros();
-    for column in 0..dim {
-        let mut pivot = entry(matrix, column, column)?;
-        for inner in 0..column {
-            let value = entry(&factor, column, inner)?;
-            pivot -= value.clone() * value;
-        }
-        if indefinite_below.is_some_and(|bound| pivot < *bound) {
-            return Err(FilterError::NotPositiveDefinite);
-        }
-        if pivot <= *null_below {
-            continue;
-        }
-        let root = pivot.sqrt();
-        if let Some(diagonal) = factor.get_mut((column, column)) {
-            *diagonal = root.clone();
-        }
-        for row in (column..dim).skip(1) {
-            let mut value = entry(matrix, row, column)?;
-            for inner in 0..column {
-                value -= entry(&factor, row, inner)? * entry(&factor, column, inner)?;
-            }
-            if let Some(below) = factor.get_mut((row, column)) {
-                *below = value / root.clone();
-            }
-        }
-    }
-    Ok(factor)
-}
-
 #[cfg(test)]
 mod tests {
     use core::f64::consts::PI;

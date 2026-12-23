@@ -272,10 +272,14 @@ This page records the decisions that shape the code.
       `filter::InflateObserved<H>: Update<H>`, which the KF/EKF, UKF and EnKF implement. $G$ and $M$ are
       recomputed from the model, not from $S - R$, which cancels when $R$ dominates. $M$ is singular for
       a measurement with redundant components (a direction), hence the pseudo-inverse; it is scaled to
-      unit diagonal first, so units do not decide which directions count as null, and a pivot that
-      rounding makes negative is null, not an error. The increase is applied with
-      `Covariance::propagate`, so the covariance trait did not grow. The KF reads `dense()` to form $G$,
-      an exception to decision 10 on the rare path only. The EnKF moves its members instead,
+      unit diagonal first, so units do not decide which directions count as null. A direction is null
+      only if the others explain all but $16 m \varepsilon$ of its variance, since readings that nearly
+      agree still observe their difference. $H P H^\top$ can lose far more digits than that when the
+      filter knows $H x$ much better than $x$, so what is left after the last pivot may be negative by
+      $\varepsilon^{1/4}$ before $M$ counts as indefinite (`NotPositiveDefinite`), and no direction adds
+      more to a variance than $(\alpha - 1) P_{ii}$, the most it can explain (#118). The increase is
+      applied with `Covariance::propagate`, so the covariance trait did not grow. The KF reads `dense()`
+      to form $G$, an exception to decision 10 on the rare path only. The EnKF moves its members instead,
       $a_i \leftarrow a_i + (\sqrt{\alpha} - 1)\, G M^{+} \zeta_i$, which gives the same covariance.
     - **Replay:** the count of failures belongs to the snapshot, so the caller wraps one struct with the
       filter and its gates in `Rollback`. A rejection is `Ok(())` from `Models::update`, so a replay

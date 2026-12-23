@@ -47,7 +47,7 @@ use nalgebra::allocator::Allocator;
 use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField};
 
 use crate::FilterError;
-use crate::model::cholesky_with_null_pivots;
+use crate::model::{check_eliminated, correlation_matrix, correlation_tolerance, eliminate_largest_pivot};
 
 /// A covariance representation: how a Gaussian filter stores and updates $P$.
 ///
@@ -785,23 +785,38 @@ where
 
 /// The directions a measurement observes, from the covariance $M$ of its prediction.
 ///
-/// $M$ may be singular, so its inverse is replaced by a whitening $W$ with $W^\top W = M^{+}$ on the
-/// range of $M$. The components are first scaled to unit variance, so that which directions count
-/// as unobserved does not depend on the measurement's units.
+/// $M$ may be singular, so its inverse is replaced by a whitening $W$, one row per observed direction
+/// and zero otherwise:
+///
+/// ```math
+/// (W A)^\top (W A) = A^\top M^{+} A \quad \text{for } A \text{ in the range of } M
+/// ```
+///
+/// Directions are taken from the correlation matrix, the one with the most variance left first, so
+/// that which of them count as observed does not depend on the measurement's units.
 pub(crate) struct ObservedDirections<T: RealField, M: DimName>
 where
     DefaultAllocator: Allocator<M> + Allocator<M, M>,
 {
+    /// $D = \operatorname{diag}\left(\sqrt{M_{ii}}\right)$, with one for a component without variance.
     deviations: OVector<T, M>,
-    /// The factor of the correlation matrix, with one on the diagonal of an unobserved direction.
-    factor: OMatrix<T, M, M>,
+    /// $D W^\top$: the whitening of the correlation matrix, transposed.
+    whitening_transpose: OMatrix<T, M, M>,
 }
 
 impl<T: RealField, M: DimName> ObservedDirections<T, M>
 where
     DefaultAllocator: Allocator<M> + Allocator<M, M>,
 {
-    /// Factors $M$. The only failure is a NaN or infinite entry.
+    /// Whitens $M$.
+    ///
+    /// A direction is unobserved if the others explain all but a rounding error of its variance.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] for a NaN or infinite entry, and
+    /// [`FilterError::NotPositiveDefinite`] if $M$ is indefinite, which the unscented transform can
+    /// produce when its centre weight is negative.
     pub(crate) fn new(predicted_covariance: &OMatrix<T, M, M>) -> Result<Self, FilterError> {
         let deviations = predicted_covariance.diagonal().map(|variance| {
             if variance > T::zero() {
@@ -810,34 +825,47 @@ where
                 T::one()
             }
         });
-        let mut correlation = predicted_covariance.clone();
-        divide_rows(&mut correlation, &deviations);
-        correlation = correlation.transpose();
-        divide_rows(&mut correlation, &deviations);
-        // A singular M carries rounding error that is large next to its smallest pivots, more so
-        // when it comes from differences of sigma points, and can push one below zero. Such a
-        // direction is a combination of the others, so there is nothing to grow along it.
-        let mut factor = cholesky_with_null_pivots(&correlation, &T::default_epsilon().sqrt(), None)?;
-        for column in 0..M::DIM {
-            if let Some(pivot) = factor.get_mut((column, column))
-                && pivot.is_zero()
-            {
-                *pivot = T::one();
+        let mut residual = correlation_matrix(&symmetrize(predicted_covariance))?;
+        let mut factor = OMatrix::<T, M, M>::zeros();
+        // Eᵀ, where the rows of E take a measurement to what the directions so far leave unexplained.
+        let mut unexplained = OMatrix::<T, M, M>::identity();
+        let mut whitening_transpose = OMatrix::<T, M, M>::zeros();
+        let null_below = correlation_tolerance::<T, M>();
+        for _ in 0..M::DIM {
+            let Some(index) = eliminate_largest_pivot(&mut residual, &mut factor, &null_below) else {
+                break;
+            };
+            let (Some(loading), Some(source), Some(mut direction)) = (
+                factor.column_iter().nth(index),
+                unexplained.column_iter().nth(index),
+                whitening_transpose.column_iter_mut().nth(index),
+            ) else {
+                break;
+            };
+            // w = Eᵀ eₚ / √Sₚₚ, E ← E − b wᵀ
+            direction.copy_from(&source);
+            if let Some(root) = loading.get(index) {
+                direction.unscale_mut(root.clone());
             }
+            unexplained.ger(-T::one(), &direction, &loading, T::one());
         }
-        Ok(Self { deviations, factor })
+        // H P Hᵀ loses digits when the filter knows H x far better than x itself, so a singular M can
+        // come out further below zero than its own size explains. ε^¼ allows for three quarters of
+        // the digits; an M beyond that is indefinite.
+        check_eliminated(&residual, &T::default_epsilon().sqrt().sqrt())?;
+        Ok(Self {
+            deviations,
+            whitening_transpose,
+        })
     }
 
-    /// $W A$, for an $A$ whose columns lie in the range of $M$.
+    /// $W A$. What the columns of $A$ hold outside the range of $M$ is dropped.
     pub(crate) fn whiten<K: DimName>(&self, mut columns: OMatrix<T, M, K>) -> Result<OMatrix<T, M, K>, FilterError>
     where
         DefaultAllocator: Allocator<M, K>,
     {
         divide_rows(&mut columns, &self.deviations);
-        if !self.factor.solve_lower_triangular_mut(&mut columns) {
-            return Err(FilterError::NotPositiveDefinite);
-        }
-        all_finite(columns)
+        all_finite(self.whitening_transpose.tr_mul(&columns))
     }
 }
 
@@ -867,7 +895,8 @@ pub(crate) fn check_inflation<T: RealField>(factor: &T) -> Result<(), FilterErro
 /// ```
 ///
 /// `cross_covariance` is $G^\top$, $m \times n$, and `predicted_covariance` is $M$, without the
-/// measurement noise. On error $P$ is unchanged.
+/// measurement noise. Each observed direction adds at most $(\alpha - 1) P_{ii}$ to a variance. On error
+/// $P$ is unchanged.
 pub(crate) fn inflate_covariance<T, N, M, C>(
     covariance: &mut C,
     cross_covariance: OMatrix<T, M, N>,
@@ -882,7 +911,21 @@ where
     DefaultAllocator: Allocator<N, N> + Allocator<M> + Allocator<M, M> + Allocator<M, N>,
 {
     check_inflation(&factor)?;
-    let whitened = ObservedDirections::new(predicted_covariance)?.whiten(cross_covariance)?;
+    let mut whitened = ObservedDirections::new(predicted_covariance)?.whiten(cross_covariance)?;
+    let prior = covariance.dense();
+    for mut direction in whitened.row_iter_mut() {
+        // |W Gᵀ|ₖᵢ ≤ √Pᵢᵢ: a direction explains at most all of a state's variance. More than that means
+        // rounding made its own variance too small, so take the smallest one that is possible.
+        let excess = direction
+            .iter()
+            .enumerate()
+            .filter_map(|(index, covariance)| {
+                let variance = prior.get((index, index)).filter(|variance| **variance > T::zero())?;
+                Some(covariance.clone().abs() / variance.clone().sqrt())
+            })
+            .fold(T::one(), T::max);
+        direction.unscale_mut(excess);
+    }
     let increase = whitened.tr_mul(&whitened) * (factor - T::one());
     covariance.propagate(&OMatrix::<T, N, N>::identity(), &increase)
 }
@@ -920,10 +963,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use nalgebra::{Matrix1, Matrix2, Matrix2x3, Matrix3, Matrix3x2, SMatrix, SVector, SymmetricEigen, Vector2};
+    use nalgebra::{
+        Matrix1, Matrix2, Matrix2x3, Matrix3, Matrix3x2, RealField, RowVector3, SMatrix, SVector, SymmetricEigen,
+        Vector2, Vector3,
+    };
     use proptest::prelude::*;
+    use rand_pcg::Pcg64Mcg;
 
-    use super::{Covariance, Dense, FilterError, Gain};
+    use super::{Covariance, Dense, FilterError, Gain, ObservedDirections, inflate_covariance};
+    use crate::ensemble::EnsembleKalmanFilter;
+    use crate::filter::InflateObserved;
+    use crate::model::{LinearMeasurement, standard_normal};
 
     /// A random symmetric positive definite $N \times N$ matrix $A A^\top + \lambda I$.
     fn spd<const N: usize>(min_eigenvalue: f64) -> impl Strategy<Value = SMatrix<f64, N, N>> {
@@ -1108,5 +1158,183 @@ mod tests {
             Gain::new(Matrix2::identity(), Matrix2::new(f64::NAN, 0.0, 0.0, 1.0)).map(|_| ()),
             Err(FilterError::NonFinite)
         );
+    }
+
+    /// Two readings that nearly agree still see both states (#118).
+    #[test]
+    fn inflation_reaches_nearly_dependent_rows() {
+        let mut inflated = Dense::new(Matrix2::<f32>::identity()).unwrap();
+        let jacobian = Matrix2::new(1.0_f32, 0.0, 1.0, 0.01);
+        inflate_covariance(&mut inflated, jacobian, &(jacobian * jacobian.transpose()), 4.0).unwrap();
+        assert!(
+            (inflated.dense() - Matrix2::identity() * 4.0).amax() < 0.02,
+            "{}",
+            inflated.dense()
+        );
+
+        let mut inflated = Dense::new(Matrix2::<f64>::identity()).unwrap();
+        let jacobian = Matrix2::new(1.0, 0.0, 1.0, 1e-5);
+        inflate_covariance(&mut inflated, jacobian, &(jacobian * jacobian.transpose()), 4.0).unwrap();
+        assert!(
+            (inflated.dense() - Matrix2::identity() * 4.0).amax() < 1e-4,
+            "{}",
+            inflated.dense()
+        );
+    }
+
+    /// A negative variance, or a correlation above one, belongs to no measurement (#118).
+    #[test]
+    fn inflation_rejects_an_indefinite_prediction() {
+        for scale in [1.0, 1000.0] {
+            let mut covariance = Dense::new(Matrix1::new(1.0)).unwrap();
+            let before = covariance.clone();
+            assert_eq!(
+                inflate_covariance(
+                    &mut covariance,
+                    Matrix1::new(scale),
+                    &Matrix1::new(-9.0 * scale * scale),
+                    2.0
+                ),
+                Err(FilterError::NotPositiveDefinite)
+            );
+            assert_eq!(covariance, before);
+        }
+        assert_eq!(
+            ObservedDirections::new(&Matrix2::new(1.0, 2.0, 2.0, 1.0)).map(|_| ()),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        assert_eq!(
+            ObservedDirections::new(&Matrix2::new(1.0, 1.0, 1.0, 0.0)).map(|_| ()),
+            Err(FilterError::NotPositiveDefinite)
+        );
+    }
+
+    /// What lies outside the range of $M$ is dropped, not passed through (#118).
+    #[test]
+    fn whitening_projects_out_the_null_space() {
+        let singular = Matrix2::new(1.0_f64, 1.0, 1.0, 1.0);
+        let observed = ObservedDirections::new(&singular).unwrap();
+        let whitened = observed.whiten(Matrix2::new(1.0, 0.0, 1.0, 1e-3)).unwrap();
+        assert!(
+            (whitened.tr_mul(&whitened) - Matrix2::new(1.0, 0.0, 0.0, 0.0)).amax() < 1e-12,
+            "{whitened}"
+        );
+        // A component with no variance has nothing to say, whatever its row holds.
+        let observed = ObservedDirections::new(&Matrix2::new(4.0_f64, 0.0, 0.0, 0.0)).unwrap();
+        let whitened = observed.whiten(Vector2::new(2.0, 5.0)).unwrap();
+        assert!((whitened.norm() - 1.0).abs() < 1e-15, "{whitened}");
+    }
+
+    /// A reading repeated in other units says nothing new, so it changes nothing.
+    fn check_repeated_reading<T: RealField>(root: &Matrix3<f64>, row: &RowVector3<f64>, unit: f64, tolerance: f64) {
+        let convert = |entry: f64| nalgebra::convert::<f64, T>(entry);
+        let prior = Dense::new((root * root.transpose()).map(convert)).unwrap();
+        let row = row.map(convert);
+        let inflate = |jacobian: SMatrix<T, 1, 3>| {
+            let mut inflated = prior.clone();
+            let cross = &jacobian * prior.dense();
+            inflate_covariance(
+                &mut inflated,
+                cross.clone(),
+                &(cross * jacobian.transpose()),
+                convert(4.0),
+            )
+            .unwrap();
+            inflated.dense()
+        };
+        let once = inflate(row.clone());
+        let mut inflated = prior.clone();
+        let jacobian = SMatrix::<T, 3, 3>::from_rows(&[row.clone(), &row * convert(unit), &row * convert(-0.3)]);
+        let cross = &jacobian * prior.dense();
+        inflate_covariance(
+            &mut inflated,
+            cross.clone(),
+            &(cross * jacobian.transpose()),
+            convert(4.0),
+        )
+        .unwrap();
+        let deviations = prior.dense().diagonal().map(T::sqrt);
+        let difference = (inflated.dense() - once).component_div(&(&deviations * deviations.transpose()));
+        assert!(difference.amax() < convert(tolerance), "{difference}");
+    }
+
+    proptest! {
+        /// Truly dependent rows are inflated once, in either scalar, for a filter that knows its
+        /// states to very different accuracies (#118).
+        #[test]
+        fn inflation_counts_a_repeated_reading_once(
+            root in matrix::<3, 3>(),
+            row in matrix::<1, 3>(),
+            settled in -2..=0_i32,
+            unit in prop::sample::select(std::vec![3.1, 1e4, 7e-5]),
+        ) {
+            let scales = Matrix3::from_diagonal(&Vector3::new(1.0, 10.0_f64.powi(settled), 1.0));
+            let root = root * scales + Matrix3::identity() * 1e-2;
+            prop_assume!(row.norm() > 0.1);
+            check_repeated_reading::<f64>(&root, &row, unit, 1e-9);
+            check_repeated_reading::<f32>(&root, &row, unit, 1e-2);
+        }
+
+        /// The inflated covariance is the prior's $\alpha$ times over in every observed direction,
+        /// however nearly dependent the readings are, and no variance grows by more than that.
+        #[test]
+        fn inflation_reaches_every_observed_direction(
+            jacobian in matrix::<3, 3>(),
+            closeness in -5..=0_i32,
+            units in prop::array::uniform3(-6..=6_i32),
+        ) {
+            let mut jacobian = jacobian + Matrix3::identity() * 5.0;
+            let near = jacobian.row(0) + jacobian.row(2) * 10.0_f64.powi(closeness);
+            jacobian.set_row(2, &near);
+            let units = Matrix3::from_diagonal(&Vector3::from(units.map(|unit| 10.0_f64.powi(unit))));
+            let jacobian = units * jacobian;
+            let mut inflated = Dense::new(Matrix3::identity())?;
+            inflate_covariance(&mut inflated, jacobian, &(jacobian * jacobian.transpose()), 4.0)?;
+            // ε / closeness² is what rounding does to the last pivot.
+            let tolerance = 1e-13 * 0.01_f64.powi(closeness);
+            prop_assert!((inflated.dense() - Matrix3::identity() * 4.0).amax() < tolerance, "{}", inflated.dense());
+        }
+    }
+
+    /// Rounding can leave a pivot of $M$ too small. What the direction adds is then bounded by the
+    /// variance there is to explain, not by the error (#118).
+    #[test]
+    fn inflation_is_bounded_when_rounding_shrinks_a_pivot() {
+        let jacobian = Matrix2::new(1.0, 0.0, 1.0, 1e-3);
+        let mut predicted = jacobian * jacobian.transpose();
+        // The second pivot is 1e-6; leave a tenth of it.
+        predicted.m22 -= 9e-7;
+        let mut inflated = Dense::new(Matrix2::<f64>::identity()).unwrap();
+        inflate_covariance(&mut inflated, jacobian, &predicted, 4.0).unwrap();
+        assert!(
+            (inflated.dense() - Matrix2::identity() * 4.0).amax() < 1e-2,
+            "{}",
+            inflated.dense()
+        );
+    }
+
+    /// Four members span three directions, whatever the number of sensors. All of the ensemble's
+    /// spread is observed, so its whole sample covariance grows by the factor.
+    #[test]
+    fn inflation_of_an_ensemble_smaller_than_the_measurement() {
+        fn check<T: RealField>(tolerance: f64) {
+            let convert = |entry: f64| nalgebra::convert::<f64, T>(entry);
+            let mut rng = Pcg64Mcg::new(7);
+            for _ in 0..200 {
+                let units = [1.0, 10.0, 1e-3, 1.0, 0.1, 1e-2];
+                let jacobian =
+                    SMatrix::<T, 6, 6>::from_fn(|row, _| standard_normal::<T, _>(&mut rng) * convert(units[row]));
+                let sensor = LinearMeasurement::new(jacobian, SMatrix::<T, 6, 6>::identity()).unwrap();
+                let members: [SVector<T, 6>; 4] =
+                    core::array::from_fn(|_| SVector::from_fn(|_, _| standard_normal::<T, _>(&mut rng)));
+                let mut ensemble = EnsembleKalmanFilter::new(members, Pcg64Mcg::new(0)).unwrap();
+                let prior = ensemble.covariance().unwrap();
+                ensemble.inflate_observed(&sensor, convert(4.0)).unwrap();
+                let difference = ensemble.covariance().unwrap() - &prior * convert(4.0);
+                assert!(difference.amax() < prior.amax() * convert(tolerance), "{difference}");
+            }
+        }
+        check::<f64>(1e-10);
+        check::<f32>(1e-2);
     }
 }
