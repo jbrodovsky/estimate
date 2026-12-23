@@ -218,7 +218,11 @@ This page records the decisions that shape the code.
     `SampleProcess`, `Update` only `GaussianMeasurement`, and the report is `GaussianReport`
     from $\mathcal{N}(\bar z, S)$. `#[non_exhaustive] enum Analysis { PerturbedObservations,
     Adjustment }` shares predict and storage; the EAKF is serial after whitening by
-    $R = L L^\top$, so a correlated $R$ is fine. $P_{xz}$ and $S$ are built by rank-one updates
+    $R = L L^\top$, so a correlated $R$ is fine. Its increment is written without the division by the
+    observed variance, which cancels, and is taken in the tangent space at $\bar z$ for every component:
+    moving the base point between components mixes them on SO(3), where rotations do not commute. The
+    perturbed-observations residual $z \boxminus h(x^i)$ turns the way $z \boxminus \bar z$ does, so an
+    ensemble never splits across the cut locus (#127). $P_{xz}$ and $S$ are built by rank-one updates
     and $h$ is re-evaluated instead of cached, so nothing allocates and no $n \times n$ matrix
     is formed (`covariance()` exists for diagnostics only). Multiplicative inflation
     $\gamma \ge 1$ is applied after each predict. Localization is left for later.
