@@ -4325,7 +4325,7 @@ mod tests {
         /// 0 to 3, F singular or not, and an input.
         #[test]
         fn information_filter_matches_kf_in_mixed_units(
-            units in units(1.5),
+            units in units(8.0),
             initial_factor in invertible(),
             initial_mean in entries::<3, 1>(3.0),
             singular_transition in any::<bool>(),
@@ -4376,7 +4376,7 @@ mod tests {
         /// 10⁸ times Q⁻¹ (ten times 1/ε) or as much smaller, with Q of any rank.
         #[test]
         fn information_prediction_is_accurate_at_every_scale(
-            units in units(0.5),
+            units in units(3.0),
             factor in invertible(),
             transition in invertible(),
             noise_factor in invertible(),
