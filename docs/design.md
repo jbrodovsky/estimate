@@ -134,6 +134,10 @@ This page records the decisions that shape the code.
     `GaussianMeasurement → Likelihood` (through $z \boxminus h(x)$). No blanket
     `TransitionDensity`: on a manifold it ignores the Jacobian of $\boxplus$. A consequence of the
     blanket impls is that a Gaussian model cannot supply its own `sample` or `log_likelihood`.
+    The factor of $Q$ takes a pivot for zero within $16 n \varepsilon$ of its own $Q_{ii}$, that is, on
+    the correlation matrix. A small variance is then never dropped because another one is large, and
+    the units do not matter. The price is that a variance that is negative at all is an error, even
+    one that only rounding made negative: no unit-free rule can tell the two apart (#117).
 21. **Particle filter:** `particle::ParticleFilter<X, S, R>`. Storage `S` is any
     `AsRef<[Particle<X, T>]> + AsMut<…> + Clone` (`ParticleArray<X, N>`, or the
     caller's own `Vec<Particle<X, T>>`); a `Particle` is a public `(state, log_weight)` pair, reusable by the

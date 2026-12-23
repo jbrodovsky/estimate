@@ -113,6 +113,7 @@ use nalgebra::{Cholesky, DefaultAllocator, DimName, OMatrix, OVector, RealField}
 use rand_core::Rng;
 
 use crate::FilterError;
+use crate::covariance::symmetrize;
 use crate::manifold::{Manifold, Tangent};
 
 /// The process (motion) model for state type `X`: names only the input type.
@@ -1335,26 +1336,225 @@ pub(crate) fn standard_normal<T: RealField, R: Rng + ?Sized>(rng: &mut R) -> T {
 /// A lower-triangular $L$ with $L L^\top = A$, for a symmetric positive semi-definite $A$.
 ///
 /// Plain Cholesky fails on a singular $A$, and rank-deficient process noise is common (white-noise
-/// acceleration has rank one). A pivot within rounding of zero (relative to the largest diagonal
-/// entry) leaves its column of $L$ at zero instead; a clearly negative pivot is an error.
+/// acceleration has rank one). Here a pivot within rounding of zero leaves its column of $L$ at zero
+/// instead. Each pivot is compared with its own $A_{ii}$, not with the largest, so what counts as zero
+/// does not depend on the units of the components. An asymmetric $A$ stands for its symmetric part.
 ///
 /// # Errors
 ///
-/// [`FilterError::NotPositiveDefinite`] if $A$ is not positive semi-definite, and
-/// [`FilterError::NonFinite`] for a NaN entry.
+/// [`FilterError::NotPositiveDefinite`] if $A$ is not positive semi-definite: a negative variance, a
+/// covariance beside a zero variance, or a correlation matrix that is indefinite by more than rounding
+/// error. [`FilterError::NonFinite`] for a NaN or infinite entry.
 pub(crate) fn semidefinite_cholesky<T: RealField, N: DimName>(
     matrix: &OMatrix<T, N, N>,
 ) -> Result<OMatrix<T, N, N>, FilterError>
 where
     DefaultAllocator: Allocator<N, N>,
 {
-    let largest = (0..N::DIM)
-        .filter_map(|index| matrix.get((index, index)))
-        .fold(T::zero(), |largest, entry| largest.max(entry.clone().abs()));
-    // 16 n ε max|Aᵢᵢ|: a few ulps of rounding per term of the pivot's sum.
+    let symmetric = symmetrize(matrix);
+    // The usual case. The error of a pivot, relative to its Aᵢᵢ, is about ε over the smallest relative
+    // pivot before it, so if all are above √ε then none is a rounding error.
+    let clear_of_rounding = T::default_epsilon().sqrt();
+    if let Some(cholesky) = Cholesky::new(symmetric.clone()) {
+        let factor = cholesky.unpack();
+        let positive_definite = (0..N::DIM).all(|index| {
+            matches!(
+                (factor.get((index, index)), symmetric.get((index, index))),
+                (Some(root), Some(variance))
+                    if root.clone().powi(2) > clear_of_rounding.clone() * variance.clone()
+            )
+        });
+        if positive_definite {
+            return Ok(factor);
+        }
+    }
+    pivoted_cholesky(&symmetric)
+}
+
+/// [`semidefinite_cholesky`] for a symmetric matrix that may be singular.
+///
+/// ```math
+/// C_{ij} = \frac{A_{ij}}{\sqrt{A_{ii} A_{jj}}}, \qquad C = B B^\top, \qquad
+/// L = \operatorname{diag}\left(\sqrt{A_{ii}}\right) B Q
+/// ```
+///
+/// $B$ comes from eliminating the largest pivot of the correlation matrix $C$ first. In the given
+/// order, a pivot's error grows with the inverse of the pivots before it, so with two nearly dependent
+/// rows a singular matrix looks indefinite. The rotation $Q$ then makes the factor lower triangular.
+fn pivoted_cholesky<T: RealField, N: DimName>(symmetric: &OMatrix<T, N, N>) -> Result<OMatrix<T, N, N>, FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let tolerance = correlation_tolerance::<T, N>();
+    let mut residual = correlation_matrix(symmetric)?;
+    let mut factor = OMatrix::<T, N, N>::zeros();
+    for _ in 0..N::DIM {
+        if eliminate_largest_pivot(&mut residual, &mut factor, &tolerance).is_none() {
+            break;
+        }
+    }
+    check_eliminated(&residual, &tolerance)?;
+    rotate_to_lower_triangular(&mut factor, &tolerance);
+    for (index, mut row) in factor.row_iter_mut().enumerate() {
+        if let Some(variance) = symmetric.get((index, index)) {
+            row.scale_mut(variance.clone().sqrt());
+        }
+    }
+    Ok(factor)
+}
+
+/// $16 n \varepsilon$: the rounding error to expect in an $n \times n$ correlation matrix and its
+/// pivots.
+///
+/// A computed $G D G^\top$ with $D \succeq 0$ diagonal is off by a few $\varepsilon$ of
+/// $\sqrt{A_{ii} A_{jj}}$ per term, by Cauchy–Schwarz, and so is each step of the elimination.
+pub(crate) fn correlation_tolerance<T: RealField, N: DimName>() -> T {
     let sixteen_epsilon: T = T::default_epsilon() * nalgebra::convert::<f64, T>(16.0);
-    let tolerance = (0..N::DIM).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone()) * largest;
-    cholesky_with_null_pivots(matrix, &tolerance, Some(&-tolerance.clone()))
+    (0..N::DIM).fold(T::zero(), |sum, _| sum + sixteen_epsilon.clone())
+}
+
+/// The correlation matrix of a covariance, which must be exactly symmetric.
+///
+/// ```math
+/// C_{ij} = \frac{A_{ij}}{\sqrt{A_{ii} A_{jj}}}
+/// ```
+///
+/// A component with zero variance has a zero row and column. It has no scale to judge its
+/// covariances by, so they must be exactly zero.
+///
+/// # Errors
+///
+/// [`FilterError::NonFinite`] for a NaN or infinite entry, and [`FilterError::NotPositiveDefinite`]
+/// for a negative variance or a covariance beside a zero variance.
+pub(crate) fn correlation_matrix<T: RealField, N: DimName>(
+    covariance: &OMatrix<T, N, N>,
+) -> Result<OMatrix<T, N, N>, FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    check_finite(covariance.iter())?;
+    let mut correlation = covariance.clone();
+    for index in 0..N::DIM {
+        let variance = covariance.get((index, index)).cloned().unwrap_or_else(T::zero);
+        if variance < T::zero() {
+            return Err(FilterError::NotPositiveDefinite);
+        }
+        let deviation = variance.sqrt();
+        if let Some(mut row) = correlation.row_iter_mut().nth(index) {
+            if deviation.is_zero() {
+                if row.iter().all(T::is_zero) {
+                    continue;
+                }
+                return Err(FilterError::NotPositiveDefinite);
+            }
+            row.unscale_mut(deviation.clone());
+        }
+        if let Some(mut column) = correlation.column_iter_mut().nth(index) {
+            column.unscale_mut(deviation);
+        }
+        if let Some(diagonal) = correlation.get_mut((index, index)) {
+            *diagonal = T::one();
+        }
+    }
+    // |Aᵢⱼ| ≤ √(Aᵢᵢ Aⱼⱼ) for a covariance, so a quotient that overflows does not belong to one.
+    if correlation.iter().all(T::is_finite) {
+        Ok(correlation)
+    } else {
+        Err(FilterError::NotPositiveDefinite)
+    }
+}
+
+/// One step of a Cholesky factorization with diagonal pivoting.
+///
+/// ```math
+/// p = \arg\max_i S_{ii}, \qquad b = \frac{S e_p}{\sqrt{S_{pp}}}, \qquad S \leftarrow S - b b^\top
+/// ```
+///
+/// $b$ becomes column $p$ of `factor`, and row and column $p$ of the residual $S$ become exactly
+/// zero. Returns $p$, or `None`, with nothing changed, once no pivot is above `null_below`.
+pub(crate) fn eliminate_largest_pivot<T: RealField, N: DimName>(
+    residual: &mut OMatrix<T, N, N>,
+    factor: &mut OMatrix<T, N, N>,
+    null_below: &T,
+) -> Option<usize>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let mut largest = null_below.clone();
+    let mut pivot = None;
+    for (index, column) in residual.column_iter().enumerate() {
+        if let Some(diagonal) = column.get(index)
+            && *diagonal > largest
+        {
+            largest = diagonal.clone();
+            pivot = Some(index);
+        }
+    }
+    let index = pivot?;
+    let mut direction = factor.column_iter_mut().nth(index)?;
+    direction.copy_from(&residual.column_iter().nth(index)?);
+    direction.unscale_mut(largest.sqrt());
+    residual.ger(-T::one(), &direction, &direction, T::one());
+    residual.column_iter_mut().nth(index)?.fill(T::zero());
+    residual.row_iter_mut().nth(index)?.fill(T::zero());
+    Some(index)
+}
+
+/// What the elimination leaves of a positive semi-definite matrix is zero up to rounding, off the
+/// diagonal as well as on it.
+///
+/// # Errors
+///
+/// [`FilterError::NotPositiveDefinite`] if an entry is larger than `tolerance`.
+pub(crate) fn check_eliminated<T: RealField, N: DimName>(
+    residual: &OMatrix<T, N, N>,
+    tolerance: &T,
+) -> Result<(), FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    // Written so that a NaN, from an entry too large to square, fails.
+    if residual.iter().all(|entry| entry.clone().abs() <= *tolerance) {
+        Ok(())
+    } else {
+        Err(FilterError::NotPositiveDefinite)
+    }
+}
+
+/// Rotates the columns of $B$ until it is lower triangular, which leaves $B B^\top$ as it was.
+///
+/// An entry above the diagonal within `tolerance` of zero is dropped rather than rotated away, so
+/// that the column of a null pivot stays zero.
+fn rotate_to_lower_triangular<T: RealField, N: DimName>(factor: &mut OMatrix<T, N, N>, tolerance: &T)
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    for row in 0..N::DIM {
+        let mut columns = factor.column_iter_mut().skip(row);
+        let Some(mut diagonal_column) = columns.next() else {
+            return;
+        };
+        for mut column in columns {
+            let (Some(diagonal), Some(above)) = (diagonal_column.get(row).cloned(), column.get_mut(row)) else {
+                return;
+            };
+            if above.clone().abs() <= *tolerance {
+                *above = T::zero();
+                continue;
+            }
+            let radius = (diagonal.clone() * diagonal.clone() + above.clone() * above.clone()).sqrt();
+            let (cosine, sine) = (diagonal / radius.clone(), above.clone() / radius);
+            for (kept, cancelled) in diagonal_column.iter_mut().zip(column.iter_mut()) {
+                let (first, second) = (kept.clone(), cancelled.clone());
+                *kept = cosine.clone() * first.clone() + sine.clone() * second.clone();
+                *cancelled = cosine.clone() * second - sine.clone() * first;
+            }
+            // Exactly zero, not a rounding error away from it.
+            if let Some(above) = column.get_mut(row) {
+                *above = T::zero();
+            }
+        }
+    }
 }
 
 /// The lower-triangular factor of a symmetric matrix, with a zero column for each pivot that is at
@@ -1419,7 +1619,10 @@ where
 mod tests {
     use core::f64::consts::PI;
 
-    use nalgebra::{Matrix1, Matrix2, Matrix3, Vector1, Vector2, Vector3};
+    use nalgebra::{
+        Cholesky, Const, Matrix1, Matrix2, Matrix3, Matrix4, Matrix6, RealField, SMatrix, Vector1, Vector2, Vector3,
+        Vector4, Vector6,
+    };
     use proptest::prelude::*;
 
     use nalgebra::{Matrix1x2, Matrix2x1};
@@ -1729,7 +1932,200 @@ mod tests {
         assert_eq!(super::semidefinite_cholesky(&Matrix1::new(0.0)), Ok(Matrix1::new(0.0)));
     }
 
+    /// A zero variance with a covariance beside it, a correlation above one and a negative variance:
+    /// none is a covariance, however small the offending entry is next to the largest one (#117).
+    #[test]
+    fn semidefinite_cholesky_rejects_indefinite_matrices() {
+        for indefinite in [
+            Matrix2::new(0.0, 1.0, 1.0, 0.0),
+            Matrix2::new(0.0, 10.0, 10.0, 1.0),
+            Matrix2::new(1.0, 10.0, 10.0, 0.0),
+            Matrix2::new(1.0, 2.0, 2.0, 1.0),
+            Matrix2::new(1e-12, 2e-6, 2e-6, 1.0),
+            Matrix2::new(1.0, 0.0, 0.0, -1e-20),
+            Matrix2::new(1e-300, 1e300, 1e300, 1.0),
+        ] {
+            assert_eq!(
+                super::semidefinite_cholesky(&indefinite),
+                Err(FilterError::NotPositiveDefinite),
+                "{indefinite}"
+            );
+        }
+        let negative = Matrix2::from_diagonal(&Vector2::new(100.0_f32, -3e-4));
+        assert_eq!(
+            super::semidefinite_cholesky(&negative),
+            Err(FilterError::NotPositiveDefinite)
+        );
+
+        let model = LinearProcess::new(
+            Matrix2::identity(),
+            Matrix2x1::zeros(),
+            Matrix2::new(0.0, 1.0, 1.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(
+            model.sample(&Vector2::zeros(), &Vector1::zeros(), &mut Pcg64Mcg::new(42)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+    }
+
+    /// Position in metres beside attitude in radians, in `f32`: the small variances are data, not
+    /// rounding error (#117).
+    #[test]
+    fn semidefinite_cholesky_keeps_variances_of_every_scale() {
+        let variances = Vector6::new(100.0_f32, 100.0, 100.0, 1e-4, 1e-4, 1e-4);
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix6::from_diagonal(&variances)),
+            Ok(Matrix6::from_diagonal(&variances.map(f32::sqrt)))
+        );
+        let variances = Vector3::new(1e-30, 0.0, 1e30);
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix3::from_diagonal(&variances)),
+            Ok(Matrix3::from_diagonal(&variances.map(f64::sqrt)))
+        );
+    }
+
+    /// An asymmetric matrix means its symmetric part, as in the covariance form (#117).
+    #[test]
+    fn semidefinite_cholesky_uses_both_triangles() {
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix2::new(1.0, 5.0, 0.0, 1.0)),
+            Err(FilterError::NotPositiveDefinite)
+        );
+        let symmetric = super::semidefinite_cholesky(&Matrix2::new(1.0, 0.25, 0.25, 1.0));
+        assert!(symmetric.is_ok());
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix2::new(1.0, 0.5, 0.0, 1.0)),
+            symmetric
+        );
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix2::new(1.0, 0.0, 0.5, 1.0)),
+            symmetric
+        );
+    }
+
+    #[test]
+    fn semidefinite_cholesky_of_singular_matrices() {
+        let empty = SMatrix::<f64, 0, 0>::zeros();
+        assert_eq!(super::semidefinite_cholesky(&empty), Ok(empty));
+        assert_eq!(
+            super::semidefinite_cholesky(&Matrix3::zeros()),
+            Ok(Matrix3::<f64>::zeros())
+        );
+        // White-noise acceleration, whose products are rounded: some of the second pivots come out
+        // slightly above zero and some below, and the second column stays zero all the same.
+        for step in 1..=200_u16 {
+            let time_step = f32::from(step) * 1.3e-3;
+            let gain = Vector2::new(0.5 * time_step * time_step, time_step);
+            let factor = super::semidefinite_cholesky(&(gain * 0.3 * gain.transpose())).unwrap();
+            let expected = gain * 0.3_f32.sqrt();
+            assert_eq!(factor.column(1), Vector2::zeros(), "time step {time_step}");
+            assert!((factor.column(0) - expected).component_div(&expected).amax() < 1e-6);
+        }
+        // Three rows of rank two, the first two alike to 1e-7. Eliminating them in order would divide
+        // the rounding error of the third pivot by 1e-14.
+        let gain = SMatrix::<f64, 3, 2>::new(1.0, 0.0, 1.0, 1e-7, 0.0, 1.0);
+        let matrix = gain * gain.transpose();
+        let factor = super::semidefinite_cholesky(&matrix).unwrap();
+        assert!((factor * factor.transpose() - matrix).amax() < 1e-14);
+    }
+
+    /// The entry of $L L^\top - A$ that is largest next to its $\sqrt{A_{ii} A_{jj}}$.
+    fn relative_error<T: RealField, const N: usize>(factor: &SMatrix<T, N, N>, matrix: &SMatrix<T, N, N>) -> T {
+        let deviations = matrix.diagonal().map(T::sqrt);
+        (factor * factor.transpose() - matrix)
+            .component_div(
+                &(&deviations * deviations.transpose()).map(|scale| if scale.is_zero() { T::one() } else { scale }),
+            )
+            .amax()
+    }
+
+    /// Factors $G G^\top$, with `rank` columns in $G$, and checks that the result is a square root of it.
+    fn check_square_root<T: RealField, const N: usize>(
+        gain: &SMatrix<f64, N, N>,
+        rank: usize,
+        units: [i32; N],
+    ) -> Result<(), TestCaseError> {
+        let gain = SMatrix::<T, N, N>::from_fn(|row, column| {
+            let kept = if column < rank { gain[(row, column)] } else { 0.0 };
+            nalgebra::convert(kept * 10.0_f64.powi(units[row]))
+        });
+        let matrix = &gain * gain.transpose();
+        let factor = super::semidefinite_cholesky(&matrix)?;
+        for row in 0..N {
+            prop_assert!(factor[(row, row)] >= T::zero());
+            for column in (row..N).skip(1) {
+                prop_assert!(factor[(row, column)].is_zero(), "{factor}");
+            }
+        }
+        // What is dropped as null is within the tolerance; the arithmetic adds a little.
+        let bound = super::correlation_tolerance::<T, Const<N>>() * nalgebra::convert(2.0);
+        let error = relative_error(&factor, &matrix);
+        prop_assert!(error <= bound, "{error} for {matrix}");
+        Ok(())
+    }
+
     proptest! {
+        /// Every rank, any units, and rows that are nearly dependent, which rounding turns into
+        /// slightly indefinite matrices.
+        #[test]
+        fn semidefinite_cholesky_reconstructs_every_rank(
+            entries in prop::array::uniform::<_, 25>(-1.0..1.0_f64),
+            rank in 0..=5_usize,
+            closeness in -9..=0_i32,
+            units in prop::array::uniform5(-6..=6_i32),
+        ) {
+            let mut gain = SMatrix::<f64, 5, 5>::from_column_slice(&entries);
+            let near = gain.row(0) + gain.row(2) * 10.0_f64.powi(closeness);
+            gain.set_row(2, &near);
+            check_square_root::<f64, 5>(&gain, rank, units)?;
+            check_square_root::<f32, 5>(&gain, rank, units)?;
+        }
+
+        /// A change of units changes the factor by the same units, to the last bit when they are
+        /// powers of two.
+        #[test]
+        fn semidefinite_cholesky_does_not_depend_on_units(
+            entries in prop::array::uniform4(prop::array::uniform4(-1.0..1.0_f64)),
+            rank in 0..=4_usize,
+            units in prop::array::uniform4(-60..=60_i32),
+        ) {
+            let gain = SMatrix::<f64, 4, 4>::from_fn(|row, column| if column < rank { entries[row][column] } else { 0.0 });
+            let units = SMatrix::<f64, 4, 4>::from_diagonal(&Vector4::from(units.map(|unit| 2.0_f64.powi(unit))));
+            let matrix = gain * gain.transpose();
+            let factor = super::semidefinite_cholesky(&matrix)?;
+            prop_assert_eq!(super::semidefinite_cholesky(&(units * matrix * units))?, units * factor);
+        }
+
+        /// Both ways to factor a positive definite matrix give its one lower-triangular root, so a
+        /// draw does not jump where they meet.
+        #[test]
+        fn pivoted_cholesky_matches_cholesky(entries in prop::array::uniform::<_, 16>(-1.0..1.0_f64)) {
+            let gain = SMatrix::<f64, 4, 4>::from_column_slice(&entries);
+            let matrix = gain * gain.transpose() + SMatrix::identity() * 0.1;
+            let plain = Cholesky::new(matrix).unwrap().l();
+            prop_assert!((super::pivoted_cholesky(&matrix)? - plain).amax() < 1e-13);
+            prop_assert!((super::semidefinite_cholesky(&matrix)? - plain).amax() < 1e-13);
+        }
+
+        /// A correlation matrix is accepted exactly when it has no clearly negative eigenvalue, in any
+        /// units.
+        #[test]
+        fn semidefinite_cholesky_rejects_every_indefinite_matrix(
+            correlations in prop::array::uniform6(-1.2..1.2_f64),
+            units in prop::array::uniform4(-6..=6_i32),
+        ) {
+            let [a, b, c, d, e, f] = correlations;
+            let correlation = Matrix4::new(1.0, a, b, c, a, 1.0, d, e, b, d, 1.0, f, c, e, f, 1.0);
+            let smallest = correlation.symmetric_eigenvalues().min();
+            prop_assume!(smallest.abs() > 1e-4);
+            let units = Matrix4::from_diagonal(&Vector4::from(units.map(|unit| 10.0_f64.powi(unit))));
+            let matrix = units * correlation * units;
+            prop_assert_eq!(super::semidefinite_cholesky(&matrix).is_ok(), smallest > 0.0);
+            let matrix = matrix.map(nalgebra::convert::<f64, f32>);
+            prop_assert_eq!(super::semidefinite_cholesky(&matrix).is_ok(), smallest > 0.0);
+        }
+
         #[test]
         fn gaussian_likelihood_matches_density(
             x in prop::array::uniform2(-3.0..3.0_f64),

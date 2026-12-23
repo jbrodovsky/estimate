@@ -909,7 +909,7 @@ fn finite<T: RealField>(value: T) -> Result<T, FilterError> {
 }
 
 /// $\tfrac{1}{2} (P + P^\top)$.
-fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+pub(crate) fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
