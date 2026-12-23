@@ -78,6 +78,15 @@ minor version bump (0.x) may contain breaking changes.
   $3 \cdot 10^7$ degrees of freedom, and `chi_squared_bounds` refused the last probability before 1.
   Ordinary arguments give the same results to rounding. A quantile that underflows, such as
   $\chi^2_1(10^{-200})$, is `FilterError::NotConverged`.
+- `fusion::DelayedHorizon` could be stopped for good by one bad input (#131). `step` now returns
+  `NonFinite` for an input that makes the output non-finite, and changes nothing, where it stored the
+  NaN and reported success. `new` refuses a filter with a non-finite estimate, and a correction that
+  would overflow the output is skipped. An input that only the delayed filter refuses, `D` steps
+  later, still fails every `step`, but the new `oldest_input_mut` gives access to it for repair.
+- `==` on `fusion::Rollback` and `fusion::DelayedHorizon` compares the history they hold (#132). It
+  compared the buffers slot by slot, so two wrappers with the same history could be unequal after
+  measurements arrived in another order. The order among waiting measurements with the same time still
+  counts, because they are fused in it.
 
 ## [0.4.1] - 2026-12-22
 

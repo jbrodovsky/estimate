@@ -44,7 +44,8 @@ Both wrappers live in `fusion` and work around any filter.
   filter and its gates, and return `Ok(())` when a gate rejects.
 - **Time** is your own type (`PartialOrd + Copy`: integer ticks, `f64` seconds). A late
   measurement must be stamped with a time the filter actually stepped to; the wrapper does not split
-  a predict interval.
+  a predict interval. Times never run backwards, so a step to a wrong time far in the future blocks
+  every step before that time.
 - **`fusion::Rollback<F, M, Time, N>`**: history capacity `N`. `predict(input, time)`,
   `update(measurement, time)`, and `update_batch(&[(measurement, time)])`, which does one rollback
   and replay for several late measurements.
@@ -52,6 +53,12 @@ Both wrappers live in `fusion` and work around any filter.
   `PropagateEstimate` (the process model's mean $f(\hat x, u)$). `step(input, time)` returns a
   `StepReport`; `measure(measurement, time)` buffers; `output()` is the present estimate and
   `filter()` the delayed one. `with_correction_gain(tau)?` sets $\tau$ (default `1`).
+    - An input that makes the output non-finite is refused with `NonFinite`, and nothing changes.
+    - The delayed filter can still refuse an input $D$ steps later, for a NaN noise that
+      `propagate` never sees. An error changes nothing, so that input stays first in line and every
+      `step` fails until you repair or replace it through `oldest_input_mut()`.
+- **Equality** (`==`) compares what a wrapper holds, not the order it arrived in. Measurements with
+  the same time are the exception: they are fused in the order they arrive, so that order counts.
 
 ```rust
 --8<-- "estimate/tests/filters_guide.rs:rollback"
