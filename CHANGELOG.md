@@ -52,6 +52,18 @@ minor version bump (0.x) may contain breaking changes.
   - `covariance()` returns `NonFinite` when it overflows, instead of infinite entries.
   - An asymmetric measurement noise $R$ counts as its symmetric part $\tfrac{1}{2} (R + R^\top)$, as
     in the Kalman filter. Both analyses used to factor its lower triangle alone.
+- `rao_blackwell::RaoBlackwellizedParticleFilter` (#128):
+  - `linear_mixture` and `estimate` leave out particles of weight zero, whose moments could turn the
+    result into NaN, and return `NonFinite` when a result overflows.
+  - `predict` rejects an indefinite $Q^n$ with `NotPositiveDefinite`. It could leave a particle with a
+    negative linear covariance.
+  - `predict` accepts an increment whose covariance is singular, such as zero coupling without noise
+    or one coupled component beside an uncoupled one. It returned `NotPositiveDefinite`.
+  - `update` gives weight zero to a particle so far from the measurement that the squared distance
+    overflows. It failed for every particle, with `NonFinite`.
+- `with_resample_threshold` of the particle filter and the RBPF: a threshold of 1 or more resamples
+  after every update, as documented, also when the weights are equal. A NaN threshold makes every
+  update return `InvalidArgument`; it used to turn resampling off (#128).
 
 ## [0.4.1] - 2026-12-22
 
