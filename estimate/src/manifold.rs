@@ -2114,7 +2114,7 @@ pub mod so3 {
             );
         }
 
-        /// The largest finite rotation vectors, whose norm $\sqrt{3}\, \lvert\phi_i\rvert$ is above the
+        /// The largest finite rotation vectors, whose norm $\sqrt{3} \lvert\phi_i\rvert$ is above the
         /// largest scalar, still give a unit quaternion about the right axis.
         #[test]
         fn norm_above_the_largest_scalar_stays_normalized() {
