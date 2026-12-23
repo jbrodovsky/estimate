@@ -8,6 +8,18 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Sampling from a Gaussian process model, `InformationFilter::predict`, the EnKF's perturbed
+  observations and the RBPF took a square root of the noise that dropped variances small next to the
+  largest one, such as attitude beside position in `f32`, and returned `Ok` for noise that is not a
+  covariance. Each variance is now judged on its own scale, indefinite noise is
+  `FilterError::NotPositiveDefinite`, and an asymmetric matrix stands for its symmetric part (#117).
+- `InflateObserved::inflate_observed` left out states seen only through the difference of two similar
+  readings, let what lies outside the range of $M$ into the covariance, and accepted an indefinite
+  $M$, which is now `FilterError::NotPositiveDefinite`. No variance grows by more than the factor per
+  observed direction, whatever rounding does to $M$ (#118).
+
 ## [0.4.1] - 2026-12-22
 
 Tools to tell whether a filter is working: a measurement gate, consistency statistics and health
