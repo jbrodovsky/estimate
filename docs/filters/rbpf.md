@@ -33,7 +33,9 @@ For each particle $i$ with filter $\mathcal{N}(\hat x^{l,i}, P^{l,i})$:
 - **Predict.** Draw $b^i$ (which may be random, such as a mode jump), then the coupled increment
   $\delta^i \sim \mathcal{N}(A^n \hat x^{l,i}, A^n P^{l,i} A^{n\top} + Q^n)$, and set
   $x^{n,i} \leftarrow b^i \oplus \delta^i$. The increment is a measurement of $x^l$, so the
-  particle's filter is updated with it, then predicted with $A^l$, $f^l$, $Q^l$.
+  particle's filter is updated with it, then predicted with $A^l$, $f^l$, $Q^l$. The increment's
+  covariance may be singular: a component with neither coupling nor noise stays at zero, and
+  with $Q^n = 0$ the increment tells $A^n x^l$ exactly.
 - **Update.** Each filter is updated with $z \boxminus h(x^{n,i}) = C x^l + e$, and its marginal
   likelihood $\mathcal{N}(z;\, h \boxplus C \hat x^{l,i},\, C P^{l,i} C^\top + R)$ multiplies the
   particle's weight. Weights are then normalized and resampled as in the
@@ -54,9 +56,13 @@ noises. Memory is $N (n_n + n_l + n_l^2)$ numbers.
 - **Two uses, one implementation:** continuous $x^n$ (terrain navigation, map matching), where $N$
   is a manifold and $\oplus$ is $\boxplus$; or discrete modes (jump Markov linear systems), where
   $N$ is a mode index and the coupling has dimension zero (`NonlinearStep::uncoupled`).
-- **Builders:** `with_resampling` and `with_resample_threshold`, as for the particle filter.
+- **Noises:** $Q^n$ must be positive semi-definite. It may be singular or zero; an indefinite one is
+  a `NotPositiveDefinite` error from `predict`.
+- **Builders:** `with_resampling` and `with_resample_threshold`, as for the
+  [particle filter](particle.md#in-estimate).
 - **Readout:** `estimate()`; `probability(|mode| ..)` for the weight of a set of modes;
-  `linear_mixture()` for the moments of $x^l$ over all particles; `highest_weight()`.
+  `linear_mixture()` for the moments of $x^l$ over all particles with a weight above zero;
+  `highest_weight()`.
 
 Add a random number generator to your dependencies, such as `rand_pcg = "0.10"`. Any generator that
 implements the `Rng` trait of `rand_core` 0.10 works.

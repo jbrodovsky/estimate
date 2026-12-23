@@ -224,7 +224,12 @@ This page records the decisions that shape the code.
     coupling dimension is an associated type, so a discrete mode uses `U0` and the same code is
     a jump Markov linear filter. `N` needs no `Manifold` bound except for `Estimate`. The
     process noises $w^n$, $w^l$ are independent ($Q^{nl} = 0$); a correlated model can be
-    decorrelated by the usual Gram-Schmidt step before it reaches the filter.
+    decorrelated by the usual Gram-Schmidt step before it reaches the filter. The increment's
+    covariance $S = A^n P^l A^{n\top} + Q^n$ may be singular (#128): a component that follows from
+    the ones before it is replaced by a zero measured with unit noise and no coupling, so that the
+    particle's own filter still does the update, and the posterior is that of the pseudo-inverse.
+    Rejected: skipping the update when $S = 0$, which leaves out one coupled mode beside an
+    uncoupled one, and adding a little noise, which has to be in someone's units.
 29. **The deployable battery firmware:** `estimate-examples/battery-monitor`, beside the replay
     firmware of decision 19 rather than in place of it, which still checks the target against the
     host and measures cost. Embassy, chosen by James over Copper, 2026-12-21: one sensor read a

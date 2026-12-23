@@ -463,8 +463,9 @@ where
 
     /// Sets when to resample: after an update with $N_{\text{eff}} < \text{threshold} \cdot N$.
     ///
-    /// `0` never resamples; anything above `1` resamples after every update. The default is
-    /// `0.5`.
+    /// `0` or less never resamples; `1` or more resamples after every update, even when the weights
+    /// are equal. The default is `0.5`. NaN is not a threshold: every update then fails with
+    /// [`FilterError::InvalidArgument`].
     ///
     /// # Arguments
     ///
@@ -724,7 +725,7 @@ where
         let log_likelihood = normalize(weighted.as_mut())?;
         let effective_sample_size = effective_sample_size(weighted.as_ref());
         let count = count_as_scalar::<T>(weighted.as_ref().len())?;
-        let resampled = effective_sample_size < self.resample_threshold.clone() * count.clone();
+        let resampled = resampling_is_due(&effective_sample_size, &self.resample_threshold, &count)?;
         if resampled {
             weighted = resample(&weighted, self.resampling, &mut self.rng)?;
         }
@@ -973,6 +974,30 @@ pub(crate) fn highest_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> R
             best
         }
     }))
+}
+
+/// Whether to resample: $N_{\text{eff}} < \text{threshold} \cdot N$.
+///
+/// A threshold of one or more is always due and one of zero or less never, by definition: rounding
+/// can put the $N_{\text{eff}}$ of equal weights on either side of $N$.
+///
+/// # Errors
+///
+/// [`FilterError::InvalidArgument`] for a NaN threshold.
+pub(crate) fn resampling_is_due<T: RealField>(
+    effective_sample_size: &T,
+    threshold: &T,
+    count: &T,
+) -> Result<bool, FilterError> {
+    if *threshold >= T::one() {
+        Ok(true)
+    } else if *threshold > T::zero() {
+        Ok(*effective_sample_size < threshold.clone() * count.clone())
+    } else if *threshold <= T::zero() {
+        Ok(false)
+    } else {
+        Err(FilterError::InvalidArgument)
+    }
 }
 
 /// NaN or $+\infty$: not a usable log weight ($-\infty$ is, as weight zero).
@@ -1249,6 +1274,39 @@ mod tests {
             .with_resampling(Resampling::Stratified);
         assert!(filter.update(&sensor, &Vector1::new(1.0)).unwrap().resampled());
         assert!((filter.effective_sample_size() - 2.0).abs() < 1e-12);
+    }
+
+    /// Equal weights have N_eff = N, but for rounding to either side.
+    #[test]
+    fn a_threshold_of_one_always_resamples_and_zero_never() {
+        let (_, sensor) = random_walk();
+        for count in 1..=100 {
+            let particles: ParticleVec<Vector1<f64>> = std::vec![Particle::new(Vector1::new(0.0)); count];
+            let filter = ParticleFilter::new(particles, Pcg64Mcg::new(5)).unwrap();
+            for (threshold, expected) in [
+                (1.0, true),
+                (f64::INFINITY, true),
+                (0.0, false),
+                (-1.0, false),
+                (f64::NEG_INFINITY, false),
+            ] {
+                let mut filter = filter.clone().with_resample_threshold(threshold);
+                let report = filter.update(&sensor, &Vector1::new(1.0)).unwrap();
+                assert_eq!(report.resampled(), expected, "N = {count}, threshold {threshold}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nan_threshold_is_an_error() {
+        let (_, sensor) = random_walk();
+        let mut filter = two_particles().with_resample_threshold(f64::NAN);
+        let before = *filter.belief();
+        assert_eq!(
+            filter.update(&sensor, &Vector1::new(1.0)).unwrap_err(),
+            FilterError::InvalidArgument
+        );
+        assert_eq!(*filter.belief(), before);
     }
 
     #[test]
