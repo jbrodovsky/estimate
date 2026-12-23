@@ -15,6 +15,18 @@
 //! - [`Models`] — what a wrapper replays: how to predict and update the inner filter. Inputs and
 //!   measurements are user types (usually enums over sensors), so replay stays static dispatch.
 //!
+//! **Reports.** A wrapper updates later than you ask it to, or more than once, so its methods do not
+//! return a report. Those whose names end in `_with` take a closure instead, and call it once for each
+//! measurement, with the report of the update that counts:
+//!
+//! | Wrapper | A measurement is reported | At the end of a run |
+//! |---|---|---|
+//! | [`Rollback`] | when no measurement can be fused before it any more, so that no replay can change it: when the predict before it leaves the history | [`flush`](Rollback::flush) |
+//! | [`DelayedHorizon`] | when it is fused, which happens once | keep stepping: a measurement still waiting is not fused yet |
+//!
+//! Reports come in the order the filter fuses the measurements: by time, then by arrival. A call that
+//! returns an error reports nothing.
+//!
 //! **Time** is a user type `Time: PartialOrd + Copy`: integer ticks, `f64` seconds, or anything
 //! ordered. A late measurement must be stamped with a time the filter was at, the time of a stored
 //! predict or the horizon; the wrapper does not split a predict interval, since only the model
@@ -31,25 +43,26 @@
 //! use estimate::FilterError;
 //! use estimate::filter::{Filter, Predict, Update};
 //! use estimate::fusion::{Models, Rollback};
-//! use estimate::gaussian::Kf;
+//! use estimate::gaussian::{GaussianReport, Kf};
 //! use estimate::covariance::Dense;
 //! use estimate::model::{LinearMeasurement, LinearProcess};
-//! use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Vector1, Vector2};
+//! use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, U1, U2, Vector1, Vector2};
 //!
 //! /// Constant velocity and a position sensor.
 //! struct Tracking {
-//!     motion: LinearProcess<f64, estimate::nalgebra::U2, estimate::nalgebra::U1>,
-//!     position: LinearMeasurement<f64, estimate::nalgebra::U1, estimate::nalgebra::U2>,
+//!     motion: LinearProcess<f64, U2, U1>,
+//!     position: LinearMeasurement<f64, U1, U2>,
 //! }
 //!
 //! impl Models<Kf<Vector2<f64>>> for Tracking {
 //!     type Input = ();
 //!     type Measurement = f64;
+//!     type Report = GaussianReport<f64, U1>;
 //!     fn predict(&self, filter: &mut Kf<Vector2<f64>>, _input: &()) -> Result<(), FilterError> {
 //!         filter.predict(&self.motion, &Vector1::zeros())
 //!     }
-//!     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<(), FilterError> {
-//!         filter.update(&self.position, &Vector1::new(*position)).map(|_| ())
+//!     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+//!         filter.update(&self.position, &Vector1::new(*position))
 //!     }
 //! }
 //!
@@ -78,6 +91,12 @@
 //! late.update(1.1, 1)?;
 //!
 //! assert!((on_time.belief().mean() - late.belief().mean()).norm() < 1e-12);
+//!
+//! // So is its report: the normalized innovation it had when everything was in its place.
+//! let (mut expected, mut found) = (Vec::new(), Vec::new());
+//! on_time.flush(|report, time| expected.push((time, report.nis())));
+//! late.flush(|report, time| found.push((time, report.nis())));
+//! assert_eq!(found, expected);
 //! # Ok::<(), FilterError>(())
 //! ```
 
@@ -98,8 +117,13 @@ use crate::manifold::Manifold;
 /// sensors, `Measurement` is an enum and [`update`](Self::update) matches on it. Everything stays
 /// static dispatch.
 ///
+/// [`Report`](Self::Report) is what one update has to tell: the filter's own report, the
+/// [`GateOutcome`](crate::gate::GateOutcome) around it, an enum over sensors whose reports differ, or
+/// `()` if nobody asks. It can carry anything from the measurement too, such as a sensor's number.
+///
 /// Both methods must be deterministic functions of their arguments (and the filter, including its
-/// random number generator): a wrapper that has to undo a failed replay recomputes the old steps.
+/// random number generator): a wrapper that has to undo a failed replay recomputes the old steps, and
+/// [`Rollback`] runs an update once more to report it.
 ///
 /// # Examples
 ///
@@ -109,7 +133,7 @@ use crate::manifold::Manifold;
 /// use estimate::FilterError;
 /// use estimate::filter::{Predict, Update};
 /// use estimate::fusion::Models;
-/// use estimate::gaussian::Kf;
+/// use estimate::gaussian::{GaussianReport, Kf};
 /// use estimate::model::{LinearMeasurement, LinearProcess};
 /// use estimate::nalgebra::{U1, U2, Vector1, Vector2};
 ///
@@ -127,13 +151,14 @@ use crate::manifold::Manifold;
 /// impl Models<Kf<Vector2<f64>>> for Tracking {
 ///     type Input = f64; // acceleration
 ///     type Measurement = Reading;
+///     type Report = GaussianReport<f64, U1>;
 ///     fn predict(&self, filter: &mut Kf<Vector2<f64>>, acceleration: &f64) -> Result<(), FilterError> {
 ///         filter.predict(&self.motion, &Vector1::new(*acceleration))
 ///     }
-///     fn update(&self, filter: &mut Kf<Vector2<f64>>, reading: &Reading) -> Result<(), FilterError> {
+///     fn update(&self, filter: &mut Kf<Vector2<f64>>, reading: &Reading) -> Result<Self::Report, FilterError> {
 ///         match reading {
-///             Reading::Position(z) => filter.update(&self.position, &Vector1::new(*z)).map(|_| ()),
-///             Reading::Velocity(z) => filter.update(&self.velocity, &Vector1::new(*z)).map(|_| ()),
+///             Reading::Position(z) => filter.update(&self.position, &Vector1::new(*z)),
+///             Reading::Velocity(z) => filter.update(&self.velocity, &Vector1::new(*z)),
 ///         }
 ///     }
 /// }
@@ -143,6 +168,8 @@ pub trait Models<F> {
     type Input;
     /// One measurement, from any of the sensors (usually an enum).
     type Measurement;
+    /// What one update reports, such as the filter's own report; `()` for nothing.
+    type Report;
 
     /// Predicts the filter one step.
     ///
@@ -168,6 +195,7 @@ pub trait Models<F> {
     /// impl Models<u32> for Counting {
     ///     type Input = u32;
     ///     type Measurement = ();
+    ///     type Report = ();
     ///     fn predict(&self, count: &mut u32, steps: &u32) -> Result<(), FilterError> {
     ///         *count = count.checked_add(*steps).ok_or(FilterError::NonFinite)?;
     ///         Ok(())
@@ -192,14 +220,16 @@ pub trait Models<F> {
     ///
     /// # Returns
     ///
-    /// `Ok(())` once the filter holds the posterior. The filter's report is dropped: a replayed
-    /// update has no caller to give it to.
+    /// The report, once the filter holds the posterior. A wrapper may update with one measurement
+    /// several times; it passes on one of the reports, the one that counts (see the
+    /// [module docs](self)).
     ///
     /// # Errors
     ///
     /// Whatever the filter's `update` returns; the filter is then unchanged. An error during a
     /// replay fails the whole late measurement, so do not return one for a measurement that a
-    /// [`Gate`](crate::gate::Gate) rejects: return `Ok(())`, and the replay carries on.
+    /// [`Gate`](crate::gate::Gate) rejects: return the
+    /// [`GateOutcome`](crate::gate::GateOutcome) as the report, and the replay carries on.
     ///
     /// # Examples
     ///
@@ -210,20 +240,22 @@ pub trait Models<F> {
     /// impl Models<f64> for Latest {
     ///     type Input = ();
     ///     type Measurement = f64;
+    ///     type Report = f64; // how far the value moved
     ///     fn predict(&self, _value: &mut f64, _input: &()) -> Result<(), FilterError> {
     ///         Ok(())
     ///     }
-    ///     fn update(&self, value: &mut f64, measurement: &f64) -> Result<(), FilterError> {
+    ///     fn update(&self, value: &mut f64, measurement: &f64) -> Result<f64, FilterError> {
+    ///         let innovation = measurement - *value;
     ///         *value = *measurement;
-    ///         Ok(())
+    ///         Ok(innovation)
     ///     }
     /// }
-    /// let mut value = 0.0;
-    /// Latest.update(&mut value, &2.5)?;
+    /// let mut value = 1.0;
+    /// assert_eq!(Latest.update(&mut value, &2.5)?, 1.5);
     /// assert_eq!(value, 2.5);
     /// # Ok::<(), FilterError>(())
     /// ```
-    fn update(&self, filter: &mut F, measurement: &Self::Measurement) -> Result<(), FilterError>;
+    fn update(&self, filter: &mut F, measurement: &Self::Measurement) -> Result<Self::Report, FilterError>;
 }
 
 /// One stored step: a predict with its input and the filter just before it, or an update with its
@@ -270,6 +302,13 @@ type History<F, M, Time, const N: usize> =
 /// - **Errors.** On `Err` (including one from the inner filter during replay) the filter, the
 ///   history and the time are unchanged. Undoing a failed replay recomputes the old snapshots,
 ///   which is why [`Models`] must be deterministic.
+/// - **Reports.** An older measurement changes the report of every update replayed after it, so a
+///   report is passed on only when it is final: when the predict before the measurement leaves the
+///   history, and with it the last place an older one could go. [`predict_with`](Self::predict_with),
+///   [`update_with`](Self::update_with) and [`update_batch_with`](Self::update_batch_with) pass on the
+///   reports that become final in that call, and [`flush`](Self::flush) the rest. Nothing is stored
+///   for them. The predict that leaves and the updates after it are run once more, from its snapshot,
+///   which costs time only if you ask for reports.
 /// - **Cost.** Memory is `N` slots, each large enough for a clone of the filter, plus the stored
 ///   inputs and measurements, with no allocation. Only predicts hold a clone,
 ///   so a filter that keeps its data on the heap (a `Vec` of particles) uses heap memory for the
@@ -294,6 +333,7 @@ type History<F, M, Time, const N: usize> =
 /// impl Models<(u32, u32)> for Counting {
 ///     type Input = ();
 ///     type Measurement = u32;
+///     type Report = ();
 ///     fn predict(&self, state: &mut (u32, u32), _input: &()) -> Result<(), FilterError> {
 ///         state.0 = state.0.saturating_add(1);
 ///         Ok(())
@@ -350,6 +390,7 @@ where
     /// # impl Models<f64> for Nothing {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -392,6 +433,7 @@ where
     /// # impl Models<u32> for Counting {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, count: &mut u32, _: &()) -> Result<(), FilterError> { *count = count.saturating_add(1); Ok(()) }
     /// #     fn update(&self, _: &mut u32, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -402,16 +444,92 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn predict(&mut self, input: M::Input, time: Time) -> Result<(), FilterError> {
+        self.predict_reporting(input, time, None::<fn(M::Report, Time)>)
+    }
+
+    /// [`predict`](Self::predict), passing on the reports that become final.
+    ///
+    /// A predict into a full history drops the oldest step. If that is a predict too, the updates
+    /// after it become final.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The step's input, stored for replay.
+    /// * `time` - The time the step reaches, at or after [`time`](Self::time).
+    /// * `on_report` - Called with each final report and its measurement's time, in order of time.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the filter is at `time`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`predict`](Self::predict). Nothing is reported then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::fusion::{Models, Rollback};
+    /// # struct Latest;
+    /// # impl Models<f64> for Latest {
+    /// #     type Input = ();
+    /// #     type Measurement = f64;
+    /// #     type Report = f64;
+    /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, value: &mut f64, measurement: &f64) -> Result<f64, FilterError> {
+    /// #         let innovation = measurement - *value;
+    /// #         *value = *measurement;
+    /// #         Ok(innovation)
+    /// #     }
+    /// # }
+    /// // `Latest` moves to each measurement, and reports how far that was.
+    /// let mut rollback = Rollback::<_, _, u32, 3>::new(0.0, Latest, 0);
+    /// rollback.predict((), 1)?;
+    /// rollback.predict((), 2)?;
+    /// rollback.update(5.0, 2)?; // moves by 5
+    /// rollback.update(3.0, 1)?; // an older one, so the last moved by 2; the predict to 1 drops off
+    ///
+    /// let mut reports = Vec::new();
+    /// rollback.predict_with((), 3, |moved, time| reports.push((time, moved)))?;
+    /// assert_eq!(reports, []); // the predict to 2 is still there, and with it a place before the last
+    /// rollback.predict_with((), 4, |moved, time| reports.push((time, moved)))?;
+    /// assert_eq!(reports, [(2, 2.0)]);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn predict_with(
+        &mut self,
+        input: M::Input,
+        time: Time,
+        on_report: impl FnMut(M::Report, Time),
+    ) -> Result<(), FilterError> {
+        self.predict_reporting(input, time, Some(on_report))
+    }
+
+    /// [`predict_with`](Self::predict_with), or [`predict`](Self::predict) for `None`.
+    fn predict_reporting<OnReport>(
+        &mut self,
+        input: M::Input,
+        time: Time,
+        on_report: Option<OnReport>,
+    ) -> Result<(), FilterError>
+    where
+        OnReport: FnMut(M::Report, Time),
+    {
         if !matches!(time.partial_cmp(&self.time), Some(Ordering::Greater | Ordering::Equal)) {
             return Err(FilterError::UnalignedTime);
         }
         let before = self.filter.clone();
         self.models.predict(&mut self.filter, &input)?;
-        self.push(Entry {
-            time,
-            step: Step::Predict { input, before },
-        });
         self.time = time;
+        self.insert(
+            self.history.len(),
+            Entry {
+                time,
+                step: Step::Predict { input, before },
+            },
+            &mut Reporter::new(on_report, None),
+        );
         Ok(())
     }
 
@@ -448,6 +566,7 @@ where
     /// impl Models<i64> for Arithmetic {
     ///     type Input = i64;
     ///     type Measurement = i64;
+    ///     type Report = ();
     ///     fn predict(&self, value: &mut i64, input: &i64) -> Result<(), FilterError> {
     ///         *value = value.saturating_add(*input);
     ///         Ok(())
@@ -466,25 +585,99 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn update(&mut self, measurement: M::Measurement, time: Time) -> Result<(), FilterError> {
+        self.update_reporting(measurement, time, None::<fn(M::Report, Time)>)
+    }
+
+    /// [`update`](Self::update), passing on the reports that become final.
+    ///
+    /// The report of `measurement` itself is among them only if no predict is stored before it: at
+    /// the [`horizon`](Self::horizon), or before the first predict. Otherwise a later call passes it
+    /// on. A measurement stored in a full history can also make older ones final, by dropping the
+    /// oldest step.
+    ///
+    /// # Arguments
+    ///
+    /// * `measurement` - The measurement, stored for later replays.
+    /// * `time` - When it was taken, as for [`update`](Self::update).
+    /// * `on_report` - Called with each final report and its measurement's time, in order of time.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the filter includes the measurement.
+    ///
+    /// # Errors
+    ///
+    /// As for [`update`](Self::update). Nothing is reported then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::fusion::{Models, Rollback};
+    /// # struct Latest;
+    /// # impl Models<f64> for Latest {
+    /// #     type Input = ();
+    /// #     type Measurement = f64;
+    /// #     type Report = f64;
+    /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, value: &mut f64, measurement: &f64) -> Result<f64, FilterError> {
+    /// #         let innovation = measurement - *value;
+    /// #         *value = *measurement;
+    /// #         Ok(innovation)
+    /// #     }
+    /// # }
+    /// // `Latest` moves to each measurement, and reports how far that was.
+    /// let mut rollback = Rollback::<_, _, u32, 8>::new(0.0, Latest, 0);
+    /// rollback.predict((), 1)?;
+    ///
+    /// let mut reports = Vec::new();
+    /// rollback.update_with(5.0, 1, |moved, time| reports.push((time, moved)))?;
+    /// assert_eq!(reports, []); // one stamped 0 could still come, and does
+    /// rollback.update_with(4.0, 0, |moved, time| reports.push((time, moved)))?;
+    /// assert_eq!(reports, [(0, 4.0)]); // nothing can come before the horizon
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn update_with(
+        &mut self,
+        measurement: M::Measurement,
+        time: Time,
+        on_report: impl FnMut(M::Report, Time),
+    ) -> Result<(), FilterError> {
+        self.update_reporting(measurement, time, Some(on_report))
+    }
+
+    /// [`update_with`](Self::update_with), or [`update`](Self::update) for `None`.
+    fn update_reporting<OnReport>(
+        &mut self,
+        measurement: M::Measurement,
+        time: Time,
+        mut on_report: Option<OnReport>,
+    ) -> Result<(), FilterError>
+    where
+        OnReport: FnMut(M::Report, Time),
+    {
         if time.partial_cmp(&self.time) == Some(Ordering::Equal) {
-            self.models.update(&mut self.filter, &measurement)?;
-            self.push(Entry {
-                time,
-                step: Step::Update(measurement),
-            });
+            let report = self.models.update(&mut self.filter, &measurement)?;
+            if let Some(on_report) = &mut on_report
+                && self.final_updates() == self.history.len()
+            {
+                on_report(report, time);
+            }
+            self.insert(
+                self.history.len(),
+                Entry {
+                    time,
+                    step: Step::Update(measurement),
+                },
+                &mut Reporter::new(on_report, None),
+            );
             return Ok(());
         }
         let position = self.position(time)?;
         let late = [(measurement, time)];
-        self.replay(position, &late)?;
+        let before = self.replay(position, &late)?;
         let [(measurement, time)] = late;
-        self.insert(
-            position,
-            Entry {
-                time,
-                step: Step::Update(measurement),
-            },
-        );
+        self.store(measurement, time, &mut Reporter::new(on_report, Some(before)));
         Ok(())
     }
 
@@ -533,6 +726,7 @@ where
     /// impl Models<i64> for Arithmetic {
     ///     type Input = i64;
     ///     type Measurement = i64;
+    ///     type Report = ();
     ///     fn predict(&self, value: &mut i64, input: &i64) -> Result<(), FilterError> {
     ///         *value = value.saturating_add(*input);
     ///         Ok(())
@@ -568,6 +762,78 @@ where
     where
         M::Measurement: Clone,
     {
+        self.update_batch_reporting(measurements, None::<fn(M::Report, Time)>)
+    }
+
+    /// [`update_batch`](Self::update_batch), passing on the reports that become final.
+    ///
+    /// Which of the batch are among them is as for [`update_with`](Self::update_with), and so is the
+    /// order.
+    ///
+    /// # Arguments
+    ///
+    /// * `measurements` - `(measurement, time)` pairs in any order, as for
+    ///   [`update_batch`](Self::update_batch).
+    /// * `on_report` - Called with each final report and its measurement's time, in order of time.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the filter includes every measurement.
+    ///
+    /// # Errors
+    ///
+    /// As for [`update_batch`](Self::update_batch). Nothing is reported then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::fusion::{Models, Rollback};
+    /// # struct Latest;
+    /// # impl Models<f64> for Latest {
+    /// #     type Input = ();
+    /// #     type Measurement = f64;
+    /// #     type Report = f64;
+    /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, value: &mut f64, measurement: &f64) -> Result<f64, FilterError> {
+    /// #         let innovation = measurement - *value;
+    /// #         *value = *measurement;
+    /// #         Ok(innovation)
+    /// #     }
+    /// # }
+    /// // `Latest` moves to each measurement, and reports how far that was.
+    /// let mut rollback = Rollback::<_, _, u32, 2>::new(0.0, Latest, 0);
+    /// rollback.predict((), 1)?;
+    ///
+    /// // Three measurements into the one free slot: two of them can no longer change.
+    /// let mut reports = Vec::new();
+    /// let late = [(5.0, 1), (4.0, 0), (7.0, 1)];
+    /// rollback.update_batch_with(&late, |moved, time| reports.push((time, moved)))?;
+    /// assert_eq!(reports, [(0, 4.0), (1, 1.0), (1, 2.0)]);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn update_batch_with(
+        &mut self,
+        measurements: &[(M::Measurement, Time)],
+        on_report: impl FnMut(M::Report, Time),
+    ) -> Result<(), FilterError>
+    where
+        M::Measurement: Clone,
+    {
+        self.update_batch_reporting(measurements, Some(on_report))
+    }
+
+    /// [`update_batch_with`](Self::update_batch_with), or [`update_batch`](Self::update_batch) for
+    /// `None`.
+    fn update_batch_reporting<OnReport>(
+        &mut self,
+        measurements: &[(M::Measurement, Time)],
+        on_report: Option<OnReport>,
+    ) -> Result<(), FilterError>
+    where
+        M::Measurement: Clone,
+        OnReport: FnMut(M::Report, Time),
+    {
         // Check every stamp before fusing any; the replay starts at the oldest.
         let mut position = self.history.len();
         for (_, time) in measurements {
@@ -576,23 +842,69 @@ where
         let Some(first) = next_in_time_order(measurements, None) else {
             return Ok(());
         };
-        self.replay(position, measurements)?;
-        // Store them in the order the replay applied them, each after every step at or before its
-        // time, as `update` would one at a time.
+        let before = self.replay(position, measurements)?;
+        // Store them in the order the replay applied them, as `update` would one at a time.
+        let mut reporter = Reporter::new(on_report, Some(before));
         let mut next = Some(first);
         while let Some(index) = next {
             if let Some((measurement, time)) = measurements.get(index) {
-                self.insert(
-                    self.steps_until(*time),
-                    Entry {
-                        time: *time,
-                        step: Step::Update(measurement.clone()),
-                    },
-                );
+                self.store(measurement.clone(), *time, &mut reporter);
             }
             next = next_in_time_order(measurements, Some(index));
         }
         Ok(())
+    }
+
+    /// Empties the history, passing on every report not passed on yet.
+    ///
+    /// Call it at the end of a run, or when no older measurement can come any more. The filter stays
+    /// as it is, and the current time becomes the [`horizon`](Self::horizon).
+    ///
+    /// # Arguments
+    ///
+    /// * `on_report` - Called with each report and its measurement's time, in order of time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::fusion::{Models, Rollback};
+    /// # struct Latest;
+    /// # impl Models<f64> for Latest {
+    /// #     type Input = ();
+    /// #     type Measurement = f64;
+    /// #     type Report = f64;
+    /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, value: &mut f64, measurement: &f64) -> Result<f64, FilterError> {
+    /// #         let innovation = measurement - *value;
+    /// #         *value = *measurement;
+    /// #         Ok(innovation)
+    /// #     }
+    /// # }
+    /// // `Latest` moves to each measurement, and reports how far that was.
+    /// let mut rollback = Rollback::<_, _, u32, 8>::new(0.0, Latest, 0);
+    /// rollback.predict((), 1)?;
+    /// rollback.predict((), 2)?;
+    /// rollback.update(5.0, 2)?;
+    /// rollback.update(3.0, 1)?;
+    ///
+    /// let mut reports = Vec::new();
+    /// rollback.flush(|moved, time| reports.push((time, moved)));
+    /// assert_eq!(reports, [(1, 3.0), (2, 2.0)]);
+    /// assert!(rollback.is_empty());
+    /// assert_eq!((rollback.horizon(), *rollback.filter()), (2, 5.0));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn flush(&mut self, on_report: impl FnMut(M::Report, Time)) {
+        // The updates before the first predict have been passed on, so the reporter starts there.
+        let mut reporter = Reporter::new(Some(on_report), None);
+        while let Some(Entry { time, step }) = self.history.pop_front() {
+            self.horizon = time;
+            match step {
+                Step::Predict { input, before } => reporter.start(before, input),
+                Step::Update(measurement) => reporter.pass_on(&self.models, &measurement, time),
+            }
+        }
     }
 
     /// The inner filter, at [`time`](Self::time).
@@ -610,6 +922,7 @@ where
     /// # impl Models<f64> for Nothing {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -635,6 +948,7 @@ where
     /// # impl Models<f64> for Scaled {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -660,6 +974,7 @@ where
     /// # impl Models<f64> for Nothing {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -688,6 +1003,7 @@ where
     /// # impl Models<f64> for Nothing {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -717,6 +1033,7 @@ where
     /// # impl Models<f64> for Nothing {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -746,6 +1063,7 @@ where
     /// # impl Models<f64> for Nothing {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut f64, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -761,11 +1079,13 @@ where
         self.history.iter()
     }
 
-    /// Appends an entry, dropping the oldest when full.
-    fn push(&mut self, entry: Entry<F, M::Input, M::Measurement, Time>) {
-        if let Some(dropped) = self.history.push_back(entry) {
-            self.horizon = dropped.time;
-        }
+    /// The number of stored updates before the first predict. They are final: nothing can be fused
+    /// before them any more. (A late measurement goes after every step at or before its time, and
+    /// these are at the horizon.)
+    fn final_updates(&self) -> usize {
+        self.entries()
+            .take_while(|entry| matches!(entry.step, Step::Update(_)))
+            .count()
     }
 
     /// Where a measurement stamped `time` goes in the history, after checking that it is in
@@ -797,9 +1117,10 @@ where
     /// Restores the filter before the step at `position`, replays every later step and applies
     /// `batch` on the way, each measurement once the replay has passed every step at or before
     /// its time (in [`next_in_time_order`]). The new snapshots replace the old ones, and the
-    /// result becomes the filter; the measurements are left for the caller to store. On `Err`
-    /// everything is unchanged.
-    fn replay(&mut self, position: usize, batch: &[(M::Measurement, Time)]) -> Result<(), FilterError> {
+    /// result becomes the filter; the measurements are left for the caller to [`store`](Self::store).
+    /// Returns the restored filter, as it was before the first of the batch. On `Err` everything is
+    /// unchanged.
+    fn replay(&mut self, position: usize, batch: &[(M::Measurement, Time)]) -> Result<F, FilterError> {
         let origin = match self.history.get(position).map(|entry| &entry.step) {
             Some(Step::Predict { before, .. }) => before.clone(),
             // Not reachable: an update shares its time with the step before it (see `Step`).
@@ -842,7 +1163,7 @@ where
             return Err(error);
         }
         self.filter = filter;
-        Ok(())
+        Ok(origin)
     }
 
     /// Recomputes the snapshots of entries `first..end` from `origin`, the original snapshot at
@@ -863,9 +1184,42 @@ where
         }
     }
 
-    /// Inserts an entry at a logical position, dropping the oldest when full.
-    fn insert(&mut self, position: usize, entry: Entry<F, M::Input, M::Measurement, Time>) {
+    /// Stores a late measurement that a [`replay`](Self::replay) has applied, after every step at or
+    /// before its time. Several must come in the order the replay applied them.
+    fn store<OnReport>(
+        &mut self,
+        measurement: M::Measurement,
+        time: Time,
+        reporter: &mut Reporter<F, M::Input, OnReport>,
+    ) where
+        OnReport: FnMut(M::Report, Time),
+    {
+        let position = self.steps_until(time);
+        if position <= self.final_updates() {
+            reporter.pass_on(&self.models, &measurement, time);
+        }
+        self.insert(
+            position,
+            Entry {
+                time,
+                step: Step::Update(measurement),
+            },
+            reporter,
+        );
+    }
+
+    /// Inserts an entry at a logical position, dropping the oldest when full. If that is a predict,
+    /// the updates after it are final now, and `reporter` passes them on.
+    fn insert<OnReport>(
+        &mut self,
+        position: usize,
+        entry: Entry<F, M::Input, M::Measurement, Time>,
+        reporter: &mut Reporter<F, M::Input, OnReport>,
+    ) where
+        OnReport: FnMut(M::Report, Time),
+    {
         let mut position = position;
+        let mut dropped = None;
         if self.history.is_full() {
             if position == 0 {
                 // The new entry would be the oldest: its effect is already in every later
@@ -873,16 +1227,73 @@ where
                 self.horizon = entry.time;
                 return;
             }
-            if let Some(dropped) = self.history.pop_front() {
-                self.horizon = dropped.time;
-            }
+            dropped = self.history.pop_front();
             position = position.saturating_sub(1);
         }
         let end = self.history.len();
-        self.push(entry);
+        let _ = self.history.push_back(entry);
         // Swap it down from the end to `position`.
         for index in (position..end).rev() {
             self.history.swap(index, index.saturating_add(1));
+        }
+        let Some(Entry { time, step }) = dropped else {
+            return;
+        };
+        self.horizon = time;
+        if let Step::Predict { input, before } = step {
+            reporter.start(before, input);
+            for entry in self.history.iter() {
+                let Step::Update(measurement) = &entry.step else {
+                    break;
+                };
+                reporter.pass_on(&self.models, measurement, entry.time);
+            }
+        }
+    }
+}
+
+/// Passes on the report of each measurement of a [`Rollback`] once it is final.
+///
+/// No report is stored: a replay could not store those of a batch without allocating, since the
+/// measurements themselves are stored only once it has succeeded. Instead the reporter is a filter
+/// at the horizon, which takes each final measurement once more. It starts from the snapshot of the
+/// predict that has just left the history, so it repeats the last replay of these steps exactly.
+struct Reporter<F, I, OnReport> {
+    /// Who gets the reports. For `None`, nothing is run again.
+    on_report: Option<OnReport>,
+    /// The filter after every measurement passed on so far, and a predict it takes before the next.
+    horizon: Option<(F, Option<I>)>,
+}
+
+impl<F, I, OnReport> Reporter<F, I, OnReport> {
+    /// A reporter whose filter is at the horizon already, or that waits for a predict to leave.
+    fn new(on_report: Option<OnReport>, filter: Option<F>) -> Self {
+        Self {
+            on_report,
+            horizon: filter.map(|filter| (filter, None)),
+        }
+    }
+
+    /// Starts again from a predict that has left the history, taken when a measurement needs it.
+    fn start(&mut self, before: F, input: I) {
+        self.horizon = Some((before, Some(input)));
+    }
+
+    /// Passes on the report of the next final measurement.
+    fn pass_on<M, Time>(&mut self, models: &M, measurement: &M::Measurement, time: Time)
+    where
+        M: Models<F, Input = I>,
+        OnReport: FnMut(M::Report, Time),
+    {
+        let (Some(on_report), Some((filter, input))) = (&mut self.on_report, &mut self.horizon) else {
+            return;
+        };
+        // These steps succeeded on this same filter before; `Models` is deterministic.
+        if let Some(input) = input.take() {
+            let _ = models.predict(filter, &input);
+        }
+        if let Ok(report) = models.update(filter, measurement) {
+            on_report(report, time);
         }
     }
 }
@@ -895,7 +1306,7 @@ fn apply<F, M: Models<F>>(
 ) -> Result<(), FilterError> {
     match step {
         Step::Predict { input, .. } => models.predict(filter, input),
-        Step::Update(measurement) => models.update(filter, measurement),
+        Step::Update(measurement) => models.update(filter, measurement).map(|_| ()),
     }
 }
 
@@ -1111,7 +1522,7 @@ where
 /// use estimate::FilterError;
 /// use estimate::filter::{Predict, Update};
 /// use estimate::fusion::{Models, PropagateEstimate};
-/// use estimate::gaussian::Kf;
+/// use estimate::gaussian::{GaussianReport, Kf};
 /// use estimate::model::{GaussianProcess, LinearMeasurement, LinearProcess};
 /// use estimate::nalgebra::{U1, U2, Vector1, Vector2};
 ///
@@ -1123,11 +1534,12 @@ where
 /// impl Models<Kf<Vector2<f64>>> for Tracking {
 ///     type Input = f64;
 ///     type Measurement = f64;
+///     type Report = GaussianReport<f64, U1>;
 ///     fn predict(&self, filter: &mut Kf<Vector2<f64>>, acceleration: &f64) -> Result<(), FilterError> {
 ///         filter.predict(&self.motion, &Vector1::new(*acceleration))
 ///     }
-///     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<(), FilterError> {
-///         filter.update(&self.position, &Vector1::new(*position)).map(|_| ())
+///     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+///         filter.update(&self.position, &Vector1::new(*position))
 ///     }
 /// }
 ///
@@ -1166,6 +1578,7 @@ pub trait PropagateEstimate<F: Filter>: Models<F> {
     /// # impl Models<Kf<Vector1<f64>>> for Drift {
     /// #     type Input = f64;
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &f64) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1182,6 +1595,9 @@ pub trait PropagateEstimate<F: Filter>: Models<F> {
 
 /// What one [`DelayedHorizon::step`] did.
 ///
+/// A measurement that a [`Gate`](crate::gate::Gate) turned away was handled, so it counts as fused.
+/// Its [`Models::Report`] says what the gate did, and [`DelayedHorizon::step_with`] passes that on.
+///
 /// # Examples
 ///
 /// ```
@@ -1196,7 +1612,7 @@ pub struct StepReport {
     pub advanced: bool,
     /// Buffered measurements fused into the delayed filter.
     pub fused: usize,
-    /// Buffered measurements the delayed filter rejected (gated or failed); they are dropped.
+    /// Buffered measurements whose [`Models::update`] failed; they are dropped, with no report.
     pub rejected: usize,
 }
 
@@ -1278,8 +1694,11 @@ fn fused_alike<Time: PartialEq, Z: PartialEq>(
 ///   steps late is rejected; a measurement on time waits `D` steps anyway), and it needs a
 ///   [`PropagateEstimate`] model.
 /// - **Measurements** go in a `K`-slot buffer until the delayed filter reaches their time; one
-///   stamped at the delayed filter's current time is fused at once. A rejected buffered
-///   measurement is dropped and counted in the [`StepReport`].
+///   stamped at the delayed filter's current time is fused at once. A buffered measurement whose
+///   update fails is dropped and counted in the [`StepReport`].
+/// - **Reports.** Each measurement is fused once, and [`step_with`](Self::step_with) and
+///   [`measure_with`](Self::measure_with) pass on its report then. One still waiting at the end of a
+///   run has not been fused; keep stepping to have it.
 /// - **Corrections.** $e$ is measured afresh each time the delayed filter changes. When it cannot
 ///   be applied, because the filter has no finite estimate or the output would overflow, the
 ///   output runs on by itself, and the next correction starts from the whole error.
@@ -1297,7 +1716,7 @@ fn fused_alike<Time: PartialEq, Z: PartialEq>(
 /// use estimate::covariance::Dense;
 /// use estimate::filter::{Filter, Predict, Update};
 /// use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
-/// use estimate::gaussian::Kf;
+/// use estimate::gaussian::{GaussianReport, Kf};
 /// use estimate::model::{GaussianProcess, LinearMeasurement, LinearProcess};
 /// use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, U1, U2, Vector1, Vector2};
 ///
@@ -1308,11 +1727,12 @@ fn fused_alike<Time: PartialEq, Z: PartialEq>(
 /// impl Models<Kf<Vector2<f64>>> for Tracking {
 ///     type Input = ();
 ///     type Measurement = f64;
+///     type Report = GaussianReport<f64, U1>;
 ///     fn predict(&self, filter: &mut Kf<Vector2<f64>>, _input: &()) -> Result<(), FilterError> {
 ///         filter.predict(&self.motion, &Vector1::zeros())
 ///     }
-///     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<(), FilterError> {
-///         filter.update(&self.position, &Vector1::new(*position)).map(|_| ())
+///     fn update(&self, filter: &mut Kf<Vector2<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+///         filter.update(&self.position, &Vector1::new(*position))
 ///     }
 /// }
 /// impl PropagateEstimate<Kf<Vector2<f64>>> for Tracking {
@@ -1395,6 +1815,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1448,6 +1869,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1487,14 +1909,14 @@ where
     /// # Returns
     ///
     /// A [`StepReport`]: whether the delayed filter advanced, and how many measurements it fused
-    /// or rejected.
+    /// or dropped because their update failed.
     ///
     /// # Errors
     ///
     /// [`FilterError::UnalignedTime`] if `time` is before the present (or unordered),
     /// [`FilterError::NonFinite`] if the propagated output has a NaN or $\pm\infty$, and whatever
     /// the output propagation or the delayed filter's predict returns. The estimator is then
-    /// unchanged. Rejected measurements are not errors.
+    /// unchanged. A measurement whose update fails is not an error here, but dropped and counted.
     ///
     /// The delayed filter predicts with the oldest waiting input, not with `input`, so its error
     /// comes back at every step until that input is repaired: see
@@ -1512,6 +1934,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Drift {
     /// #     type Input = f64;
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &f64) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1525,6 +1948,66 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn step(&mut self, input: M::Input, time: Time) -> Result<StepReport, FilterError> {
+        self.step_with(input, time, |_, _| ())
+    }
+
+    /// [`step`](Self::step), passing on the report of each measurement it fuses.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The newest input $u$.
+    /// * `time` - The present time it reaches, at or after [`time`](Self::time).
+    /// * `on_report` - Called with each report and its measurement's time, in order of arrival.
+    ///
+    /// # Returns
+    ///
+    /// A [`StepReport`], as for [`step`](Self::step).
+    ///
+    /// # Errors
+    ///
+    /// As for [`step`](Self::step). Nothing is reported then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Update;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::{GaussianReport, Kf};
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, U1, Vector1};
+    /// /// A position that does not move, and a sensor for it.
+    /// struct Still(LinearMeasurement<f64, U1, U1>);
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = f64;
+    /// #     type Report = GaussianReport<f64, U1>;
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+    /// #         filter.update(&self.0, &Vector1::new(*position))
+    /// #     }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let sensor = Still(LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(3.0))?);
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 1, 4>::new(start, sensor, 0)?;
+    /// estimator.step((), 1)?;
+    /// estimator.measure(2.0, 1)?; // waits for the delayed filter
+    ///
+    /// let mut reports = Vec::new();
+    /// estimator.step_with((), 2, |report, time| reports.push((time, report.nis())))?;
+    /// assert_eq!(reports, [(1, 1.0)]); // 2² / (1 + 3)
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn step_with(
+        &mut self,
+        input: M::Input,
+        time: Time,
+        mut on_report: impl FnMut(M::Report, Time),
+    ) -> Result<StepReport, FilterError> {
         if !matches!(time.partial_cmp(&self.time), Some(Ordering::Greater | Ordering::Equal)) {
             return Err(FilterError::UnalignedTime);
         }
@@ -1551,7 +2034,7 @@ where
         };
         self.delayed_time = due.time;
         self.delayed_output = due.output;
-        let (fused, rejected) = self.fuse_due();
+        let (fused, rejected) = self.fuse_due(&mut on_report);
         self.correct();
         Ok(StepReport {
             advanced: true,
@@ -1595,6 +2078,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1612,11 +2096,75 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn measure(&mut self, measurement: M::Measurement, time: Time) -> Result<(), FilterError> {
+        self.measure_with(measurement, time, |_, _| ())
+    }
+
+    /// [`measure`](Self::measure), passing on the report if the measurement is fused at once.
+    ///
+    /// It is when stamped at the [`delayed_time`](Self::delayed_time). Otherwise it waits, and
+    /// [`step_with`](Self::step_with) passes the report on.
+    ///
+    /// # Arguments
+    ///
+    /// * `measurement` - The measurement.
+    /// * `time` - When it was taken, as for [`measure`](Self::measure).
+    /// * `on_report` - Called with the report and `time`, if the measurement is fused now.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once it is fused or buffered.
+    ///
+    /// # Errors
+    ///
+    /// As for [`measure`](Self::measure). Nothing is reported then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Update;
+    /// # use estimate::fusion::{DelayedHorizon, Models, PropagateEstimate};
+    /// # use estimate::gaussian::{GaussianReport, Kf};
+    /// # use estimate::model::LinearMeasurement;
+    /// # use estimate::nalgebra::{Matrix1, U1, Vector1};
+    /// /// A position that does not move, and a sensor for it.
+    /// struct Still(LinearMeasurement<f64, U1, U1>);
+    /// # impl Models<Kf<Vector1<f64>>> for Still {
+    /// #     type Input = ();
+    /// #     type Measurement = f64;
+    /// #     type Report = GaussianReport<f64, U1>;
+    /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
+    /// #     fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+    /// #         filter.update(&self.0, &Vector1::new(*position))
+    /// #     }
+    /// # }
+    /// # impl PropagateEstimate<Kf<Vector1<f64>>> for Still {
+    /// #     fn propagate(&self, state: &Vector1<f64>, _: &()) -> Result<Vector1<f64>, FilterError> { Ok(*state) }
+    /// # }
+    /// let start = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// let sensor = Still(LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(3.0))?);
+    /// let mut estimator = DelayedHorizon::<_, _, u32, 1, 4>::new(start, sensor, 0)?;
+    /// estimator.step((), 1)?;
+    ///
+    /// let mut reports = Vec::new();
+    /// estimator.measure_with(2.0, 0, |report, time| reports.push((time, report.nis())))?;
+    /// estimator.measure_with(2.0, 1, |report, time| reports.push((time, report.nis())))?; // waits
+    /// assert_eq!(reports, [(0, 1.0)]); // 2² / (1 + 3)
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn measure_with(
+        &mut self,
+        measurement: M::Measurement,
+        time: Time,
+        mut on_report: impl FnMut(M::Report, Time),
+    ) -> Result<(), FilterError> {
         match time.partial_cmp(&self.delayed_time) {
             Some(Ordering::Less) => return Err(FilterError::OutsideHorizon),
             Some(Ordering::Equal) => {
-                self.models.update(&mut self.filter, &measurement)?;
+                let report = self.models.update(&mut self.filter, &measurement)?;
                 self.correct();
+                on_report(report, time);
                 return Ok(());
             }
             Some(Ordering::Greater) => {}
@@ -1678,6 +2226,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Walk {
     /// #     type Input = (f64, f64);
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, filter: &mut Kf<Vector1<f64>>, (drift, variance): &(f64, f64)) -> Result<(), FilterError> {
     /// #         let walk = LinearProcess::new(Matrix1::new(1.0), Matrix1::new(1.0), Matrix1::new(*variance))?;
     /// #         filter.predict(&walk, &Vector1::new(*drift))
@@ -1721,6 +2270,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1754,6 +2304,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1787,6 +2338,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Drift {
     /// #     type Input = f64;
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &f64) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1821,6 +2373,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1855,6 +2408,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1891,6 +2445,7 @@ where
     /// # impl Models<Kf<Vector1<f64>>> for Still {
     /// #     type Input = ();
     /// #     type Measurement = ();
+    /// #     type Report = ();
     /// #     fn predict(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// #     fn update(&self, _: &mut Kf<Vector1<f64>>, _: &()) -> Result<(), FilterError> { Ok(()) }
     /// # }
@@ -1906,8 +2461,9 @@ where
         self.correction_gain.clone()
     }
 
-    /// Fuses every buffered measurement stamped at the delayed time, in arrival order.
-    fn fuse_due(&mut self) -> (usize, usize) {
+    /// Fuses every buffered measurement stamped at the delayed time, in arrival order, and passes on
+    /// the reports. Returns how many it fused and how many failed.
+    fn fuse_due(&mut self, on_report: &mut impl FnMut(M::Report, Time)) -> (usize, usize) {
         let (mut fused, mut rejected) = (0_usize, 0_usize);
         loop {
             let delayed_time = self.delayed_time;
@@ -1924,8 +2480,9 @@ where
             };
             // A measurement left behind by an earlier step (none should be) is dropped as late.
             if buffered.time.partial_cmp(&delayed_time) == Some(Ordering::Equal)
-                && self.models.update(&mut self.filter, &buffered.measurement).is_ok()
+                && let Ok(report) = self.models.update(&mut self.filter, &buffered.measurement)
             {
+                on_report(report, delayed_time);
                 fused = fused.saturating_add(1);
             } else {
                 rejected = rejected.saturating_add(1);
@@ -2090,8 +2647,8 @@ mod tests {
     use crate::FilterError;
     use crate::covariance::{Covariance, Dense};
     use crate::filter::{Estimate, Filter, Predict, Update};
-    use crate::gate::{Gate, GateRecovery};
-    use crate::gaussian::{Ekf, Kf};
+    use crate::gate::{Gate, GateOutcome, GateRecovery};
+    use crate::gaussian::{Ekf, GaussianReport, Kf};
     use crate::health::NisMonitor;
     use crate::model::{GaussianMeasurement, LinearMeasurement, LinearProcess, LinearizeMeasurement, MeasurementModel};
 
@@ -2144,27 +2701,32 @@ mod tests {
         }
     }
 
+    /// A reading and the report of its update, so that a test can tell which reading was reported.
+    type Reported = (Reading, GaussianReport<f64, nalgebra::U1>);
+
     /// The KF and the EKF are one type, so these models drive both.
     macro_rules! tracking_models {
         ($filter:ty) => {
             impl Models<$filter> for Tracking {
                 type Input = f64;
                 type Measurement = Reading;
+                type Report = Reported;
                 fn predict(&self, filter: &mut $filter, acceleration: &f64) -> Result<(), FilterError> {
                     filter.predict(&self.motion, &Vector1::new(*acceleration))
                 }
-                fn update(&self, filter: &mut $filter, reading: &Reading) -> Result<(), FilterError> {
-                    match *reading {
-                        Reading::Position(z) => filter.update(&self.position, &Vector1::new(z)).map(|_| ()),
-                        Reading::Range(z) => filter.update(&Beacon, &Vector1::new(z)).map(|_| ()),
+                fn update(&self, filter: &mut $filter, reading: &Reading) -> Result<Reported, FilterError> {
+                    let report = match *reading {
+                        Reading::Position(z) => filter.update(&self.position, &Vector1::new(z)),
+                        Reading::Range(z) => filter.update(&Beacon, &Vector1::new(z)),
                         Reading::Gated { position, limit } => {
                             if (position - filter.belief().mean().x).abs() > limit {
                                 Err(FilterError::Gated)
                             } else {
-                                filter.update(&self.position, &Vector1::new(position)).map(|_| ())
+                                filter.update(&self.position, &Vector1::new(position))
                             }
                         }
-                    }
+                    };
+                    Ok((reading.clone(), report?))
                 }
             }
         };
@@ -2393,11 +2955,12 @@ mod tests {
     impl Models<GatedTracker> for Tracking {
         type Input = f64;
         type Measurement = f64;
+        type Report = GateOutcome<GaussianReport<f64, nalgebra::U1>>;
         fn predict(&self, tracker: &mut GatedTracker, acceleration: &f64) -> Result<(), FilterError> {
             tracker.filter.predict(&self.motion, &Vector1::new(*acceleration))
         }
         /// A rejection is `Ok`: the measurement was handled, and a replay carries on.
-        fn update(&self, tracker: &mut GatedTracker, position: &f64) -> Result<(), FilterError> {
+        fn update(&self, tracker: &mut GatedTracker, position: &f64) -> Result<Self::Report, FilterError> {
             let outcome = tracker
                 .gate
                 .update(&mut tracker.filter, &self.position, &Vector1::new(*position))?;
@@ -2405,7 +2968,7 @@ mod tests {
             if !outcome.is_applied() {
                 tracker.rejected = tracker.rejected.saturating_add(1);
             }
-            Ok(())
+            Ok(outcome)
         }
     }
 
@@ -2454,6 +3017,22 @@ mod tests {
                 rollback.update(4.8, 5).unwrap();
             }
             assert_eq!(late.filter(), on_time.filter());
+
+            // Each fix's outcome is the one of the replay, a rejection of a fix accepted at first
+            // among them, and a monitor outside the filter sees what the replayed one does.
+            let mut monitor = NisMonitor::<f64, nalgebra::U1, 3>::new(0.99).unwrap();
+            let mut outcomes = std::vec::Vec::new();
+            late.flush(|outcome, time| {
+                monitor.update(outcome.report());
+                outcomes.push((time, outcome));
+            });
+            assert_eq!(
+                outcomes.iter().map(|&(time, _)| time).collect::<std::vec::Vec<_>>(),
+                [1, 2, 3, 4, 5]
+            );
+            let rejected = outcomes.iter().filter(|(_, outcome)| !outcome.is_applied()).count();
+            assert_eq!(u32::try_from(rejected).unwrap(), late.filter().rejected);
+            assert_eq!(monitor, late.filter().monitor);
         }
     }
 
@@ -2465,18 +3044,27 @@ mod tests {
             let models = Tracking::new();
             let mut plain = GatedTracker::new(recovery);
             let mut delayed = DelayedHorizon::<_, _, u32, 2, 4>::new(plain.clone(), Tracking::new(), 0).unwrap();
+            let (mut outcomes, mut fused) = (std::vec::Vec::new(), 0_usize);
             for time in 1..=STEPS {
-                let report = delayed.step(acceleration(time), time).unwrap();
-                // A gated measurement has been handled, so it counts as fused.
+                let report = delayed
+                    .step_with(acceleration(time), time, |outcome, stamp| {
+                        outcomes.push((stamp, outcome));
+                    })
+                    .unwrap();
+                // A gated measurement has been handled, so it counts as fused; its report says more.
                 assert_eq!(report.rejected, 0);
+                fused = fused.saturating_add(report.fused);
                 delayed.measure(fix(time), time).unwrap();
             }
+            let mut expected = std::vec::Vec::new();
             for time in 1..=delayed.delayed_time() {
                 Models::predict(&models, &mut plain, &acceleration(time)).unwrap();
-                Models::update(&models, &mut plain, &fix(time)).unwrap();
+                expected.push((time, Models::update(&models, &mut plain, &fix(time)).unwrap()));
             }
             assert!(plain.rejected > 0);
             assert_eq!(delayed.filter(), &plain);
+            assert_eq!(outcomes, expected);
+            assert_eq!(fused, outcomes.len());
         }
     }
 
@@ -2975,8 +3563,12 @@ mod tests {
     use nalgebra::allocator::Allocator;
     use nalgebra::{DefaultAllocator, Vector3};
 
+    use rand_pcg::Pcg64Mcg;
+
+    use crate::filter::UpdateReport;
     use crate::manifold::{Manifold, Tangent};
     use crate::model::{LinearizeProcess, ProcessModel, StateMatrix};
+    use crate::particle::{Particle, ParticleArray, ParticleFilter};
     use crate::test_models::{Attitude, Pose, Whole, covariance};
 
     /// A filter that is only its estimate, which may be missing: enough to run a wrapper on any
@@ -3008,6 +3600,7 @@ mod tests {
     {
         type Input = Tangent<X>;
         type Measurement = Option<X>;
+        type Report = ();
         fn predict(&self, point: &mut Point<X>, movement: &Tangent<X>) -> Result<(), FilterError> {
             point.0 = point.0.as_ref().map(|state| state.boxplus(movement));
             Ok(())
@@ -3108,11 +3701,12 @@ mod tests {
     impl Models<Kf<Vector1<f64>>> for NoisyDrift {
         type Input = (f64, f64);
         type Measurement = f64;
+        type Report = GaussianReport<f64, nalgebra::U1>;
         fn predict(&self, filter: &mut Kf<Vector1<f64>>, input: &(f64, f64)) -> Result<(), FilterError> {
             filter.predict(self, input)
         }
-        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<(), FilterError> {
-            filter.update(&Whole(0.25), &Vector1::new(*position)).map(|_| ())
+        fn update(&self, filter: &mut Kf<Vector1<f64>>, position: &f64) -> Result<Self::Report, FilterError> {
+            filter.update(&Whole(0.25), &Vector1::new(*position))
         }
     }
 
@@ -3243,6 +3837,337 @@ mod tests {
         assert_eq!(rollback, expected);
     }
 
+    // ---- Reports ----
+
+    /// Runs a plain filter with every reading in its place, `readings` in order of time, and returns
+    /// what its updates report: what a wrapper must report whatever the order of arrival.
+    fn reports_on_time(accelerations: &[f64], readings: &[(Reading, u32)]) -> std::vec::Vec<(u32, Reported)> {
+        let models = Tracking::new();
+        let mut filter = start_filter();
+        let mut readings = readings.iter().peekable();
+        let mut reports = std::vec::Vec::new();
+        for time in 0..=u32::try_from(accelerations.len()).unwrap() {
+            if let Some(index) = usize::try_from(time).unwrap().checked_sub(1) {
+                Models::predict(&models, &mut filter, &accelerations[index]).unwrap();
+            }
+            while let Some((reading, _)) = readings.next_if(|(_, stamp)| *stamp == time) {
+                reports.push((time, Models::update(&models, &mut filter, reading).unwrap()));
+            }
+        }
+        assert_eq!(readings.next(), None);
+        reports
+    }
+
+    /// The case of the issue: the innovation of a fix changes when an older one arrives, and only the
+    /// last value is reported, once.
+    #[test]
+    fn an_older_fix_changes_the_report_of_a_newer_one() {
+        let mut rollback = Tracker::<8>::new(start_filter(), Tracking::new(), 0);
+        let mut reports = std::vec::Vec::new();
+        let mut first_use = std::vec::Vec::new();
+        for (time, position) in [(1, 1.6), (2, 2.4)] {
+            rollback
+                .predict_with(0.0, time, |report, time| reports.push((time, report)))
+                .unwrap();
+            // What the fix looked like when it came: the filter does not have the one before it.
+            if time == 2 {
+                let report = Models::update(
+                    &Tracking::new(),
+                    &mut rollback.filter().clone(),
+                    &Reading::Position(position),
+                );
+                first_use.push(report.unwrap().1.nis());
+            }
+        }
+        for (time, position) in [(2, 2.4), (1, 1.6)] {
+            rollback
+                .update_with(Reading::Position(position), time, |report, time| {
+                    reports.push((time, report));
+                })
+                .unwrap();
+        }
+        assert_eq!(reports, []);
+        rollback.flush(|report, time| reports.push((time, report)));
+        let readings = [(Reading::Position(1.6), 1), (Reading::Position(2.4), 2)];
+        assert_eq!(reports, reports_on_time(&[0.0, 0.0], &readings));
+        assert!((reports[1].1.1.nis() - first_use[0]).abs() > 1e-3);
+        // Nothing is left, and nothing can come before the present any more.
+        rollback.flush(|report, time| reports.push((time, report)));
+        assert_eq!(reports.len(), 2);
+        assert_eq!((rollback.horizon(), rollback.time(), rollback.len()), (2, 2, 0));
+        rollback
+            .update_with(Reading::Position(2.0), 2, |report, time| reports.push((time, report)))
+            .unwrap();
+        assert_eq!(reports.len(), 3);
+    }
+
+    /// Every way a call can fail reports nothing, although each of these would make reports final if it
+    /// worked. The measurements are then reported once, when a call does.
+    #[test]
+    fn a_failed_call_reports_nothing() {
+        let gated = |position, limit| Reading::Gated { position, limit };
+        let fix = |position| Reading::Position(position);
+        // Full: a predict to 1 and a fix there, a predict to 2, and a fix there that is accepted only
+        // while the mean is near 2.
+        let mut rollback = Tracker::<4>::new(start_filter(), Tracking::new(), 0);
+        for (time, reading) in [(1, fix(1.1)), (2, gated(2.0, 0.5))] {
+            rollback.predict(0.0, time).unwrap();
+            rollback.update(reading, time).unwrap();
+        }
+        let before = rollback.clone();
+        let mut reports = std::vec::Vec::new();
+        let mut on_report = |report, time| reports.push((time, report));
+
+        // The replay fails at the stored gated fix; at the new one; in the inner predict; on a time.
+        for (reading, time) in [(fix(-9.0), 1), (gated(50.0, 0.5), 1), (gated(50.0, 0.5), 2)] {
+            assert_eq!(
+                rollback.update_with(reading.clone(), time, &mut on_report),
+                Err(FilterError::Gated)
+            );
+            assert_eq!(rollback, before);
+            // Those of the batch that work come first in time, or last.
+            for other in [(fix(0.1), 0), (fix(2.0), 2)] {
+                assert_eq!(
+                    rollback.update_batch_with(&[(reading.clone(), time), other], &mut on_report),
+                    Err(FilterError::Gated)
+                );
+                assert_eq!(rollback, before);
+            }
+        }
+        assert_eq!(
+            rollback.predict_with(f64::NAN, 3, &mut on_report),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(
+            rollback.predict_with(0.0, 1, &mut on_report),
+            Err(FilterError::UnalignedTime)
+        );
+        assert_eq!(
+            rollback.update_with(fix(3.0), 3, &mut on_report),
+            Err(FilterError::UnalignedTime)
+        );
+        assert_eq!(rollback, before);
+
+        rollback.predict_with(0.0, 3, &mut on_report).unwrap();
+        rollback.flush(&mut on_report);
+        let readings = [(fix(1.1), 1), (gated(2.0, 0.5), 2)];
+        assert_eq!(reports, reports_on_time(&[0.0; 3], &readings));
+    }
+
+    /// The same for a delayed horizon. A buffered reading whose update fails has no report, only a
+    /// count.
+    #[test]
+    fn a_failed_step_reports_nothing() {
+        let start = Kf::new(Vector1::new(0.0), covariance(1.0)).unwrap();
+        let mut estimator = DelayedHorizon::<_, _, u32, 1, 4>::new(start, NoisyDrift, 0).unwrap();
+        let mut stamps = std::vec::Vec::new();
+        estimator.step((0.5, f64::INFINITY), 1).unwrap();
+        for position in [0.7, f64::NAN, 0.8] {
+            estimator
+                .measure_with(position, 1, |_, time| stamps.push(time))
+                .unwrap();
+        }
+        assert_eq!(
+            estimator.measure_with(f64::NAN, 0, |_, time| stamps.push(time)),
+            Err(FilterError::NonFinite)
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                estimator.step_with((0.5, 0.1), 2, |_, time| stamps.push(time)),
+                Err(FilterError::NonFinite)
+            );
+        }
+        assert_eq!(stamps, []);
+        estimator.oldest_input_mut().unwrap().1 = 0.1;
+        let report = estimator.step_with((0.5, 0.1), 2, |_, time| stamps.push(time)).unwrap();
+        assert_eq!((report.fused, report.rejected), (2, 1));
+        assert_eq!(stamps, [1, 1]);
+    }
+
+    /// Moves every particle by its own draw, and reports the evidence of each reading.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Wander;
+
+    type Cloud = ParticleFilter<Vector1<f64>, ParticleArray<Vector1<f64>, 40>, Pcg64Mcg>;
+
+    impl Models<Cloud> for Wander {
+        type Input = (f64, f64);
+        type Measurement = f64;
+        type Report = f64;
+        fn predict(&self, cloud: &mut Cloud, input: &(f64, f64)) -> Result<(), FilterError> {
+            cloud.predict(&NoisyDrift, input)
+        }
+        fn update(&self, cloud: &mut Cloud, position: &f64) -> Result<f64, FilterError> {
+            let report = cloud.update(&Whole(0.25), &Vector1::new(*position))?;
+            Ok(report.log_marginal_likelihood())
+        }
+    }
+
+    fn cloud() -> Cloud {
+        ParticleFilter::new(
+            core::array::from_fn(|index| Particle::new(Vector1::new(f64::from(u8::try_from(index).unwrap()) * 0.05))),
+            Pcg64Mcg::new(3),
+        )
+        .unwrap()
+    }
+
+    /// Reports of a filter with random draws are the replay's too: a snapshot holds the generator.
+    #[test]
+    fn reports_of_a_particle_filter_are_those_on_time() {
+        let mut plain = cloud();
+        let mut late = Rollback::<_, _, u32, 5>::new(cloud(), Wander, 0);
+        let (mut expected, mut reports) = (std::vec::Vec::new(), std::vec::Vec::new());
+        let position = |time| f64::from(time) * 0.6;
+        for time in 1..=12_u32 {
+            Wander.predict(&mut plain, &(0.5, 0.1)).unwrap();
+            expected.push((time, Wander.update(&mut plain, &position(time)).unwrap()));
+            late.predict_with((0.5, 0.1), time, |report, time| reports.push((time, report)))
+                .unwrap();
+            // Two at a time, the older one second.
+            if time.is_multiple_of(2) {
+                for time in [time, time.saturating_sub(1)] {
+                    late.update_with(position(time), time, |report, time| reports.push((time, report)))
+                        .unwrap();
+                }
+            }
+        }
+        assert!(reports.len() > 8);
+        late.flush(|report, time| reports.push((time, report)));
+        assert_eq!(reports, expected);
+        assert_eq!(late.filter().belief(), plain.belief());
+    }
+
+    mod report_properties {
+        use proptest::prelude::*;
+
+        use super::{DelayedHorizon, Reading, Reported, Tracker, Tracking, reports_on_time, start_filter};
+
+        /// A step: an acceleration, the readings that arrive (a range or a position, its value, and how
+        /// many steps late it is), and whether they come as a batch.
+        type Step = (f64, std::vec::Vec<(bool, f64, u32)>, bool);
+
+        fn steps() -> impl Strategy<Value = std::vec::Vec<Step>> {
+            let reading = (any::<bool>(), 0.0..20.0_f64, 0..8_u32);
+            prop::collection::vec(
+                (-0.5..0.5_f64, prop::collection::vec(reading, 0..5), any::<bool>()),
+                1..25,
+            )
+        }
+
+        fn reading(range: bool, value: f64) -> Reading {
+            if range {
+                Reading::Range(value)
+            } else {
+                Reading::Position(value)
+            }
+        }
+
+        fn accelerations(steps: &[Step]) -> std::vec::Vec<f64> {
+            steps.iter().map(|&(acceleration, _, _)| acceleration).collect()
+        }
+
+        /// Feeds readings in any order to a rollback with `N` slots, none older than its horizon. What
+        /// it reports must be what a filter that gets them all on time does, each reading once and in
+        /// order, and it must not report one before nothing can change it, or later than it has to.
+        fn rollback_reports<const N: usize>(steps: &[Step]) -> Result<(), TestCaseError> {
+            let mut rollback = Tracker::<N>::new(start_filter(), Tracking::new(), 0);
+            let mut silent = rollback.clone();
+            let mut readings: std::vec::Vec<(Reading, u32)> = std::vec::Vec::new();
+            let mut reports: std::vec::Vec<(u32, Reported)> = std::vec::Vec::new();
+            for (time, (acceleration, arriving, batch)) in (1..).zip(steps) {
+                let result = rollback.predict_with(*acceleration, time, |report, time| reports.push((time, report)));
+                prop_assert_eq!(result, Ok(()));
+                prop_assert_eq!(silent.predict(*acceleration, time), Ok(()));
+                let horizon = rollback.horizon();
+                let mut arriving: std::vec::Vec<(Reading, u32)> = arriving
+                    .iter()
+                    .map(|&(range, value, back)| (reading(range, value), time.saturating_sub(back).max(horizon)))
+                    .collect();
+                if *batch {
+                    let result = rollback.update_batch_with(&arriving, |report, time| reports.push((time, report)));
+                    prop_assert_eq!(result, Ok(()));
+                    prop_assert_eq!(silent.update_batch(&arriving), Ok(()));
+                } else {
+                    for (reading, stamp) in &mut arriving {
+                        *stamp = (*stamp).max(rollback.horizon());
+                        let result = rollback.update_with(reading.clone(), *stamp, |report, time| {
+                            reports.push((time, report));
+                        });
+                        prop_assert_eq!(result, Ok(()));
+                        prop_assert_eq!(silent.update(reading.clone(), *stamp), Ok(()));
+                    }
+                }
+                readings.extend(arriving);
+                // Asking for reports changes nothing.
+                prop_assert_eq!(&rollback, &silent);
+                let horizon = rollback.horizon();
+                prop_assert!(reports.iter().all(|&(stamp, _)| stamp <= horizon));
+                prop_assert_eq!(
+                    reports.len(),
+                    readings.iter().filter(|&&(_, stamp)| stamp <= horizon).count()
+                );
+            }
+            rollback.flush(|report, time| reports.push((time, report)));
+            prop_assert_eq!(rollback.filter(), silent.filter());
+            readings.sort_by_key(|&(_, stamp)| stamp);
+            prop_assert_eq!(reports, reports_on_time(&accelerations(steps), &readings));
+            Ok(())
+        }
+
+        /// The same for a delayed horizon `D` steps behind, which then steps on until it has fused all.
+        fn delayed_reports<const D: usize>(steps: &[Step]) -> Result<(), TestCaseError> {
+            let mut estimator = DelayedHorizon::<_, _, u32, D, 64>::new(start_filter(), Tracking::new(), 0).unwrap();
+            let mut accelerations = accelerations(steps);
+            accelerations.extend([0.0; D]);
+            let mut readings: std::vec::Vec<(Reading, u32)> = std::vec::Vec::new();
+            let mut reports: std::vec::Vec<(u32, Reported)> = std::vec::Vec::new();
+            let arrivals = steps.iter().map(|(_, arriving, _)| arriving.as_slice());
+            for ((time, acceleration), arriving) in (1..)
+                .zip(&accelerations)
+                .zip(arrivals.chain(core::iter::repeat(&[][..])))
+            {
+                let before = reports.len();
+                let report = estimator
+                    .step_with(*acceleration, time, |report, time| reports.push((time, report)))
+                    .unwrap();
+                prop_assert_eq!(
+                    (report.fused, report.rejected),
+                    (reports.len().saturating_sub(before), 0)
+                );
+                for &(range, value, back) in arriving {
+                    let stamp = time.saturating_sub(back).max(estimator.delayed_time());
+                    let result = estimator.measure_with(reading(range, value), stamp, |report, time| {
+                        reports.push((time, report));
+                    });
+                    prop_assert_eq!(result, Ok(()));
+                    readings.push((reading(range, value), stamp));
+                }
+            }
+            readings.sort_by_key(|&(_, stamp)| stamp);
+            prop_assert_eq!(reports, reports_on_time(&accelerations, &readings));
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn rollback_reports_each_reading_once_as_on_time(steps in steps()) {
+                rollback_reports::<0>(&steps)?;
+                rollback_reports::<1>(&steps)?;
+                rollback_reports::<2>(&steps)?;
+                rollback_reports::<5>(&steps)?;
+                rollback_reports::<12>(&steps)?;
+                rollback_reports::<128>(&steps)?;
+            }
+
+            #[test]
+            fn a_delayed_horizon_reports_each_reading_once_as_on_time(steps in steps()) {
+                delayed_reports::<0>(&steps)?;
+                delayed_reports::<1>(&steps)?;
+                delayed_reports::<4>(&steps)?;
+            }
+        }
+    }
+
     // ---- Equality ----
 
     /// The case of #132: the same history, once with an entry popped from the front of the buffer
@@ -3306,6 +4231,7 @@ mod tests {
     impl Models<Point<Vector1<f64>>> for Ledger {
         type Input = ();
         type Measurement = u8;
+        type Report = ();
         fn predict(&self, _point: &mut Point<Vector1<f64>>, _input: &()) -> Result<(), FilterError> {
             Ok(())
         }
