@@ -100,6 +100,8 @@ Capabilities are layered on top. A filter's impl names only the ones it needs.
 
 Blanket impls make Gaussian models usable everywhere: every `GaussianProcess` is a `SampleProcess` (sample w in the tangent space, apply ⊞), and every `GaussianMeasurement` is a `Likelihood` (via z ⊟ h(x)). There is no blanket `TransitionDensity`: on a manifold the tangent Gaussian is only an approximation of that density. Sampling takes the caller's `rand_core::Rng`; the core never constructs one. `LinearizeProcess` and `LinearizeMeasurement` have default central-difference Jacobians taken with respect to the tangent perturbation; users override them with analytic Jacobians.
 
+Late measurements are not a model's concern: `fusion::Rollback` and `fusion::DelayedHorizon` wrap any filter and replay or delay its steps. One capability is optional there. With `SplitInput`, a measurement may fall between two predicts, and the model must then guarantee that the two parts of a split step do what the whole step does: the same mean, f(f(x, u₁), u₂) = f(x, u), and the same accumulated noise, F₂ Q(u₁) F₂ᵀ + Q(u₂) = Q(u).
+
 ### Filters: belief + predict + update
 
 ```rust

@@ -44,9 +44,9 @@ Both wrappers live in `fusion` and work around any filter.
   none. Replay stays static dispatch. With a [gate](../concepts/filters.md#outliers), make `F` a
   struct that holds the filter and its gates, and return the `GateOutcome` as the report.
 - **Time** is your own type (`PartialOrd + Copy`: integer ticks, `f64` seconds). A late
-  measurement must be stamped with a time the filter actually stepped to; the wrapper does not split
-  a predict interval. Times never run backwards, so a step to a wrong time far in the future blocks
-  every step before that time.
+  measurement must be stamped with a time the filter actually stepped to, unless your model can
+  [split a predict](#times-between-predicts). Times never run backwards, so a step to a wrong time far
+  in the future blocks every step before that time.
 - **`fusion::Rollback<F, M, Time, N>`**: history capacity `N`. `predict(input, time)`,
   `update(measurement, time)`, and `update_batch(&[(measurement, time)])`, which does one rollback
   and replay for several late measurements.
@@ -93,6 +93,46 @@ wrapper updates later, or more than once, so it passes the reports to a closure 
   `GateOutcome`, says what the gate did.
 - **Cost.** `Rollback` stores no reports. It runs each predict that leaves the history, and the updates
   after it, once more from their snapshot, and only in the `_with` methods.
+
+## Times between predicts
+
+A camera frame or a radio message rarely falls on one of your predicts. By default its time is refused
+with `UnalignedTime`. If your model can split a predict in two, implement `fusion::SplitInput` and call
+`with_split_steps()`. A measurement may then have any time the wrapper still reaches:
+
+```rust
+--8<-- "estimate/tests/filters_guide.rs:split_steps"
+```
+
+`split` gets the step's input, the times it starts and ends at, and a time in between, and returns the
+inputs of the two parts. Return `None` for an input that cannot be split; the measurement is then refused
+as before.
+
+**What your model must guarantee.** The wrapper cannot check it:
+
+- **Two parts do what the whole step does.** With $u$ split into $u_1$ and $u_2$, and $F_2$ the Jacobian
+  of the second part,
+
+    $$
+    f(f(x, u_1), u_2) = f(x, u), \qquad F_2 \, Q(u_1) \, F_2^\top + Q(u_2) = Q(u)
+    $$
+
+    An input held constant over the step and noise integrated from continuous time do this. So the input
+    has to carry the step's duration, and $Q$ has to depend on it. Noise modelled as one constant
+    acceleration per step does not: its two parts are two independent accelerations. A nonlinear model may
+    only come close, and the belief is then as exact as that.
+
+- **A part can be split again**, with the same inputs in whatever order the splits come. Compute the
+  durations from the times, as above, rather than as a fraction of the old one.
+
+- **Splitting is deterministic**, like `predict` and `update`.
+
+The result is the belief of a run whose predict was split there from the start. A particle filter draws its
+noise once for each part, so its particles are another sample from the same distribution.
+
+The two wrappers pay differently. `Rollback` stores the extra predict, so such a measurement takes two
+history slots instead of one: choose `N` accordingly. `DelayedHorizon` needs no extra slot, and `D` still
+counts whole steps. It copies the filter for a step that it splits, because the second part can fail.
 
 **Worked examples:** [delayed GNSS](../examples/navigation.md#delayed-gnss-rollback-and-the-delayed-horizon),
 [epidemic delayed and backfilled reports](../examples/epidemic.md#variant-delayed-and-backfilled-reports).

@@ -15,6 +15,11 @@ minor version bump (0.x) may contain breaking changes.
   `Rollback::predict_with`, `update_with` and `update_batch_with`, and `DelayedHorizon::step_with` and
   `measure_with`, do what the methods without `_with` do and call a closure with each report and its
   measurement's time. `Rollback::flush` passes on the rest at the end of a run.
+- `fusion::SplitInput`: an optional capability of a model to split a predict step in two, so that a
+  measurement may be stamped between two predicts (#112). Switch it on with
+  `Rollback::with_split_steps` or `DelayedHorizon::with_split_steps`; the type has a last parameter
+  for it, `SplitSteps`, with the default `WholeSteps`. Without it, such a measurement is still refused
+  with `UnalignedTime`.
 
 ### Changed
 
