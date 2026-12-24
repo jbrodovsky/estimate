@@ -1,4 +1,5 @@
-# Local mirror of .github/workflows/ci.yml. `just ci` runs every CI job; keep the two in sync.
+# Local mirror of .github/workflows/ci.yml, and of the pull request check in semver.yml. `just ci`
+# runs every job that a pull request must pass; keep them in sync.
 #
 # The toolchain comes from rust-toolchain.toml, exactly as in CI, so lints match.
 
@@ -28,6 +29,7 @@ doctor:
     check uv "for the docs" "just user-guide, just serve" "https://docs.astral.sh/uv/"
     check cargo-tarpaulin "for coverage" "just coverage" "cargo install cargo-tarpaulin"
     check cargo-deny "for dependencies" "just deny, just audit" "cargo install cargo-deny"
+    check cargo-semver-checks "for releases" "just semver" "cargo install cargo-semver-checks"
     check size "for firmware" "just bare-metal" "your system's binutils package"
     check qemu-system-arm "for firmware" "just qemu" "apt install qemu-system-arm"
     check "${RENODE:-renode}" "for firmware" "just renode" "the linux-portable archive from https://github.com/renode/renode/releases"
@@ -35,7 +37,7 @@ doctor:
     exit "$missing"
 
 # Every CI job, in order.
-ci: fmt deny clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu renode
+ci: fmt deny clippy test examples coverage rustdoc doc-lint user-guide bare-metal qemu renode semver
 
 # rustfmt: check formatting.
 fmt:
@@ -122,3 +124,11 @@ qemu: bare-metal
 renode:
     cargo build --profile firmware -p estimate-battery-monitor --target thumbv7em-none-eabihf
     estimate-examples/battery-monitor/renode/test.sh
+
+# The flags exported above are cleared, as in semver.yml: the path of the KaTeX header is relative to
+# the workspace root, and cargo-semver-checks runs rustdoc from elsewhere. `estimate` is the only
+# crate here on crates.io; semver.yml looks that up, so add any other one that gets published.
+# semver: no breaking change since the latest release on crates.io that the version doesn't declare.
+# Needs `cargo install cargo-semver-checks`.
+semver:
+    RUSTFLAGS= RUSTDOCFLAGS= cargo semver-checks -p estimate

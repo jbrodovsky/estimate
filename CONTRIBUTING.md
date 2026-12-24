@@ -33,6 +33,7 @@ and installs nothing.
 | [uv](https://docs.astral.sh/uv/) | the user guide: `just user-guide`, `just serve` | from its site |
 | [cargo-tarpaulin](https://github.com/xd009642/tarpaulin) | `just coverage` | `cargo install cargo-tarpaulin` |
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | `just deny`, `just audit` | `cargo install cargo-deny` |
+| [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) | `just semver` | `cargo install cargo-semver-checks` |
 | GNU `size` | firmware sizes in `just bare-metal` | binutils, for example `apt install binutils` |
 | [QEMU](https://www.qemu.org) | `just qemu`, the battery firmware on an emulated Cortex-M4F | `apt install --no-install-recommends qemu-system-arm` |
 | [Renode](https://renode.io) 1.17 | `just renode`, the battery monitor on an emulated board and sensor | the `linux-portable` archive from its [releases](https://github.com/renode/renode/releases), then put it on the `PATH` or name it in `RENODE` |
@@ -52,7 +53,8 @@ Run the full CI suite locally:
 just ci
 ```
 
-`just ci` mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) job for job:
+`just ci` mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) job for job, and adds the
+semver check that every pull request gets:
 
 | Recipe       | Checks                                                                 |
 | ------------ | ---------------------------------------------------------------------- |
@@ -68,6 +70,7 @@ just ci
 | `bare-metal` | the core and the two battery firmwares are linted and built for `thumbv7em-none-eabihf`, so any `std` use in the core fails |
 | `qemu`       | the battery firmware runs under QEMU and matches the same code on the host |
 | `renode`     | the battery monitor runs under Renode, matches the host, survives a silent sensor and restarts when it hangs |
+| `semver`     | cargo-semver-checks: no undeclared breaking change since the latest release (from [`semver.yml`](.github/workflows/semver.yml)) |
 
 Every warning is an error, both locally and in CI. Run `just` with no arguments to list all
 recipes, so you can run one job at a time.
