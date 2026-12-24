@@ -32,6 +32,7 @@ problem. The [harness page](harness.md) walks through the smallest complete exam
 | Delayed horizon  | | ✓ | | | | | |
 | EnKF             | | | | ✓ | | ✓ | |
 | RBPF             | ✓ | ✓ | | | | | ✓ |
+| RBPF, one covariance | | ✓ | | | | | |
 
 ✓ implemented  ● planned  ○ optional
 

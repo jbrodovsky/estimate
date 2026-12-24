@@ -24,6 +24,7 @@ starts with that theory, then shows the implementation. Its code is compiled and
 | [Histogram / grid filter](histogram.md) | probability per cell | finite state set | `TransitionDensity`, `Likelihood` |
 | [Ensemble KF (EnKF)](enkf.md) | ensemble of members | Gaussian update, large state | `SampleProcess`, `GaussianMeasurement` |
 | [Rao-Blackwellized PF](rbpf.md) | particles, each with a KF | conditionally linear substructure | `ConditionallyLinearProcess`, `ConditionallyLinearMeasurement` |
+| [RBPF with one covariance](rbpf.md#one-covariance-for-all-particles) | particles, each with a mean, and one covariance | the same, with matrices that do not depend on the particle | `SharedLinearProcess`, `SharedLinearMeasurement` |
 | [Delayed measurements](fusion.md) | wraps any filter | measurements stamped with a past step | `fusion::Models` |
 
 ## Choosing one

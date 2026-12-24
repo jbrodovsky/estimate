@@ -15,7 +15,8 @@
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
 //! - [`gate`] — rejecting outliers, and recovering from a wrong rejection
 //! - [`health`] — noticing that a filter has gone wrong without returning an error
-//! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle
+//! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle,
+//!   or over one covariance that all particles share
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
 //!
 //! [`error`] sits outside the layers: every layer may return a [`FilterError`].

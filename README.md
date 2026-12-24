@@ -166,6 +166,7 @@ v0.1 proves the trait design on the simplest Gaussian filters; v0.3 proves it co
 | Histogram / grid             | v0.2    | probability vector       | `TransitionDensity` + `Likelihood`               | No                              |
 | Ensemble Kalman (EnKF)       | v0.3    | ensemble                 | `SampleProcess` + `GaussianMeasurement`          | Yes                             |
 | Rao-Blackwellized PF (RBPF)  | v0.3    | particles × Gaussians   | `ConditionallyLinearProcess` + `ConditionallyLinearMeasurement` | Yes (nonlinear part)  |
+| RBPF with one covariance     | next    | particles × means, cov  | `SharedLinearProcess` + `SharedLinearMeasurement`    | Yes (nonlinear part)            |
 
 **KF, EKF and ESKF are one type**, `gaussian::KalmanFilter`; `Kf<X>` and `Ekf<X>` are aliases of it. The KF is the EKF on a linear model (`LinearProcess` / `LinearMeasurement` supply exact Jacobians), and the ESKF is the EKF on a manifold, where δ is the error state.
 
