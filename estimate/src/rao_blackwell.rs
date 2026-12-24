@@ -2699,8 +2699,8 @@ type Moments<T, L> = (OVector<T, L>, OMatrix<T, L, L>);
 #[cfg(test)]
 mod tests {
     use nalgebra::{
-        Const, Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix2x3, Matrix3, Matrix3x2, RealField, SMatrix, SVector, U0,
-        U1, U2, U3, Vector1, Vector2, Vector3,
+        Const, Matrix1, Matrix1x2, Matrix2, Matrix2x1, Matrix2x3, Matrix3, Matrix3x2, Matrix5, RealField, SMatrix,
+        SVector, U0, U1, U2, U3, U5, Vector1, Vector2, Vector3, Vector5,
     };
     use proptest::prelude::*;
     use rand_core::Rng;
@@ -3968,6 +3968,169 @@ mod tests {
         // The mean of 200 values of χ²₁ is 1 ± 0.1, so this is ± 2.6 standard deviations.
         let average = total / f64::from(runs);
         assert!((average - 1.0).abs() < 0.26, "{average}");
+    }
+
+    /// A linear model of xⁿ ∈ ℝ² and xˡ ∈ ℝ³ in which every term couples the two: xⁿ⁺ = xⁿ + Aⁿ xˡ + wⁿ,
+    /// xˡ⁺ = B xⁿ + Aˡ xˡ + wˡ, z = D xⁿ + C xˡ + e.
+    struct FullyLinear {
+        step: SharedStep<f64, U2, U3>,
+        offset_matrix: Matrix3x2<f64>,
+        observation: SharedObservation<f64, U2, U3>,
+        nonlinear_observation: Matrix2<f64>,
+    }
+
+    impl ProcessModel<(Vector2<f64>, Vector3<f64>)> for FullyLinear {
+        type Input = ();
+    }
+
+    impl SharedLinearProcess<Vector2<f64>, f64, U3> for FullyLinear {
+        type Coupling = U2;
+        fn shared_step(&self, _input: &()) -> Result<SharedStep<f64, U2, U3>, FilterError> {
+            Ok(self.step.clone())
+        }
+        fn nonlinear_base<R: Rng + ?Sized>(
+            &self,
+            nonlinear: &Vector2<f64>,
+            _input: &(),
+            _rng: &mut R,
+        ) -> Result<Vector2<f64>, FilterError> {
+            Ok(*nonlinear)
+        }
+        fn couple(&self, base: &Vector2<f64>, increment: &Vector2<f64>) -> Vector2<f64> {
+            base + increment
+        }
+        fn linear_offset(
+            &self,
+            previous: &Vector2<f64>,
+            _next: &Vector2<f64>,
+            _input: &(),
+        ) -> Result<Vector3<f64>, FilterError> {
+            Ok(self.offset_matrix * previous)
+        }
+    }
+
+    impl MeasurementModel<(Vector2<f64>, Vector3<f64>)> for FullyLinear {
+        type Z = Vector2<f64>;
+    }
+
+    impl SharedLinearMeasurement<Vector2<f64>, f64, U3> for FullyLinear {
+        fn shared_observation(&self) -> Result<SharedObservation<f64, U2, U3>, FilterError> {
+            Ok(self.observation.clone())
+        }
+        fn observation_offset(&self, nonlinear: &Vector2<f64>) -> Result<Vector2<f64>, FilterError> {
+            Ok(self.nonlinear_observation * nonlinear)
+        }
+    }
+
+    impl FullyLinear {
+        fn new() -> Self {
+            Self {
+                step: SharedStep {
+                    coupling: Matrix2x3::new(1.0, 0.3, 0.0, -0.2, 0.8, 0.5),
+                    nonlinear_noise: Matrix2::new(0.2, 0.05, 0.05, 0.1),
+                    transition: Matrix3::new(0.9, 0.1, 0.0, 0.0, 0.95, 0.2, -0.1, 0.0, 0.9),
+                    linear_noise: Matrix3::identity() * 0.05,
+                },
+                offset_matrix: Matrix3x2::new(0.1, 0.0, -0.1, 0.1, 0.0, 0.05),
+                observation: SharedObservation {
+                    matrix: Matrix2x3::new(0.5, 0.0, 0.3, 0.0, -0.4, 1.0),
+                    noise: Matrix2::new(0.5, 0.1, 0.1, 0.4),
+                },
+                nonlinear_observation: Matrix2::new(1.0, 0.2, 0.0, 1.0),
+            }
+        }
+
+        /// The same model on the joint state (xⁿ, xˡ) ∈ ℝ⁵, for a Kalman filter.
+        fn joint(&self) -> (LinearProcess<f64, U5, U1>, LinearMeasurement<f64, U2, U5>) {
+            let mut transition = Matrix5::identity();
+            transition.fixed_view_mut::<2, 3>(0, 2).copy_from(&self.step.coupling);
+            transition.fixed_view_mut::<3, 2>(2, 0).copy_from(&self.offset_matrix);
+            transition.fixed_view_mut::<3, 3>(2, 2).copy_from(&self.step.transition);
+            let noise = block_diagonal(&self.step.nonlinear_noise, &self.step.linear_noise);
+            let mut matrix = SMatrix::<f64, 2, 5>::zeros();
+            matrix
+                .fixed_view_mut::<2, 2>(0, 0)
+                .copy_from(&self.nonlinear_observation);
+            matrix.fixed_view_mut::<2, 3>(0, 2).copy_from(&self.observation.matrix);
+            (
+                LinearProcess::new(transition, Vector5::zeros(), noise).unwrap(),
+                LinearMeasurement::new(matrix, self.observation.noise).unwrap(),
+            )
+        }
+    }
+
+    fn block_diagonal(nonlinear: &Matrix2<f64>, linear: &Matrix3<f64>) -> Matrix5<f64> {
+        let mut joint = Matrix5::zeros();
+        joint.fixed_view_mut::<2, 2>(0, 0).copy_from(nonlinear);
+        joint.fixed_view_mut::<3, 3>(2, 2).copy_from(linear);
+        joint
+    }
+
+    /// On a linear model the exact posterior of (xⁿ, xˡ) is a Kalman filter's over the joint state, which
+    /// samples nothing and has no coupled increment. The particles' joint mean and covariance, cross
+    /// terms included, and the evidence are the same up to sampling error.
+    #[test]
+    fn shared_covariance_matches_the_exact_joint_kalman_filter() {
+        const PARTICLES: usize = 50_000;
+        let model = FullyLinear::new();
+        let (motion, sensor) = model.joint();
+        let linear_mean = Vector3::new(0.5, -0.3, 0.2);
+        let linear_covariance = Matrix3::new(1.0, 0.2, 0.0, 0.2, 0.5, 0.1, 0.0, 0.1, 0.8);
+        let mut kalman = Kf::new(
+            Vector5::new(0.0, 0.0, linear_mean.x, linear_mean.y, linear_mean.z),
+            Dense::new(block_diagonal(&Matrix2::identity(), &linear_covariance)).unwrap(),
+        )
+        .unwrap();
+        let mut rng = Pcg64Mcg::new(9);
+        let particles: std::vec::Vec<_> = (0..PARTICLES)
+            .map(|_| Particle {
+                state: Conditional {
+                    nonlinear: Vector2::from_fn(|_, _| standard_normal::<f64, _>(&mut rng)),
+                    linear: linear_mean,
+                },
+                log_weight: 0.0,
+            })
+            .collect();
+        let mut filter =
+            SharedCovarianceParticleFilter::new(particles, Dense::new(linear_covariance).unwrap(), Pcg64Mcg::new(5))
+                .unwrap();
+        let (mut evidence, mut exact_evidence, mut resampled) = (0.0, 0.0, false);
+        for measurement in [(0.8, -0.5), (1.6, 0.1), (1.0, 0.9), (2.2, 0.2), (1.9, 1.0)] {
+            let measurement = Vector2::new(measurement.0, measurement.1);
+            filter.predict(&model, &()).unwrap();
+            kalman.predict(&motion, &Vector1::zeros()).unwrap();
+            let report = filter.update(&model, &measurement).unwrap();
+            evidence += report.log_marginal_likelihood();
+            resampled |= report.resampled();
+            exact_evidence += kalman.update(&sensor, &measurement).unwrap().log_marginal_likelihood();
+        }
+        assert!(resampled);
+
+        let joint = |state: &Conditional<Vector2<f64>, Vector3<f64>>| {
+            let (nonlinear, linear) = (state.nonlinear, state.linear);
+            Vector5::new(nonlinear.x, nonlinear.y, linear.x, linear.y, linear.z)
+        };
+        let weighted = || {
+            let particles = filter.particles().iter();
+            particles.map(|particle| (joint(&particle.state), particle.log_weight.exp()))
+        };
+        let mean: Vector5<f64> = weighted().map(|(state, weight)| state * weight).sum();
+        // Pˡ is the covariance of xˡ given a particle. The spread of the particles adds the rest.
+        let within = block_diagonal(&Matrix2::zeros(), &filter.covariance().dense());
+        let spread: Matrix5<f64> = weighted()
+            .map(|(state, weight)| (state - mean) * (state - mean).transpose() * weight)
+            .sum();
+        let (exact, exact_covariance) = (kalman.belief().mean(), kalman.belief().covariance().dense());
+        assert!((mean - exact).norm() < 0.03, "{mean} vs {exact}");
+        let covariance = within + spread;
+        assert!(
+            (covariance - exact_covariance).norm() < 0.03,
+            "{covariance} vs {exact_covariance}"
+        );
+        assert!(
+            (evidence - exact_evidence).abs() < 0.03,
+            "{evidence} vs {exact_evidence}"
+        );
     }
 
     #[test]
