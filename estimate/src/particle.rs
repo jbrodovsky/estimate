@@ -725,21 +725,9 @@ where
             }
             particle.log_weight += log_likelihood;
         }
-        // The prior weights are normalized, so the normalizer is Σᵢ wᵢ p(z | xᵢ).
-        let log_likelihood = normalize(weighted.as_mut())?;
-        let effective_sample_size = effective_sample_size(weighted.as_ref());
-        let count = count_as_scalar::<T>(weighted.as_ref().len())?;
-        let resampled = resampling_is_due(&effective_sample_size, &self.resample_threshold, &count)?;
-        if resampled {
-            weighted = resample(&weighted, self.resampling, &mut self.rng)?;
-        }
-        self.particles = weighted;
-        Ok(ParticleReport {
-            log_likelihood,
-            effective_fraction: effective_sample_size.clone() / count,
-            effective_sample_size,
-            resampled,
-        })
+        let (settled, report) = settle_weights(weighted, self.resampling, &self.resample_threshold, &mut self.rng)?;
+        self.particles = settled;
+        Ok(report)
     }
 }
 
@@ -970,6 +958,43 @@ fn largest_log_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> Result<T
     }
     // Not finite: every log weight is −∞.
     largest.filter(T::is_finite).ok_or(FilterError::Degenerate)
+}
+
+/// Ends an update: normalizes the updated weights and resamples if it is due.
+///
+/// The prior weights were normalized, so the normalizer is the measurement's likelihood,
+/// $\sum_i w^i \, p(z \mid x^i)$.
+///
+/// # Errors
+///
+/// [`FilterError::Degenerate`] if no weight is left, and [`FilterError::InvalidArgument`] for a NaN
+/// threshold.
+pub(crate) fn settle_weights<T, X, S, R>(
+    mut weighted: S,
+    resampling: Resampling,
+    threshold: &T,
+    rng: &mut R,
+) -> Result<(S, ParticleReport<T>), FilterError>
+where
+    T: RealField,
+    X: Clone,
+    S: AsRef<[Particle<X, T>]> + AsMut<[Particle<X, T>]> + Clone,
+    R: Rng,
+{
+    let log_likelihood = normalize(weighted.as_mut())?;
+    let effective_sample_size = effective_sample_size(weighted.as_ref());
+    let count = count_as_scalar::<T>(weighted.as_ref().len())?;
+    let resampled = resampling_is_due(&effective_sample_size, threshold, &count)?;
+    if resampled {
+        weighted = resample(&weighted, resampling, rng)?;
+    }
+    let report = ParticleReport {
+        log_likelihood,
+        effective_fraction: effective_sample_size.clone() / count,
+        effective_sample_size,
+        resampled,
+    };
+    Ok((weighted, report))
 }
 
 /// Normalizes log weights in place with log-sum-exp and returns $\log \sum_i w^i$.

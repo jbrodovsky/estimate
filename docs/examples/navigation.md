@@ -19,7 +19,8 @@ Issues: [#24](https://github.com/jbrodovsky/estimate/issues/24) (EKF),
 [#28](https://github.com/jbrodovsky/estimate/issues/28) (UKF, particle filter),
 [#29](https://github.com/jbrodovsky/estimate/issues/29) (histogram),
 [#30](https://github.com/jbrodovsky/estimate/issues/30) (delayed GNSS),
-[#39](https://github.com/jbrodovsky/estimate/issues/39) (RBPF)
+[#39](https://github.com/jbrodovsky/estimate/issues/39) (RBPF),
+[#149](https://github.com/jbrodovsky/estimate/issues/149) (shared covariance)
 
 ## State
 
@@ -262,6 +263,7 @@ The landmark, particle-filter and grid examples list their own values below. The
 | Grid localization | Histogram | `TransitionDensity`, `Likelihood` | v0.2 |
 | Delayed GNSS | Rollback, delayed horizon over the EKF | as the EKF | v0.2 |
 | Map matching + biases | RBPF | mixed conditionally linear model | v0.3 |
+| Anomaly map | RBPF with one covariance | `SharedLinearProcess`, `SharedLinearMeasurement` | next |
 
 ## Building blocks
 
@@ -1298,6 +1300,70 @@ the example contains no filter logic. The measurement side is narrower:
   The larger $Q^l$ in the table fixes it here. With 200 particles and eight beams the smaller
   drift gave a NEES of 2.15, but the example then took 27 s in an unoptimized CI build.
 
+## Navigation on an anomaly map (shared covariance)
+
+`estimate-examples/examples/navigation_anomaly.rs` leaves the ground vehicle for an aircraft whose
+inertial navigation system drifts. It finds its position from a magnetometer and a map of the magnetic
+anomaly, in the way of Canciani and Raquet (2017). The filter estimates the errors of the inertial
+solution:
+
+$$
+\begin{aligned}
+\delta p_{k+1} &= \delta p_k + \Delta t\, \delta v_k + \tfrac{1}{2} \Delta t^2\, \delta a_k + w^n_k \\
+z_k &= m(\bar p_k + \delta p_k) + V_k + c + e_k
+\end{aligned}
+$$
+
+The position error $x^n = \delta p$ goes through the map $m$, so it is sampled. The rest,
+$x^l = (\delta v, \delta a, V, c)$, is linear: $\delta v$ integrates $\delta a$, which decays as a
+Gauss-Markov process, and the magnetometer's bias has a part $V$ that varies and a part $c$ that does not.
+
+```sh
+cargo run --release -p estimate-examples --example navigation_anomaly
+```
+
+No matrix here depends on the particle, only $m(\bar p + \delta p)$ does. The biased odometry of the
+[RBPF above](#map-matching-with-odometry-biases-rbpf) is different: its coupling turns with each
+particle's heading. So here all particles can share one covariance, and the model says so by
+implementing `SharedLinearProcess`:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_anomaly.rs:process"
+```
+
+```rust
+--8<-- "estimate-examples/examples/navigation_anomaly.rs:measurement"
+```
+
+The example runs the filter beside the one with a Kalman filter in each particle, on the same readings
+and random numbers:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_anomaly.rs:updates"
+```
+
+With the defaults and `--release`:
+
+```text
+filter          RMSE      NEES (95% bounds, % steps in)      NIS (95% bounds, % steps in)       µs/step
+shared           7.8804   6.336 [4.579, 7.611]  98.0%       -                                  266.51
+per particle     7.8804   6.336 [4.579, 7.611]  98.0%       -                                  2198.70
+  2000 particles each; position RMSE 45.2 m, from 200 m per axis at the start
+  largest difference between the filters: 4.5e-13
+  a covariance per particle takes 8.2 times as long
+```
+
+**The two filters are the same filter.** No particle's state differs by more than rounding, so their
+errors and NEES are equal. The NEES is over the 6 linear states.
+
+**One covariance is much cheaper,** and more so with more linear states: see
+[the table](../filters/rbpf.md#one-covariance-for-all-particles).
+
+**The number of particles matters more than it may seem.** With 1000 particles and a position walk of
+1 m/√s, both filters were overconfident, with a mean NEES of about 8 over six seeds. With 16 000 it was
+about 6. As above, resampling leaves few distinct paths, and one covariance does not change that. The
+time it saves can pay for more particles.
+
 ## Delayed GNSS: rollback and the delayed horizon
 
 `estimate-examples/examples/navigation_delayed.rs` drives the v0.1 weave with the v0.1 sensors,
@@ -1497,6 +1563,8 @@ and the PX4-style trade costs almost nothing. At 3 s the dead reckoning costs 9%
   Monte Carlo localization, augmented MCL.)
 - T. Schön, F. Gustafsson, P.-J. Nordlund. "Marginalized particle filters for mixed
   linear/nonlinear state-space models." *IEEE Trans. Signal Processing* 53(7), 2005.
+- A. J. Canciani, J. F. Raquet. "Airborne magnetic anomaly navigation." *IEEE Trans. Aerospace and
+  Electronic Systems* 53(1), 2017.
 - C. Hertzberg, R. Wagner, U. Frese, L. Schröder. "Integrating generic sensor fusion algorithms
   with sound state representations through encapsulation of manifolds." *Information Fusion*
   14(1), 2013.

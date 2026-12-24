@@ -430,6 +430,23 @@ This page records the decisions that shape the code.
       firmware; a provided method on `Models`, which cannot name the wrapper's `Time`; separate methods
       bounded by `SplitInput`, which would double the ones of (34); and an explicit `split(time)`, which
       costs a second replay and leaves the split behind if the update then fails.
+36. **One covariance for all particles (#149):** `rao_blackwell::SharedCovarianceParticleFilter<T, N, L, C, S, R>`
+    holds particles of `Conditional { nonlinear, linear: mean }` and one `C: Covariance<T, L>`. The gain and
+    $P^l$ are computed once per step, which takes a particle's work from $O(n_l^3)$ to $O(n_l^2)$.
+    - **The types say that the matrices are shared.** `SharedLinearProcess::shared_step` and
+      `SharedLinearMeasurement::shared_observation` give $A^n, Q^n, A^l, Q^l$ and $C, R$ without being given
+      the particle; $b$, $f^l$ and $h$ still get it. So a model whose matrices depend on it does not compile.
+      Rejected: comparing the matrices at run time in the present filter, which still builds them for every
+      particle and fails only once the filter runs, and a flag on the present traits, which gives a wrong
+      estimate when it is wrong.
+    - **`PerParticle(&model)`** makes such a model a `ConditionallyLinearProcess` or
+      `ConditionallyLinearMeasurement`. Rejected: a blanket `impl`. It would refuse a generic model in a user's
+      crate, `impl<T> ConditionallyLinearProcess<..> for Model<T>`, as a possible conflict.
+    - **It holds a `Covariance`, not a `Filter`,** because a filter ties its covariance to one mean. The
+      singular increments of (28) are handled by the same functions, and both filters draw the same random
+      numbers in the same order, so a test can compare them particle by particle.
+    - **One difference:** a particle ruled out as impossibly distant keeps its mean, but not its covariance,
+      which goes on with the others'. Its weight is zero, so no estimate shows it.
 
 ## Constraints
 

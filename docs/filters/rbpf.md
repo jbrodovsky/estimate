@@ -65,6 +65,38 @@ noises. Memory is $N (n_n + n_l + n_l^2)$ numbers.
   `linear_mixture()` for the moments of $x^l$ over all particles with a weight above zero;
   `highest_weight()`.
 
+## One covariance for all particles
+
+The Kalman recursion for $P^l$ uses the matrices and never the mean or the measurement. So where
+$A^n$, $Q^n$, $A^l$, $Q^l$, $C$ and $R$ are the same for every particle, all the $P^{l,i}$ are equal, and
+`SharedCovarianceParticleFilter` computes it once. Each particle keeps only its mean:
+
+$$
+\hat x^{l,i} \leftarrow \hat x^{l,i} + K \left( z \boxminus h(x^{n,i}) - C \hat x^{l,i} \right), \qquad
+P^l \leftarrow P^l - K S K^\top \ \text{once.}
+$$
+
+The estimate is the same, within rounding. A step with 1000 particles, two sampled states and a scalar
+measurement took, on a desktop:
+
+| $n_l$ | One covariance | A covariance per particle | Ratio |
+|---|---|---|---|
+| 2 | 65 µs | 294 µs | 4.5 |
+| 6 | 84 µs | 984 µs | 12 |
+| 13 | 115 µs | 3820 µs | 33 |
+
+- **When it fits:** navigation with a map, where only $h(x^n)$ depends on the position. It does not fit
+  where the coupling turns with a sampled heading, or where a sampled mode changes the noise.
+- **Models:** `SharedLinearProcess` and `SharedLinearMeasurement`. The methods that return the matrices
+  are not given the particle, so a model whose matrices depend on it does not compile.
+- **Both filters on one model:** wrap it as `PerParticle(&model)` for `RaoBlackwellizedParticleFilter`.
+- **Start:** `SharedCovarianceParticleFilter::new(particles, covariance, rng)`. The means may differ.
+- **Readout:** as above, and `covariance()` for $P^l$. Memory is $N (n_n + n_l) + n_l^2$ numbers.
+
+**Worked example:** [navigation on an anomaly map](../examples/navigation.md#navigation-on-an-anomaly-map-shared-covariance).
+
+## Using it
+
 Add a random number generator to your dependencies, such as `rand_pcg = "0.10"`. Any generator that
 implements the `Rng` trait of `rand_core` 0.10 works.
 
