@@ -15,7 +15,8 @@ minor version bump (0.x) may contain breaking changes.
   `RaoBlackwellizedParticleFilter`, within rounding, in a fraction of the time: a twelfth with 6 linear
   states and a thirty-third with 13, in a benchmark with 1000 particles. Its models are a
   `SharedLinearProcess` and a `SharedLinearMeasurement`, which cannot express a matrix that depends on the
-  particle. `PerParticle` runs the same models in `RaoBlackwellizedParticleFilter`.
+  particle. `SharedStep::uncoupled` is the step of a model without coupling, such as a discrete mode.
+  `PerParticle` runs the same models in `RaoBlackwellizedParticleFilter`.
 - Worked example `navigation_anomaly`: navigation on an anomaly map, and the benchmark of the two filters.
 
 ## [0.5.0] - 2026-12-23

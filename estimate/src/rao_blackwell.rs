@@ -127,8 +127,8 @@ use crate::filter::{Estimate, Filter, Predict, Update, UpdateReport};
 use crate::gaussian::Gaussian;
 use crate::manifold::{Manifold, MeanOptions, weighted_mean};
 use crate::model::{
-    GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel,
-    check_finite, semidefinite_cholesky, standard_normal,
+    GaussianMeasurement, LinearMeasurement, LinearProcess, MeasurementModel, ProcessModel, check_finite,
+    semidefinite_cholesky, standard_normal,
 };
 use crate::particle::{
     Particle, ParticleReport, Resampling, count_as_scalar, effective_sample_size, highest_weight,
@@ -573,6 +573,41 @@ where
     pub transition: OMatrix<T, L, L>,
     /// $Q^l$, $n_l \times n_l$, symmetric positive semi-definite.
     pub linear_noise: OMatrix<T, L, L>,
+}
+
+impl<T: RealField, L: DimName> SharedStep<T, nalgebra::U0, L>
+where
+    DefaultAllocator: Allocator<nalgebra::U0, L> + Allocator<nalgebra::U0, nalgebra::U0> + Allocator<L, L>,
+{
+    /// A step whose nonlinear part does not depend on $x^l$: $x^n_{k+1} = b$.
+    ///
+    /// # Arguments
+    ///
+    /// * `transition` - $A^l$.
+    /// * `linear_noise` - $Q^l$, symmetric positive semi-definite.
+    ///
+    /// # Returns
+    ///
+    /// The step, with a zero-dimensional coupling.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::nalgebra::Matrix1;
+    /// use estimate::rao_blackwell::SharedStep;
+    ///
+    /// let step = SharedStep::uncoupled(Matrix1::new(0.9), Matrix1::new(0.01));
+    /// assert_eq!(step.transition.x, 0.9);
+    /// assert!(step.coupling.is_empty());
+    /// ```
+    pub fn uncoupled(transition: OMatrix<T, L, L>, linear_noise: OMatrix<T, L, L>) -> Self {
+        Self {
+            coupling: OMatrix::<T, nalgebra::U0, L>::zeros(),
+            nonlinear_noise: OMatrix::<T, nalgebra::U0, nalgebra::U0>::zeros(),
+            transition,
+            linear_noise,
+        }
+    }
 }
 
 /// The matrices of one measurement, the same for every particle.
@@ -2196,7 +2231,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::Degenerate`] if the caller's storage has become empty.
+    /// [`FilterError::Degenerate`] if there are no particles (not possible after [`new`](Self::new)).
     ///
     /// # Examples
     ///
@@ -2330,11 +2365,7 @@ where
     /// Once: Kⁿ and Pˡ. Per particle: δⁱ ~ N(Aⁿ x̂ˡⁱ, Sⁿ), xⁿⁱ ← bⁱ ⊕ δⁱ, x̂ˡⁱ ← Aˡ (x̂ˡⁱ | δⁱ) + fˡⁱ.
     fn predict(&mut self, model: &P, input: &P::Input) -> Result<(), FilterError> {
         let step = model.shared_step(input)?;
-        let dynamics = LinearProcess::new(
-            step.transition,
-            OMatrix::<T, L, L>::identity(),
-            step.linear_noise.clone(),
-        )?;
+        check_finite(step.transition.iter().chain(step.linear_noise.iter()))?;
         let mut covariance = self.belief.covariance.clone();
         let increments = if P::Coupling::DIM == 0 {
             None
@@ -2345,6 +2376,7 @@ where
                 &step.nonlinear_noise,
             )?)
         };
+        covariance.propagate(&step.transition, &step.linear_noise)?;
         let mut moved = self.belief.particles.clone();
         for particle in moved.as_mut() {
             let state = &mut particle.state;
@@ -2354,11 +2386,10 @@ where
                 Some(increments) => model.couple(&base, &increments.draw(&mut state.linear, &mut self.rng)?),
             };
             let offset = model.linear_offset(&state.nonlinear, &next, input)?;
-            state.linear = dynamics.transition(&state.linear, &offset);
+            state.linear = &step.transition * &state.linear + offset;
             check_finite(state.linear.iter())?;
             state.nonlinear = next;
         }
-        covariance.propagate(dynamics.transition_matrix(), &step.linear_noise)?;
         self.belief = SharedBelief {
             particles: moved,
             covariance,
@@ -2459,6 +2490,7 @@ where
         covariance.update(&gain, measurement.observation_matrix(), &measurement_noise)?;
         // D δ − D Aⁿ x̂ˡ = D L ξ
         let correction = gain.kalman_gain() * informative * &root;
+        check_finite(correction.iter())?;
         Ok(Self {
             coupling,
             root,
@@ -3773,12 +3805,7 @@ mod tests {
         type Coupling = U0;
         fn shared_step(&self, input: &f64) -> Result<SharedStep<f64, U0, U2>, FilterError> {
             let step = OneMode.linear_step(&0, &0, input)?;
-            Ok(SharedStep {
-                coupling: nalgebra::OMatrix::<f64, U0, U2>::zeros(),
-                nonlinear_noise: nalgebra::OMatrix::<f64, U0, U0>::zeros(),
-                transition: step.transition,
-                linear_noise: step.noise,
-            })
+            Ok(SharedStep::uncoupled(step.transition, step.noise))
         }
         fn nonlinear_base<R: Rng + ?Sized>(&self, mode: &usize, _: &f64, _: &mut R) -> Result<usize, FilterError> {
             // Mode 1 always fails.
@@ -4151,6 +4178,8 @@ mod tests {
         ] {
             assert_eq!(filter.predict(&model, &()), Err(FilterError::NonFinite));
         }
+        // Bad matrices are refused before any particle draws a random number.
+        assert_eq!(filter.rng, Pcg64Mcg::new(1));
         for model in [
             bad(|model| model.matrix = f64::NAN),
             bad(|model| model.measurement_noise = f64::INFINITY),
