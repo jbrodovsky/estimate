@@ -55,9 +55,9 @@ A consistent filter's errors are as large as its covariance says. The `consisten
 measures that with two statistics:
 
 - **NIS**, $y^\top S^{-1} y$: from every Gaussian update's report. It needs no truth, so it works on
-  real data. It is $\chi^2_m$-distributed, where $m$ is the measurement's dimension.
+  real data. Its reference is $\chi^2_m$, where $m$ is the measurement's dimension.
 - **NEES**, $e^\top P^{-1} e$ with $e = x \boxminus \hat x$: `nees(&estimate, &covariance, &truth)`,
-  for simulations. It is $\chi^2_n$-distributed, where $n$ is the state's dimension.
+  for simulations. Its reference is $\chi^2_n$, where $n$ is the state's dimension.
   `projected_nees` takes a matrix that picks out part of the state, and has as many degrees of
   freedom as that matrix has rows.
 
@@ -67,13 +67,43 @@ Average many samples and compare the average with its bounds:
 --8<-- "estimate/tests/filters_guide.rs:consistency"
 ```
 
-An average above the bounds means the filter is overconfident: its noise or its covariance is too
-small. One below them means that it is underconfident.
+An average above the bounds suggests that the filter is overconfident: its noise or its covariance is
+too small. One below them suggests that it is underconfident. How strongly depends on the filter.
 
-The bounds assume independent samples. That holds for the NIS over the steps of a run, and for the
-NEES at one step over many runs. It does **not** hold for the NEES averaged over the steps of one run:
-the error at one step carries over to the next, so even a consistent filter falls outside the bounds
-more often than they say.
+### When the bounds are exact
+
+The bounds have exactly the probability you ask for when **all** of this holds:
+
+- the process and the measurement are linear,
+- the true initial state is Gaussian, with the mean and covariance that the filter starts from,
+- the noise is Gaussian, white, and independent between process, sensors and the initial state,
+- the model's matrices and its noise covariances are the true ones,
+- every measurement is fused, without a gate, and no NIS is left out for its value,
+- the samples you average are independent.
+
+The right mean and covariance are not enough for the initial state. If it is −1 or +1 with equal chances,
+its mean is 0 and its variance 1, but the first NEES of a filter that starts there is always 1.
+
+Under the first five, a Kalman filter's NIS is $\chi^2_m$ and its NEES is $\chi^2_n$. The NIS values over
+the steps of a run are then independent, and so are the NEES values at one step over many runs. The NEES
+values over the steps of **one** run are not: the error at one step carries over to the next, so even this
+filter's average falls outside the bounds more often than they say.
+
+### When they are a diagnostic
+
+Anywhere else the bounds are a yardstick, and their probability is not a confidence level:
+
+| Case | What changes |
+| --- | --- |
+| EKF, UKF, EnKF, or any nonlinear model or state on a manifold | the errors are not exactly Gaussian and the covariance is an approximation. With mild nonlinearity and small errors the bounds are close; with a poor prior or a strong curvature they are not |
+| a wrong model or wrong noise | neither the size of the statistics nor their independence is as assumed. That is what the check is there to find, but the average can also land inside by chance, when two mistakes cancel |
+| correlated measurements: coloured noise, a constant bias, smoothed or repeated readings | the NIS values are correlated, so their average spreads wider than the bounds, or sits off the expected value |
+| a gate | the readings that pass it have a NIS cut off at the threshold, so their average is too low. Count the rejected ones too. Even then the statistics are those of a filter that the gate has changed: see [Outliers](#outliers) |
+
+So look at more than one number. An average inside its bounds does not prove a filter consistent, and one
+just outside does not prove a nonlinear filter broken. In a simulation, compare filters on the same runs,
+and see whether the average is far from $m$ or $n$, not only which side of a bound it is on. On real data,
+plot the innovations too: a trend or a pattern in them is a modelling error that the average can hide.
 
 ## Outliers
 
@@ -84,8 +114,19 @@ between the sensor and the filter, one per sensor:
 --8<-- "estimate/tests/filters_guide.rs:gate"
 ```
 
-The gate compares the NIS with the $\chi^2$ quantile for the measurement's dimension. It never looks
-at the state, so it works with any filter that reports a NIS (KF, EKF, UKF, EnKF) and any manifold.
+The gate compares the NIS with the $\chi^2$ quantile for the measurement's dimension. The probability you
+choose is that of one test: a good reading passes with exactly that chance if the prediction it is compared
+with is Gaussian with the covariance the filter reports. A filter without a gate, [under the conditions
+above](#when-the-bounds-are-exact), has such predictions at every step.
+
+The share that passes over a run of the gated filter is another number, because each rejection changes the
+predictions after it, and it can move either way. A good reading is rejected when the prediction is off, and
+without that reading it stays off, so the next one is more likely to fail too. Inflation makes the filter less
+sure, which lowers the NIS of the next readings, so more of them pass. Count the rejections on data you
+trust.
+
+The gate never looks at the state, so it works with any filter that reports a NIS (KF, EKF, UKF, EnKF) and
+any manifold.
 You choose the probability: a higher one loses fewer good readings and lets larger outliers in.
 
 **Choose a recovery.** A gate cannot tell a bad reading from a bad filter. A filter that is wrong and
@@ -133,9 +174,11 @@ Here, the level of a tank that has sprung a leak the model does not know about:
 ```
 
 Until its window is full a monitor is `Undecided`, which is not the same as healthy. The probability is
-the chance that a consistent filter passes one look at a full window. A monitor read after every update
-looks many times, so expect an occasional false alarm, and slightly more behind a tight gate. The
-checks count updates, not seconds: noticing that a sensor has gone silent takes your own clock.
+the chance that a consistent filter passes one look at a full window, exactly so only [for a linear
+Gaussian filter with the right model](#when-the-bounds-are-exact). For any other, set the probability from
+runs that you know to be good. A monitor read after every update
+looks many times, so expect an occasional false alarm. A tight gate changes how often, by
+changing the predictions. The checks count updates, not seconds: noticing that a sensor has gone silent takes your own clock.
 
 An overconfident filter can pass `UncertaintyLimits` and be far off, so use both checks. Around
 `Rollback` or `DelayedHorizon`, give the monitors the [reports](../filters/fusion.md#reports) that the

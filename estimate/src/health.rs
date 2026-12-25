@@ -57,7 +57,8 @@
 //! let thermometer = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.01))?; // (0.1 °C)²
 //! let mut filter = Kf::new(Vector1::new(-18.0), Dense::new(Matrix1::new(0.01))?)?;
 //!
-//! // Judge the last 8 readings; a consistent filter is inside the bounds 99% of the time.
+//! // Judge the last 8 readings; this linear filter, if its model were right, would be inside the
+//! // bounds 99% of the time.
 //! let mut monitor = NisMonitor::<f64, U1, 8>::new(0.99)?;
 //! for reading in [-17.1, -18.9, -18.2, -16.8, -19.3, -17.5, -18.8, -17.2] {
 //!     assert_eq!(monitor.consistency(), Consistency::Undecided); // the window is not full yet
@@ -123,7 +124,8 @@ pub enum Consistency {
 /// ```
 ///
 /// `T` is the scalar, `M` the tangent dimension of the measurement and `W` the window. The bounds
-/// are exact for a linear Gaussian filter and computed once. The memory is `W` scalars and the cost
+/// are exact for a linear Gaussian filter with the right model, a
+/// [diagnostic](crate::consistency#when-the-bounds-hold) for any other, and computed once. The memory is `W` scalars and the cost
 /// per update is one pass over them, with no allocation.
 ///
 /// A longer window finds smaller faults and takes longer to find any. The false alarm rate $1 - p$

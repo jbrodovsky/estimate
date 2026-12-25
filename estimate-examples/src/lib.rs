@@ -32,8 +32,9 @@
 //! \end{aligned}
 //! ```
 //!
-//! For a consistent filter, the NEES averaged over $N$ runs at step $k$ is $\chi^2_{Nn} / N$
-//! distributed (and the NIS $\chi^2_{Nm} / N$). [`MonteCarlo`] checks each step against the
+//! For a linear Gaussian filter with the right model, the NEES averaged over $N$ runs at step $k$ is
+//! $\chi^2_{Nn} / N$ distributed (and the NIS $\chi^2_{Nm} / N$); for a nonlinear one, approximately.
+//! [`MonteCarlo`] checks each step against the
 //! two-sided 95% bounds and reports the fraction of steps inside them, which should be close to
 //! 95%.
 //!

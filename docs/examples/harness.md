@@ -24,10 +24,12 @@ e_k = x_k \boxminus \hat x_k, \qquad
 \text{NIS}_k = y_k^\top S_k^{-1} y_k
 $$
 
-For a consistent filter, NEES averaged over $N$ runs at step $k$ is distributed as
-$\chi^2_{Nn} / N$, where $n$ is the state dimension (NIS: $\chi^2_{Nm} / N$). The harness checks each
-step against the two-sided 95% bounds. About 95% of steps should land inside; far fewer means
-the filter is overconfident (NEES too high) or underconfident (too low).
+For a linear Gaussian filter with the right model, NEES averaged over $N$ runs at step $k$ is
+distributed as $\chi^2_{Nn} / N$, where $n$ is the state dimension (NIS: $\chi^2_{Nm} / N$). For a
+nonlinear one this is [an approximation](../concepts/filters.md#when-they-are-a-diagnostic). The harness
+checks each step against the two-sided 95% bounds. About 95% of steps should land inside; far fewer
+means the filter is overconfident (NEES too high) or underconfident (too low). That is why the examples
+ask for 80% and not 95%.
 
 The same seed gives bit-identical output, so every number and figure on these pages can be
 reproduced exactly.

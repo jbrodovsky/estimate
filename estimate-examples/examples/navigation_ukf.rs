@@ -621,7 +621,7 @@ fn figures(scores: &Scores, landmarks: &[Landmark], runs: u32) -> Result<Vec<Pat
 /// metres off, leaves it overconfident, which is the comparison the example shows. As in the v0.1
 /// example, the estimation error is correlated over the filter's time constant, so
 /// the NEES check is on its mean over every run and step, against the bounds for a single step,
-/// and the nearest landmark's NIS, which is white, must lie inside its bounds on most steps.
+/// and the nearest landmark's NIS, which is close to white, must lie inside its bounds on most steps.
 fn check(metrics: &Metrics) -> Result<(), Box<dyn Error>> {
     let nees = metrics.estimate.summary("").nees;
     let (lower, upper) = nees.bounds;

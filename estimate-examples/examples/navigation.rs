@@ -678,7 +678,7 @@ fn figures(run_zero: &[Epoch], manifold: &Metrics, runs: u32) -> Result<Vec<Path
 /// Fails if the manifold EKF is inconsistent or its compass innovation jumped across ±π, or if
 /// the naive EKF never met the wrap-around.
 ///
-/// The NIS is white, so each sensor's run-averaged NIS must lie inside its 95% bounds on most
+/// The NIS is close to white, so each sensor's run-averaged NIS must lie inside its 95% bounds on most
 /// steps. The estimation error is not: it is correlated over the filter's time constant of several
 /// seconds, so on a short horizon the run-averaged NEES wanders in and out of its bounds together
 /// for many steps at a time, and the fraction of steps inside is noisy. The NEES check is instead
