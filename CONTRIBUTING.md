@@ -5,8 +5,7 @@ look like, and what a pull request needs before it can merge.
 
 Before starting on anything large, read the [README](README.md), especially the thesis, the
 [scope and non-goals](README.md#scope-and-non-goals), and the design principles. Some work is
-outside v1 scope on purpose, such as smoothers, factor graphs, parameter learning and
-domain-specific models. If you want to propose something like that, or change a public trait,
+outside v1 scope on purpose, such as factor graphs, parameter learning and domain-specific models. If you want to propose something like that, or change a public trait,
 open an issue first so we can agree on the shape before you write the code.
 
 ## Ways to contribute

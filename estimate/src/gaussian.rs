@@ -6,7 +6,9 @@
 //!   manifold; scaled by [`UnscentedParameters`]
 //! - [`InformationFilter`] — the information filter (and extended information filter), with
 //!   [`Information`] beliefs that can start from nothing and summable [`InformationContribution`]s
-//! - [`Gaussian`] — the belief: a mean $x \in \mathcal{M}$ and a covariance in its tangent space
+//! - [`Gaussian`] — the belief: a mean $x \in \mathcal{M}$ and a covariance in its tangent space, with
+//!   [`intersect`](Gaussian::intersect) to fuse one from another filter and [`smooth`](Gaussian::smooth) to
+//!   look back on a recording
 //! - [`GaussianReport`] — what a Gaussian update reports: innovation, its covariance, NIS and
 //!   $\log p(z_k \mid z_{1:k-1})$
 //!
@@ -2801,7 +2803,7 @@ where
 /// $G$ is [`Manifold::reset_jacobian`] when the state knows it, else central differences. Callers
 /// pass a temporary covariance and commit it only on `Ok`, so an error leaves their belief as it
 /// was.
-fn reset_covariance<T, X, C>(prior: &X, posterior: &X, covariance: &mut C) -> Result<(), FilterError>
+pub(crate) fn reset_covariance<T, X, C>(prior: &X, posterior: &X, covariance: &mut C) -> Result<(), FilterError>
 where
     T: RealField,
     X: Manifold<Scalar = T>,
@@ -2825,7 +2827,7 @@ where
 ///
 /// $J$ is the inverse of the reset Jacobian at $c = x_b \boxminus x_a$ when the state knows that, else it
 /// comes from central differences.
-fn transport_covariance<T, X, C>(
+pub(crate) fn transport_covariance<T, X, C>(
     own: &Gaussian<X, C>,
     other: &Gaussian<X, C>,
     offset: &Tangent<X>,

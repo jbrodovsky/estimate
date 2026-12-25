@@ -477,6 +477,28 @@ This page records the decisions that shape the code.
       without a break. The other structs with public fields are the terms of an equation, which the user's model
       fills in (`LinearStep`, `Particle`, ...): these stay open on purpose, and a new term would be a break anyway.
 
+39. **Smoothing (#151):** `Gaussian::smooth(&model, &input, &next)` is one backward step of a
+    Rauch–Tung–Striebel smoother. The loop over the recording is the caller's.
+    - **On the belief, in this crate.** The step needs the belief before a prediction, that prediction's model
+      and input, and the later belief: nothing that a filter would have to store. So the filter traits and types
+      are unchanged, and code that never calls it doesn't contain it. Rejected: a crate of its own, which would
+      hold one function and need this crate's tangent-space transport made public.
+    - **No trait yet.** There is one implementation. A particle or grid smoother needs a transition density and
+      whole sets of samples, so a trait drawn from this one would not fit it.
+    - **No container.** The core doesn't allocate, and how much to keep depends on whether it is a whole flight on a
+      desktop (`Vec`) or a fixed lag on a vehicle (an array). Either is a short loop.
+    - **The prediction is computed again** rather than kept, so the caller stores one belief per step and not two
+      beliefs and $F$.
+    - **Numerically:** the covariance is the Joseph form, a sum of positive terms, instead of the usual
+      $P + G (P^s - P^-) G^\top$. $(P^-)^{-1}$ is the pseudo-inverse of (32), so a component that is known exactly
+      is no error.
+    - **Not for the UKF's beliefs.** The step takes the difference between the later belief and the prediction for
+      what later measurements taught. The UKF predicts with sigma points, so the prediction computed here, with
+      $F$, is not the one it made. For $f(x) = x + x^2$ from $\mathcal{N}(0, 1)$, the UKF predicts
+      $\mathcal{N}(1, 3)$ and an EKF $\mathcal{N}(0, 1)$, and that difference alone would move the belief. An
+      unscented backward step needs the UKF's parameters, and is left out until someone needs it. `Gaussian` is
+      the belief of both filters, so only the docs can say this.
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,

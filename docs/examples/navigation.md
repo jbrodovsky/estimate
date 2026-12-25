@@ -20,7 +20,8 @@ Issues: [#24](https://github.com/jbrodovsky/estimate/issues/24) (EKF),
 [#29](https://github.com/jbrodovsky/estimate/issues/29) (histogram),
 [#30](https://github.com/jbrodovsky/estimate/issues/30) (delayed GNSS),
 [#39](https://github.com/jbrodovsky/estimate/issues/39) (RBPF),
-[#149](https://github.com/jbrodovsky/estimate/issues/149) (shared covariance)
+[#149](https://github.com/jbrodovsky/estimate/issues/149) (shared covariance),
+[#151](https://github.com/jbrodovsky/estimate/issues/151) (smoother)
 
 ## State
 
@@ -262,6 +263,7 @@ The landmark, particle-filter and grid examples list their own values below. The
 | Global localization | Particle filter | `SampleProcess`, `Likelihood` | v0.2 |
 | Grid localization | Histogram | `TransitionDensity`, `Likelihood` | v0.2 |
 | Delayed GNSS | Rollback, delayed horizon over the EKF | as the EKF | v0.2 |
+| Gap in GNSS, looked back on | EKF and smoother | as the EKF | next |
 | Map matching + biases | RBPF | mixed conditionally linear model | v0.3 |
 | Anomaly map | RBPF with one covariance | `SharedLinearProcess`, `SharedLinearMeasurement` | next |
 
@@ -1558,6 +1560,30 @@ So the delayed horizon is good enough while that drift is small beside the filte
 here 0.37 m. At 300 ms it is within 0.3% of rollback with half the memory and an even step cost,
 and the PX4-style trade costs almost nothing. At 3 s the dead reckoning costs 9%. Rollback costs
 2.4 times the memory there, and a fix that arrives late replays up to 360 steps in one tick.
+
+## Looking back on a gap in GNSS
+
+`estimate-examples/examples/navigation_smoothed.rs` drives the same weave for 90 s with poorer odometry (0.2 m/s
+and 0.02 rad/s, ten readings a second), a GNSS fix of 1 m and a compass reading every second. GNSS is missing from
+30 to 60 s. After each drive the [smoother](../filters/kalman.md#looking-back-the-smoother) runs back over the
+EKF's beliefs:
+
+```sh
+cargo run --release -p estimate-examples --example navigation_smoothed -- --figure
+```
+
+With the defaults (seed 151, 100 runs):
+
+| | largest position RMSE after the start | mean NEES (3 if consistent) |
+|---|---|---|
+| EKF | 1.71 m | 3.02 |
+| smoother | 0.92 m | 3.06 |
+
+![Position RMSE over the runs, with the gap in GNSS shaded](figures/navigation_smoothed_error.svg)
+
+The EKF's error grows until GNSS is back. The smoother knows the fixes on both sides of the gap, so its error is
+largest near the middle, and there about half of the EKF's worst. At the end of the drive the two are the same
+belief: nothing has been learned after it.
 
 ## References
 

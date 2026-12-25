@@ -90,6 +90,7 @@ pub mod manifold;
 pub mod model;
 pub mod particle;
 pub mod rao_blackwell;
+mod smoothing;
 #[cfg(test)]
 pub mod test_models;
 
