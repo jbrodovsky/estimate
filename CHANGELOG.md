@@ -40,7 +40,7 @@ minor version bump (0.x) may contain breaking changes.
   `EnsembleKalmanFilter::with_inflation` and `DelayedHorizon::with_correction_gain` returned `NonFinite` or
   `NotPositiveDefinite`.
 - **Breaking:** `fusion::StepReport` is `#[non_exhaustive]` (#152). Reading its fields is unchanged; a pattern on
-  it needs a `..`.
+  it needs a `..`. Instead of a struct literal, start from `StepReport::default()` and assign the fields you need.
 - `ParticleFilter` implements `PartialEq` and `Eq`, as the other filters do.
 - CONTRIBUTING.md says what a release may change.
 

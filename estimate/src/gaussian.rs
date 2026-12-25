@@ -2858,9 +2858,13 @@ const WEIGHT_HALVINGS: usize = 16;
 /// \det P = \frac{\det P_a \det P_b}{\det M(\omega)}, \qquad M(\omega) = \omega P_b + (1 - \omega) P_a
 /// ```
 ///
-/// $\ln \det M$ is concave, so its slope changes sign once: bisection finds where. At an end of the
-/// interval the weight is exactly 0 or 1, and for equal covariances, where every weight is the best one,
-/// it is $1/2$, which does not depend on the order.
+/// $\ln \det M$ is concave, so its slope changes sign once: bisection finds where. If it does not change
+/// sign inside the interval, the weight is exactly 0 or 1. For equal covariances, where every weight is the
+/// best one, it is $1/2$, which does not depend on the order.
+///
+/// The slope is $n - \operatorname{tr}(P_b^{-1} P_a)$ at $\omega = 1$, and
+/// $\operatorname{tr}(P_a^{-1} P_b) - n$ at $\omega = 0$. A trace too large for `T` has the same sign as
+/// one that fits, so covariances of any two sizes have an answer.
 fn intersection_weight<T: RealField, N: DimName>(
     first: &OMatrix<T, N, N>,
     second: &OMatrix<T, N, N>,
@@ -2868,17 +2872,23 @@ fn intersection_weight<T: RealField, N: DimName>(
 where
     DefaultAllocator: Allocator<N, N>,
 {
+    let first_root = Cholesky::new(first.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+    let second_root = Cholesky::new(second.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+    let dimension = OMatrix::<T, N, N>::identity().trace();
+    if relative_trace(&second_root, &first_root) < dimension {
+        return Ok(T::one());
+    }
+    if relative_trace(&first_root, &second_root) < dimension {
+        return Ok(T::zero());
+    }
     let (mut lower, mut upper) = (T::zero(), T::one());
-    if determinant_slope(first, second, &upper)? > T::zero() {
-        return Ok(upper);
-    }
-    if determinant_slope(first, second, &lower)? < T::zero() {
-        return Ok(lower);
-    }
     let half: T = nalgebra::convert(0.5);
     for _ in 0..WEIGHT_HALVINGS {
         let middle = (lower.clone() + upper.clone()) * half.clone();
-        let slope = determinant_slope(first, second, &middle)?;
+        let mixed = mixed_factor(first, second, &middle)?;
+        // d/dω ln det M = tr(M⁻¹ P_b) - tr(M⁻¹ P_a). M is at least ω P_b and (1 - ω) P_a, so the two
+        // traces are at most n / ω and n / (1 - ω): neither overflows.
+        let slope = relative_trace(&mixed, &second_root) - relative_trace(&mixed, &first_root);
         if slope.is_zero() {
             return Ok(middle);
         }
@@ -2891,21 +2901,17 @@ where
     Ok((lower + upper) * half)
 }
 
-/// $\frac{d}{d\omega} \ln \det M(\omega) = \operatorname{tr}\!\big(M(\omega)^{-1} (P_b - P_a)\big)$.
-fn determinant_slope<T: RealField, N: DimName>(
-    first: &OMatrix<T, N, N>,
-    second: &OMatrix<T, N, N>,
-    weight: &T,
-) -> Result<T, FilterError>
+/// $\operatorname{tr}(A^{-1} B) = \lVert L_A^{-1} L_B \rVert_F^2$, from the Cholesky factors of $A$ and $B$.
+///
+/// Not finite if $B$ is so much larger than $A$ that the trace overflows.
+fn relative_trace<T: RealField, N: DimName>(denominator: &Cholesky<T, N>, numerator: &Cholesky<T, N>) -> T
 where
     DefaultAllocator: Allocator<N, N>,
 {
-    let slope = mixed_factor(first, second, weight)?.solve(&(second - first)).trace();
-    if slope.is_finite() {
-        Ok(slope)
-    } else {
-        Err(FilterError::NonFinite)
-    }
+    let mut ratio = numerator.l();
+    // Only false for a zero on the diagonal, which a Cholesky factor doesn't have.
+    denominator.l_dirty().solve_lower_triangular_mut(&mut ratio);
+    ratio.norm_squared()
 }
 
 /// The Cholesky factor of $M(\omega) = \omega P_b + (1 - \omega) P_a$.
@@ -4873,7 +4879,7 @@ mod tests {
 
 #[cfg(test)]
 mod intersection_tests {
-    use nalgebra::{Matrix2, Matrix3, SMatrix, SVector, SymmetricEigen, Vector2, Vector3};
+    use nalgebra::{Matrix1, Matrix2, Matrix3, SMatrix, SVector, SymmetricEigen, Vector1, Vector2, Vector3};
     use proptest::prelude::*;
     use rand_core::Rng;
     use rand_pcg::Pcg64Mcg;
@@ -5031,6 +5037,51 @@ mod intersection_tests {
         let poor = belief(Vector2::new(5.0, -3.0), Matrix2::new(4.0, 0.1, 0.1, 9.0));
         assert_eq!(good.intersect(&poor).unwrap(), good);
         assert_eq!(poor.intersect(&good).unwrap(), good);
+    }
+
+    /// Variances whose ratio no `f64` can hold. The better estimate still comes back, in either order.
+    #[test]
+    fn a_far_better_estimate_is_returned_in_either_order() {
+        let tight = belief(Vector1::new(1.0), Matrix1::new(1e-200));
+        let wide = belief(Vector1::new(2.0), Matrix1::new(1e200));
+        assert_eq!(wide.intersect(&tight).unwrap(), tight);
+        assert_eq!(tight.intersect(&wide).unwrap(), tight);
+
+        let shape = Matrix2::new(1.0, 0.9, 0.9, 1.0);
+        let tight = belief(Vector2::new(1.0, 2.0), shape * 1e-200);
+        let wide = belief(Vector2::new(-3.0, 4.0), shape.try_inverse().unwrap() * 1e200);
+        assert_eq!(wide.intersect(&tight).unwrap(), tight);
+        assert_eq!(tight.intersect(&wide).unwrap(), tight);
+    }
+
+    /// Each knows one axis, with variances whose ratio no `f64` can hold: the weight is $1/2$.
+    #[test]
+    fn far_apart_variances_on_different_axes_are_shared() {
+        let east = belief(
+            Vector2::new(1.0, 0.0),
+            Matrix2::from_diagonal(&Vector2::new(1e-200, 1e200)),
+        );
+        let north = belief(
+            Vector2::new(0.0, 2.0),
+            Matrix2::from_diagonal(&Vector2::new(1e200, 1e-200)),
+        );
+        for fused in [east.intersect(&north).unwrap(), north.intersect(&east).unwrap()] {
+            assert!((fused.mean() - Vector2::new(1.0, 2.0)).norm() < 1e-9);
+            assert!((fused.covariance().dense() * 1e200 - Matrix2::identity() * 2.0).norm() < 1e-9);
+        }
+    }
+
+    /// Variances at both ends of single precision, a subnormal one included.
+    #[test]
+    fn extreme_single_precision_variances() {
+        let belief = |mean: f32, variance: f32| {
+            Gaussian::new(Vector1::new(mean), Dense::new(Matrix1::new(variance)).unwrap()).unwrap()
+        };
+        for (small, large) in [(1e-30, 1e30), (f32::MIN_POSITIVE, f32::MAX), (1e-40, f32::MAX)] {
+            let (tight, wide) = (belief(1.0, small), belief(2.0, large));
+            assert_eq!(wide.intersect(&tight).unwrap(), tight, "{small} and {large}");
+            assert_eq!(tight.intersect(&wide).unwrap(), tight, "{small} and {large}");
+        }
     }
 
     /// 20 000 pairs of estimates per correlation: covariance intersection stays honest, and fusing as
