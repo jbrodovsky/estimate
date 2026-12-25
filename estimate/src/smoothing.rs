@@ -36,12 +36,19 @@ where
     ///
     /// The filter knows nothing of smoothing. While it runs, copy its belief before every
     /// [`predict`](crate::filter::Predict::predict), and keep that prediction's input, and its model if it
-    /// changes. The measurements aren't needed. The beliefs of a [`KalmanFilter`](crate::gaussian::KalmanFilter)
-    /// and of an [`UnscentedKalmanFilter`](crate::gaussian::UnscentedKalmanFilter) both work. For the latter
-    /// the backward step is still linearized, by central differences unless the model has a Jacobian.
+    /// changes. The measurements aren't needed.
     ///
     /// To know the state a few steps late instead of at the end, a fixed-lag smoother, keep the last $L$
     /// beliefs and run back over those after each update.
+    ///
+    /// # Only after a Kalman filter
+    ///
+    /// The beliefs must be those of a [`KalmanFilter`](crate::gaussian::KalmanFilter), as KF, EKF or ESKF. This
+    /// method computes its prediction $x^-, P^-$ again, and takes the difference to `next` for news from later
+    /// measurements. An [`UnscentedKalmanFilter`](crate::gaussian::UnscentedKalmanFilter) predicts with sigma
+    /// points, and for a nonlinear model that is another prediction. The difference between the two would
+    /// count as news, and move and widen the belief even without a measurement. The type of the belief is the
+    /// same, so the compiler can't refuse it.
     ///
     /// # On a manifold
     ///
@@ -52,7 +59,7 @@ where
     ///
     /// # Arguments
     ///
-    /// * `model` - The model that the filter predicted with from $k$ to $k + 1$.
+    /// * `model` - The model that the Kalman filter predicted with from $k$ to $k + 1$.
     /// * `input` - The input $u_k$ of that prediction.
     /// * `next` - The smoothed belief at $k + 1$, or the filter's own if that is the last.
     ///
@@ -156,7 +163,7 @@ mod tests {
     use crate::consistency::nees;
     use crate::covariance::{Covariance, Dense};
     use crate::filter::{Filter, Predict, Update};
-    use crate::gaussian::{Ekf, Gaussian, Kf, Ukf};
+    use crate::gaussian::{Ekf, Gaussian, Kf};
     use crate::manifold::Manifold;
     use crate::manifold::so2::So2;
     use crate::model::{
@@ -351,11 +358,9 @@ mod tests {
     }
 
     /// On $SO(3)$, 200 runs of 30 steps with errors up to half a radian: the smoothed beliefs are honest,
-    /// for the beliefs of either filter, and closer than the filtered ones.
-    fn check_attitude<F>(filter: impl Fn(Attitude<f64>, Dense<f64, nalgebra::U3>) -> F)
-    where
-        F: Filter<State = Attitude<f64>, Belief = Belief<Attitude<f64>>> + Predict<Drift<f64>> + Update<Whole<f64>>,
-    {
+    /// and closer than the filtered ones.
+    #[test]
+    fn is_consistent_on_rotations() {
         let (runs, steps) = (200, 30);
         let (drift, sensor) = (Drift(0.01), Whole(0.05));
         let mut rng = Pcg64Mcg::new(152);
@@ -363,7 +368,7 @@ mod tests {
         for _ in 0..runs {
             let start = Attitude::<f64>::identity().boxplus(&Vector3::new(0.3, -2.0, 1.0));
             let mut truths = std::vec![perturb(&start, &0.05, &mut rng)];
-            let mut filter = filter(start, covariance(0.05));
+            let mut filter = Ekf::new(start, covariance(0.05)).unwrap().with_covariance_reset(true);
             let mut beliefs = std::vec![filter.belief().clone()];
             for _ in 0..steps {
                 let truth = perturb(truths.last().unwrap(), &drift.0, &mut rng);
@@ -387,12 +392,6 @@ mod tests {
             smoothed_error < 0.75 * filtered_error,
             "{smoothed_error} against {filtered_error}"
         );
-    }
-
-    #[test]
-    fn is_consistent_on_rotations() {
-        check_attitude(|mean, prior| Ekf::new(mean, prior).unwrap().with_covariance_reset(true));
-        check_attitude(|mean, prior| Ukf::new(mean, prior).unwrap().with_covariance_reset(true));
     }
 
     /// A component that is known exactly makes $P^-$ singular. It stays as it is, and the other is
@@ -427,6 +426,36 @@ mod tests {
         let smoothed = before.smooth(&motion, &(), filter.belief()).unwrap();
         assert!((smoothed.mean() - before.mean()).norm() < 1e-12);
         assert!((smoothed.covariance().dense() - before.covariance().dense()).norm() < 1e-12);
+    }
+
+    /// $f(x) = x + x^2$ without noise.
+    #[derive(Clone, Debug)]
+    struct Parabola;
+
+    impl ProcessModel<Vector1<f64>> for Parabola {
+        type Input = ();
+    }
+    impl GaussianProcess<Vector1<f64>> for Parabola {
+        fn transition(&self, state: &Vector1<f64>, _input: &()) -> Vector1<f64> {
+            state.map(|x| x + x * x)
+        }
+        fn process_noise(&self, _state: &Vector1<f64>, _input: &()) -> Matrix1<f64> {
+            Matrix1::zeros()
+        }
+    }
+    impl LinearizeProcess<Vector1<f64>> for Parabola {}
+
+    /// The same for an EKF whose model is strongly curved: the prediction computed again is the filter's.
+    #[test]
+    fn a_nonlinear_prediction_teaches_nothing() {
+        for mean in [0.0, 0.7, -3.0] {
+            let mut filter = Ekf::new(Vector1::new(mean), covariance(1.0)).unwrap();
+            let before = filter.belief().clone();
+            filter.predict(&Parabola, &()).unwrap();
+            let smoothed = before.smooth(&Parabola, &(), filter.belief()).unwrap();
+            assert!((smoothed.mean() - before.mean()).norm() < 1e-12);
+            assert!((smoothed.covariance().dense() - before.covariance().dense()).norm() < 1e-12);
+        }
     }
 
     /// Position in kilometres and a bias in micrometres, in single precision.

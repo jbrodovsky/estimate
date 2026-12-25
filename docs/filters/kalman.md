@@ -93,8 +93,10 @@ It starts from the filter's last belief and goes back to the first:
 - **What it gives:** on a linear problem, exactly the least-squares fit to all the measurements at once. With an
   EKF, or on a manifold, a first-order approximation, linearized at the filter's estimates. Where the filter was
   far off, so is the linearization.
-- **Which filters:** the Kalman filter and the UKF, whose beliefs are both a `gaussian::Gaussian`. For the UKF the
-  step back is linearized too.
+- **Which filters:** the KF, EKF and ESKF, but not the UKF. The step computes the filter's prediction again, and
+  what `next` has beyond it counts as news from later measurements. The UKF predicts with sigma points, so with a
+  nonlinear model the difference between the two methods would count as news too. Its belief has the same type,
+  so the compiler doesn't stop you.
 - **A few steps late** instead of at the end: keep the last $L$ beliefs, and run back over those after each
   update. The cost is $L$ steps of about one prediction and one update each.
 

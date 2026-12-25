@@ -36,7 +36,7 @@ starts with that theory, then shows the implementation. Its code is compiled and
 - **Estimates from other filters, which may share errors with yours:** [covariance
   intersection](kalman.md#estimates-from-another-filter), in the KF, EKF and UKF.
 - **A recording that is over, or an answer that may come late:** the [smoother](kalman.md#looking-back-the-smoother),
-  after a KF, EKF or UKF.
+  after a KF or EKF.
 - **Multimodal or non-Gaussian, low dimension:** the [particle filter](particle.md), or the
   [histogram filter](histogram.md) if the state is discrete or fits on a grid.
 - **Large state (hundreds or more), nonlinear dynamics:** the [EnKF](enkf.md).

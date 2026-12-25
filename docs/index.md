@@ -46,7 +46,7 @@ Scope is **recursive Bayesian estimation of state-space models**: computing p(xâ
 
 Non-goals for v1, stated up front to prevent scope creep:
 
-- Smoothers for particle, grid and ensemble beliefs. A Gaussian belief can be [smoothed](filters/kalman.md#looking-back-the-smoother), and the filter traits know nothing of it
+- Smoothers for particle, grid and ensemble beliefs. A Kalman filter's belief can be [smoothed](filters/kalman.md#looking-back-the-smoother), and the filter traits know nothing of it
 - Factor graphs and batch MAP optimization
 - Parameter learning (EM, gradient-based)
 - MCMC and general probabilistic programming

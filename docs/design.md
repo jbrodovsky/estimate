@@ -492,8 +492,12 @@ This page records the decisions that shape the code.
     - **Numerically:** the covariance is the Joseph form, a sum of positive terms, instead of the usual
       $P + G (P^s - P^-) G^\top$. $(P^-)^{-1}$ is the pseudo-inverse of (32), so a component that is known exactly
       is no error.
-    - **The UKF's beliefs** are smoothed with the model's Jacobian, or central differences. An unscented backward step is
-      left out until someone needs it.
+    - **Not for the UKF's beliefs.** The step takes the difference between the later belief and the prediction for
+      what later measurements taught. The UKF predicts with sigma points, so the prediction computed here, with
+      $F$, is not the one it made. For $f(x) = x + x^2$ from $\mathcal{N}(0, 1)$, the UKF predicts
+      $\mathcal{N}(1, 3)$ and an EKF $\mathcal{N}(0, 1)$, and that difference alone would move the belief. An
+      unscented backward step needs the UKF's parameters, and is left out until someone needs it. `Gaussian` is
+      the belief of both filters, so only the docs can say this.
 
 ## Constraints
 
