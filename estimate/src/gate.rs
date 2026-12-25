@@ -39,7 +39,9 @@
 //!
 //! # Choosing the probability
 //!
-//! A consistent filter rejects a fraction $1 - p$ of good readings. In use it is a little more,
+//! A linear Gaussian filter with the right model rejects a fraction $1 - p$ of good readings; for any
+//! other filter that fraction is
+//! [approximate](crate::consistency#when-the-bounds-hold). In use it is a little more,
 //! because a filter that goes without a good reading is a little more wrong at the next one. A
 //! larger $p$ loses fewer good readings and lets larger outliers through. There is no default, because the right value depends on
 //! how common outliers are and what each kind of mistake costs.
@@ -416,7 +418,7 @@ impl<T: RealField, M: DimName> Gate<T, M> {
     ///
     /// # Arguments
     ///
-    /// * `probability` - The probability $p$ that a consistent filter accepts a good measurement,
+    /// * `probability` - The probability $p$ that a linear Gaussian filter accepts a good measurement,
     ///   in $(0, 1)$.
     /// * `recovery` - What to do after a rejection.
     ///

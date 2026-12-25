@@ -47,8 +47,9 @@ use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, L
 /// ```
 ///
 /// The innovation $y$ and its covariance $S$ are what a Gaussian filter knows beyond the
-/// log-likelihood. The NIS $\epsilon_\nu$ is $\chi^2_m$-distributed for a consistent filter, so
-/// it is the usual statistic for gating and for consistency tests.
+/// log-likelihood. The NIS $\epsilon_\nu$ is $\chi^2_m$-distributed for a linear Gaussian filter with
+/// the right model, and [approximately](crate::consistency#when-the-bounds-hold) for others, so it is
+/// the usual statistic for gating and for consistency tests.
 ///
 /// # Examples
 ///
@@ -175,7 +176,7 @@ where
     ///
     /// # Returns
     ///
-    /// $\epsilon_\nu \ge 0$; $\chi^2_m$-distributed for a consistent filter.
+    /// $\epsilon_\nu \ge 0$, to [compare with](crate::consistency#when-the-bounds-hold) $\chi^2_m$.
     ///
     /// # Examples
     ///

@@ -544,8 +544,8 @@ where
     /// \epsilon_\nu = y^\top S^{-1} y
     /// ```
     ///
-    /// For a consistent filter it is $\chi^2_m$-distributed, which makes it the usual gating
-    /// statistic.
+    /// For a linear Gaussian filter with the right model it is $\chi^2_m$-distributed, and for others
+    /// approximately, which makes it the usual gating statistic.
     ///
     /// # Arguments
     ///

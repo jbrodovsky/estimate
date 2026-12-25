@@ -475,7 +475,9 @@ estimate.
 
 The run-averaged NEES wanders in and out of its bounds together for seconds at a time. The
 estimation error is correlated over the filter's time constant, so neighbouring epochs are not
-independent samples; the innovations are white, so the NIS does not do this. The example therefore
+independent samples. The innovations of a linear filter with the right model are white, and here, where the
+model is right and its nonlinearity mild, they are close to it, so the NIS does not do this. The bounds are
+[approximate](../concepts/filters.md#when-they-are-a-diagnostic) for an EKF. The example therefore
 checks that the NEES's mean over every run and epoch lies inside the bounds for a single epoch,
 and that each NIS is inside its bounds on at least 80% of epochs.
 
@@ -596,8 +598,8 @@ EKF R²×SO(2)     0.1714  26.871 [2.539, 3.499]  90.2%       -                 
 landmarks measured per epoch: 4 to 6
 ```
 
-The landmark NIS is that of the nearest landmark each epoch, one sample per epoch, so it is
-$\chi^2_2$. The UKF is consistent: its NEES averages 2.98 against 3 and its NIS 2.00 against 2,
+The landmark NIS is that of the nearest landmark each epoch, one sample per epoch, so its reference
+is $\chi^2_2$. The UKF is consistent: its NEES averages 2.98 against 3 and its NIS 2.00 against 2,
 each inside its bounds on about 95% of epochs. Its position error is 10 cm, a quarter of the
 GNSS-aided EKF's in v0.1, because a landmark 10 m away at 2° pins the position to about 35 cm per
 reading, and there are several per epoch.

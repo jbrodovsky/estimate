@@ -728,7 +728,7 @@ and more accurate.
 Only about half of the steps have their run-averaged NEES inside the bounds. The bias is the same
 in every run, so its effect does not average out over runs. The NEES sits above the band in the
 flat region and below it elsewhere, and only its mean is right. The example checks the mean. The
-voltage NIS stays white and right-sized, at 0.985 with 95% of steps inside: the bias hides in
+voltage NIS stays right-sized, at 0.985 with 95% of steps inside: the bias hides in
 the state, where the innovations cannot see it. A better fix than inflating $Q_0$ is to estimate
 the bias, by augmenting the state as [the parameter-tracking variant](#parameter-tracking) does
 with $R_0$ and the capacity.

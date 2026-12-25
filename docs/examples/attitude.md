@@ -255,7 +255,7 @@ with a different side:
 
 The accelerometer update is gated. The normalized innovation squared (NIS), $y^\top S^{-1} y$,
 says how surprising a reading is given what the filter expected. For a consistent filter and a
-3-vector reading it follows $\chi^2_3$, so a NIS above the 99.9% quantile marks a reading the
+3-vector reading it approximately follows $\chi^2_3$, so a NIS above the 99.9% quantile marks a reading the
 model does not explain, here a burst of linear acceleration. The library's `Gate` makes that
 comparison and leaves the filter alone when a reading fails:
 
