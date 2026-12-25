@@ -119,8 +119,8 @@ pub enum FilterError {
     ///
     /// Raised by [`consistency`](crate::consistency) for a probability outside $(0, 1)$, or zero
     /// samples or degrees of freedom, by [`gate`](crate::gate) for a bad probability or recovery, and
-    /// by the updates of a particle filter whose resampling threshold is NaN. The fault is in the call,
-    /// not in the filter.
+    /// by the methods that set a filter's options, such as a resampling threshold of NaN. The fault is in
+    /// the call, not in the filter.
     InvalidArgument,
 }
 
@@ -150,6 +150,7 @@ impl From<MeanError> for FilterError {
         match error {
             MeanError::NotConverged => Self::NotConverged,
             MeanError::NonFinite => Self::NonFinite,
+            MeanError::InvalidArgument => Self::InvalidArgument,
         }
     }
 }

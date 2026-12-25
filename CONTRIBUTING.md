@@ -149,12 +149,31 @@ is consistent, following the README's
 [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) on every pull request
 against the latest release on crates.io, so an accidental breaking change fails CI.
 
-nalgebra is part of the public API: states, covariances and Jacobians are nalgebra types, and
-`estimate::nalgebra` re-exports the crate. Moving to a semver-incompatible nalgebra release is
-therefore a breaking change for `estimate`: a minor bump while `estimate` is 0.x, a major bump
-after 1.0. The same workflow checks crates.io weekly and opens an issue when such a nalgebra
-release is out. While nalgebra is itself 0.x, a 1.0 of `estimate` would need a major release for
-every nalgebra update.
+Two dependencies are part of the public API. States, covariances and Jacobians are nalgebra types, and
+models that draw samples take a `rand_core::Rng`; `estimate` re-exports both crates. Moving to a
+semver-incompatible release of either is therefore a breaking change for `estimate`, and
+cargo-semver-checks does not notice it. The same workflow checks crates.io weekly and opens an issue when
+such a release is out. nalgebra, rand_core and `estimate` are 0.x, and `estimate` stays 0.x at least until
+those two are not.
+
+### What a release may change
+
+A patch release (0.x.**y**) never breaks code that compiles, and only fixes bugs or adds things. A minor
+release (0.**x**.0) may break it. Every such change is listed in the changelog under **Breaking**, with what to
+write instead. A change that is only a nicer name isn't worth a break on its own.
+
+These can change in any release, so don't depend on them:
+
+- **Last digits.** Results stay the same within rounding, not bit for bit. The same build on the same target
+  does give the same bits for the same input.
+- **Random draws.** The number and order of the draws that a filter takes from its generator. A seeded run is
+  reproducible with one version, not across versions.
+- **Which error.** An input that fails may fail with a more fitting `FilterError`. New variants may appear, as in
+  every enum marked `#[non_exhaustive]`.
+- **`Debug` output** and the text of error messages.
+- **Size and speed** of a filter.
+
+Raising the minimum Rust version takes a minor release.
 
 ## Releasing
 

@@ -2208,7 +2208,8 @@ mod tests {
         let particles = [Particle::new(Vector1::new(1e10)), Particle::new(Vector1::new(0.0))];
         let mut filter = ParticleFilter::new(particles, Pcg64Mcg::new(1))
             .unwrap()
-            .with_resample_threshold(0.0);
+            .with_resample_threshold(0.0)
+            .unwrap();
         filter.update(&sensor, &Vector1::new(0.0)).unwrap();
         assert_eq!(filter.belief()[0].log_weight, f32::NEG_INFINITY);
         assert_eq!(filter.belief()[1].log_weight, 0.0);

@@ -1441,7 +1441,7 @@ where
     /// use estimate::manifold::MeanOptions;
     /// use estimate::nalgebra::{Matrix2, Vector2};
     ///
-    /// let options = MeanOptions { tolerance: 1e-12, max_iterations: 50 };
+    /// let options = MeanOptions::new(1e-12, 50)?;
     /// let filter = Ukf::new(Vector2::new(0.0, 0.0), Dense::new(Matrix2::identity())?)?.with_mean_options(options);
     /// assert_eq!(filter.mean_options(), &options);
     /// # Ok::<(), FilterError>(())
@@ -1558,7 +1558,7 @@ where
     /// # use estimate::gaussian::Ukf;
     /// # use estimate::nalgebra::{Matrix1, Vector1};
     /// let filter = Ukf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
-    /// assert_eq!(filter.mean_options().max_iterations, 20);
+    /// assert_eq!(filter.mean_options().max_iterations(), 20);
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn mean_options(&self) -> &MeanOptions<T> {
@@ -3545,10 +3545,7 @@ mod tests {
         let mean = Attitude::from_rotation_vector(&Vector3::zeros());
         let mut filter = Ukf::new(mean, Dense::new(Matrix3::identity() * 0.8).unwrap())
             .unwrap()
-            .with_mean_options(MeanOptions {
-                tolerance: 1e-14,
-                max_iterations: 1,
-            });
+            .with_mean_options(MeanOptions::new(1e-14, 1).unwrap());
         let before = filter.clone();
         // h(𝒳ᵢ) averages to a shorter vector than h(x), so one step cannot confirm the mean.
         let gravity = VectorSensor(Vector3::new(0.0, 0.0, 1.0));

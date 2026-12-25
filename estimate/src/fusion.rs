@@ -2044,6 +2044,7 @@ pub trait PropagateEstimate<F: Filter>: Models<F> {
 /// assert_eq!((report.fused, report.rejected, report.advanced), (0, 0, false));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StepReport {
     /// Whether the delayed filter advanced (it waits until `D` inputs are buffered).
     pub advanced: bool,

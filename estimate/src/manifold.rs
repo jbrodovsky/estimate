@@ -336,17 +336,91 @@ where
 /// # Examples
 ///
 /// ```
-/// use estimate::manifold::MeanOptions;
+/// use estimate::manifold::{MeanError, MeanOptions};
 ///
-/// let options = MeanOptions { tolerance: 1e-12, ..MeanOptions::<f64>::default() };
-/// assert_eq!(options.max_iterations, 20);
+/// let options = MeanOptions::new(1e-12_f64, 50)?;
+/// assert_eq!(options.max_iterations(), 50);
+/// assert_eq!(MeanOptions::<f64>::default().max_iterations(), 20);
+/// # Ok::<(), MeanError>(())
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeanOptions<T> {
     /// Stop once the tangent step $\lVert \delta \rVert$, less its rounding error, is at most this.
-    pub tolerance: T,
+    tolerance: T,
     /// Give up with [`MeanError::NotConverged`] after this many steps.
-    pub max_iterations: usize,
+    max_iterations: usize,
+}
+
+impl<T: RealField> MeanOptions<T> {
+    /// Settings other than the defaults.
+    ///
+    /// # Arguments
+    ///
+    /// * `tolerance` - Stop once the norm of the tangent step, less its rounding error, is at most this.
+    /// * `max_iterations` - Give up with [`MeanError::NotConverged`] after this many steps, at least 1.
+    ///   On $\mathbb{R}^n$ the second step confirms the mean, so 1 is enough only when the start is the mean.
+    ///
+    /// # Returns
+    ///
+    /// The settings.
+    ///
+    /// # Errors
+    ///
+    /// [`MeanError::InvalidArgument`] if the tolerance is negative or not finite, or if no iteration is
+    /// allowed: no mean could ever be found.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::manifold::{MeanError, MeanOptions};
+    ///
+    /// assert!(MeanOptions::new(1e-12_f64, 50).is_ok());
+    /// assert_eq!(MeanOptions::new(f64::NAN, 50), Err(MeanError::InvalidArgument));
+    /// ```
+    pub fn new(tolerance: T, max_iterations: usize) -> Result<Self, MeanError> {
+        if tolerance.is_finite() && tolerance >= T::zero() && max_iterations > 0 {
+            Ok(Self {
+                tolerance,
+                max_iterations,
+            })
+        } else {
+            Err(MeanError::InvalidArgument)
+        }
+    }
+
+    /// The tolerance on the norm of the tangent step.
+    ///
+    /// # Returns
+    ///
+    /// The tolerance, in the units of the tangent space.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::manifold::MeanOptions;
+    ///
+    /// assert_eq!(MeanOptions::<f64>::default().tolerance(), f64::EPSILON.sqrt());
+    /// ```
+    pub fn tolerance(&self) -> T {
+        self.tolerance.clone()
+    }
+
+    /// The largest number of iterations.
+    ///
+    /// # Returns
+    ///
+    /// The number, at least 1.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::manifold::MeanOptions;
+    ///
+    /// assert_eq!(MeanOptions::<f64>::default().max_iterations(), 20);
+    /// ```
+    pub const fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
 }
 
 impl<T: RealField> Default for MeanOptions<T> {
@@ -358,7 +432,7 @@ impl<T: RealField> Default for MeanOptions<T> {
     }
 }
 
-/// Why [`weighted_mean`] failed.
+/// Why [`weighted_mean`] or [`MeanOptions::new`] failed.
 ///
 /// The manifold layer's own error, so that this module depends on nothing in the crate but
 /// itself and `nalgebra`. Each variant converts into the [`FilterError`](crate::FilterError)
@@ -383,6 +457,8 @@ pub enum MeanError {
     NotConverged,
     /// A tangent step, or the mean itself, was NaN or $\pm\infty$.
     NonFinite,
+    /// The [`MeanOptions`] asked for would never let a mean converge.
+    InvalidArgument,
 }
 
 impl core::fmt::Display for MeanError {
@@ -390,6 +466,7 @@ impl core::fmt::Display for MeanError {
         match self {
             Self::NotConverged => write!(f, "iteration did not converge"),
             Self::NonFinite => write!(f, "non-finite value encountered"),
+            Self::InvalidArgument => write!(f, "argument is outside its valid range"),
         }
     }
 }
@@ -2456,16 +2533,34 @@ mod mean_tests {
     }
 
     #[test]
+    fn options_that_never_converge_are_refused() {
+        use std::string::ToString;
+
+        assert_eq!(MeanOptions::new(0.0_f64, 1).unwrap().tolerance(), 0.0);
+        for (tolerance, max_iterations) in [(f64::NAN, 20), (f64::INFINITY, 20), (-1e-9, 20), (1e-9, 0)] {
+            assert_eq!(
+                MeanOptions::new(tolerance, max_iterations),
+                Err(MeanError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            crate::FilterError::from(MeanError::InvalidArgument),
+            crate::FilterError::InvalidArgument
+        );
+        assert_eq!(
+            MeanError::InvalidArgument.to_string(),
+            crate::FilterError::InvalidArgument.to_string()
+        );
+    }
+
+    #[test]
     fn non_convergence_is_an_error() {
         let points = [
             So3::<f64, Right>::from_rotation_vector(&Vector3::new(2.5, 0.0, 0.0)),
             So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.0, 2.5, 0.0)),
             So3::<f64, Right>::from_rotation_vector(&Vector3::new(0.0, 0.0, 2.5)),
         ];
-        let options = MeanOptions {
-            tolerance: 1e-12,
-            max_iterations: 1,
-        };
+        let options = MeanOptions::new(1e-12, 1).unwrap();
         let start = So3::<f64, Right>::from_rotation_vector(&Vector3::zeros());
         let result = weighted_mean(&start, &points.iter().map(|point| (point, 1.0 / 3.0)), &options);
         assert_eq!(result.unwrap_err(), MeanError::NotConverged);

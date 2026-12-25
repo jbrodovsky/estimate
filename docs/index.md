@@ -19,7 +19,7 @@ filter code handles vectors, rotations and poses. One API runs from a desktop re
 a microcontroller.
 
 !!! alert "Status: Pre-1.0"
-    `estimate` is in pre-1.0 development and is partially dependent on `nalgebra` for its public API. This project is starting with a Major Version 0. As such any minor updates (v0.X) may introduce breaking changes. Patch updates will not. The crate is usable as is demonstrated in the [worked examples](examples/index.md), but not yet stable. It may not hit v1.0 until `nalgebra` reaches v1.0.
+    `estimate` is in pre-1.0 development and is partially dependent on `nalgebra` for its public API. This project is starting with a Major Version 0. As such any minor updates (v0.X) may introduce breaking changes. Patch updates will not. Each one is listed in the [changelog](https://github.com/jbrodovsky/estimate/blob/main/CHANGELOG.md) with what to write instead, and [Versioning](https://github.com/jbrodovsky/estimate/blob/main/CONTRIBUTING.md#versioning) says what else a release may change. The crate is usable as is demonstrated in the [worked examples](examples/index.md). It may not hit v1.0 until `nalgebra` reaches v1.0.
 
 ## Bayesian Estimation
 

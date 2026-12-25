@@ -131,8 +131,8 @@ use crate::model::{
     semidefinite_cholesky, standard_normal,
 };
 use crate::particle::{
-    Particle, ParticleReport, Resampling, count_as_scalar, effective_sample_size, highest_weight,
-    is_nan_or_positive_infinity, normalize, settle_weights,
+    Particle, ParticleReport, Resampling, checked_resample_threshold, count_as_scalar, effective_sample_size,
+    highest_weight, is_nan_or_positive_infinity, normalize, settle_weights,
 };
 
 /// One particle's state: the sampled part $x^n$ and what it knows of the linear part $x^l$.
@@ -1273,8 +1273,7 @@ where
     /// The same filter with another resampling threshold.
     ///
     /// `0` or less never resamples; `1` or more resamples after every update, even when the weights
-    /// are equal. NaN is not a threshold: every update then fails with
-    /// [`FilterError::InvalidArgument`].
+    /// are equal.
     ///
     /// # Arguments
     ///
@@ -1284,6 +1283,10 @@ where
     /// # Returns
     ///
     /// The filter.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::InvalidArgument`] for NaN.
     ///
     /// # Examples
     ///
@@ -1297,14 +1300,13 @@ where
     /// # use rand_pcg::Pcg64Mcg;
     /// # let linear = Kf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
     /// # let particles = [Particle { state: Conditional { nonlinear: 0_usize, linear }, log_weight: 0.0_f64 }];
-    /// let filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(0))?.with_resample_threshold(1.0);
+    /// let filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(0))?.with_resample_threshold(1.0)?;
     /// assert_eq!(filter.resample_threshold(), 1.0);
     /// # Ok::<(), FilterError>(())
     /// ```
-    #[must_use]
-    pub fn with_resample_threshold(mut self, threshold: T) -> Self {
-        self.resample_threshold = threshold;
-        self
+    pub fn with_resample_threshold(mut self, threshold: T) -> Result<Self, FilterError> {
+        self.resample_threshold = checked_resample_threshold(threshold)?;
+        Ok(self)
     }
 
     /// The particles: each a sampled $x^n$, its filter over $x^l$, and its normalized log weight.
@@ -2014,8 +2016,7 @@ where
     /// The same filter with another resampling threshold.
     ///
     /// `0` or less never resamples; `1` or more resamples after every update, even when the weights
-    /// are equal. NaN is not a threshold: every update then fails with
-    /// [`FilterError::InvalidArgument`].
+    /// are equal.
     ///
     /// # Arguments
     ///
@@ -2025,6 +2026,10 @@ where
     /// # Returns
     ///
     /// The filter.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::InvalidArgument`] for NaN.
     ///
     /// # Examples
     ///
@@ -2040,14 +2045,13 @@ where
     /// #     log_weight: 0.0_f64,
     /// # });
     /// let filter = SharedCovarianceParticleFilter::new(particles, Dense::new(Matrix1::new(4.0))?, Pcg64Mcg::new(0))?
-    ///     .with_resample_threshold(1.0);
+    ///     .with_resample_threshold(1.0)?;
     /// assert_eq!(filter.resample_threshold(), 1.0);
     /// # Ok::<(), FilterError>(())
     /// ```
-    #[must_use]
-    pub fn with_resample_threshold(mut self, threshold: T) -> Self {
-        self.resample_threshold = threshold;
-        self
+    pub fn with_resample_threshold(mut self, threshold: T) -> Result<Self, FilterError> {
+        self.resample_threshold = checked_resample_threshold(threshold)?;
+        Ok(self)
     }
 
     /// The particles: each a sampled $x^n$, its mean $\hat x^l$, and its normalized log weight.
@@ -3563,8 +3567,8 @@ mod tests {
                 matrix: Matrix1::new(matrix),
                 noise: Matrix1::new(0.25),
             };
-            let mut filter = placed([(0.5, 0.0), (1e200, 0.0)]).with_resample_threshold(0.0);
-            let mut alone = placed([(0.5, 0.0)]).with_resample_threshold(0.0);
+            let mut filter = placed([(0.5, 0.0), (1e200, 0.0)]).with_resample_threshold(0.0).unwrap();
+            let mut alone = placed([(0.5, 0.0)]).with_resample_threshold(0.0).unwrap();
             let distant = filter.particles()[1].state.clone();
             filter.update(&sensor, &Vector1::new(0.0)).unwrap();
             alone.update(&sensor, &Vector1::new(0.0)).unwrap();
@@ -3598,7 +3602,8 @@ mod tests {
             });
             let mut filter = RaoBlackwellizedParticleFilter::new(particles, Pcg64Mcg::new(1))
                 .unwrap()
-                .with_resample_threshold(0.0);
+                .with_resample_threshold(0.0)
+                .unwrap();
             filter.update(&sensor, &Vector2::zeros()).unwrap();
             assert_eq!(filter.particles()[1].log_weight, f64::NEG_INFINITY);
         }
@@ -3654,21 +3659,20 @@ mod tests {
     fn resampling_follows_the_threshold() {
         // C = 0 and the same position: the weights stay equal, and N_eff = N but for rounding.
         for threshold in [1.0, 2.0, f64::INFINITY] {
-            let mut filter = placed([(0.0, 0.0); 7]).with_resample_threshold(threshold);
+            let mut filter = placed([(0.0, 0.0); 7]).with_resample_threshold(threshold).unwrap();
             assert!(filter.update(&Position, &Vector1::new(0.5)).unwrap().resampled());
         }
         for threshold in [0.0, -1.0, f64::NEG_INFINITY] {
-            let mut filter = placed([(0.0, 0.0), (50.0, 0.0)]).with_resample_threshold(threshold);
+            let mut filter = placed([(0.0, 0.0), (50.0, 0.0)])
+                .with_resample_threshold(threshold)
+                .unwrap();
             let report = filter.update(&Position, &Vector1::new(0.0)).unwrap();
             assert!(!report.resampled() && report.effective_sample_size() < 1.1);
         }
-        let mut filter = placed([(0.0, 0.0), (1.0, 0.0)]).with_resample_threshold(f64::NAN);
-        let before = filter.particles().to_vec();
         assert_eq!(
-            filter.update(&Position, &Vector1::new(0.0)).err(),
+            placed([(0.0, 0.0), (1.0, 0.0)]).with_resample_threshold(f64::NAN).err(),
             Some(FilterError::InvalidArgument)
         );
-        assert_eq!(filter.particles(), before.as_slice());
     }
 
     // ---- One covariance for all particles ----
@@ -4199,10 +4203,10 @@ mod tests {
             Some(FilterError::NotPositiveDefinite)
         );
         assert_eq!(filter.belief(), &before);
-        let mut filter = filter.with_resample_threshold(f64::NAN);
-        let update = filter.update(&DRIFTING, &Vector1::new(0.0));
-        assert_eq!(update.err(), Some(FilterError::InvalidArgument));
-        assert_eq!(filter.belief(), &before);
+        assert_eq!(
+            filter.with_resample_threshold(f64::NAN).err(),
+            Some(FilterError::InvalidArgument)
+        );
 
         // The model fails for the second particle only, after the first has moved.
         let particles = [0_usize, 1].map(|mode| Particle {
@@ -4244,8 +4248,10 @@ mod tests {
     fn shared_covariance_rules_out_impossibly_distant_particles() {
         for matrix in [0.0, 1.0] {
             let model = Drifting { matrix, ..DRIFTING };
-            let mut filter = drifters([(0.5, 0.0), (1e200, 0.0)]).with_resample_threshold(0.0);
-            let mut alone = drifters([(0.5, 0.0)]).with_resample_threshold(0.0);
+            let mut filter = drifters([(0.5, 0.0), (1e200, 0.0)])
+                .with_resample_threshold(0.0)
+                .unwrap();
+            let mut alone = drifters([(0.5, 0.0)]).with_resample_threshold(0.0).unwrap();
             let distant = filter.particles()[1].state.clone();
             filter.update(&model, &Vector1::new(0.0)).unwrap();
             alone.update(&model, &Vector1::new(0.0)).unwrap();

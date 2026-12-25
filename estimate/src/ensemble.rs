@@ -321,10 +321,10 @@ where
     /// use estimate::manifold::MeanOptions;
     /// # use estimate::nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
-    /// let options = MeanOptions { tolerance: 1e-12, max_iterations: 50 };
+    /// let options = MeanOptions::new(1e-12, 50)?;
     /// let filter = EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(1.0)], Pcg64Mcg::new(0))?
     ///     .with_mean_options(options);
-    /// assert_eq!(filter.mean_options().max_iterations, 50);
+    /// assert_eq!(filter.mean_options().max_iterations(), 50);
     /// # Ok::<(), FilterError>(())
     /// ```
     #[must_use]
@@ -410,7 +410,7 @@ where
     /// # use estimate::nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
     /// let filter = EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(1.0)], Pcg64Mcg::new(0))?;
-    /// assert_eq!(filter.mean_options().max_iterations, 20);
+    /// assert_eq!(filter.mean_options().max_iterations(), 20);
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn mean_options(&self) -> &MeanOptions<T> {

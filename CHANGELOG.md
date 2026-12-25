@@ -24,6 +24,19 @@ minor version bump (0.x) may contain breaking changes.
 - Worked example `tracking_shared`: two trackers that send each other their estimates.
 - Worked example `navigation_anomaly`: navigation on an anomaly map, and the benchmark of the two filters.
 
+### Changed
+
+- **Breaking:** `with_resample_threshold` of the particle filters returns a `Result` and refuses NaN with
+  `InvalidArgument` (#152). Before, every update failed instead. Add a `?` to the call.
+- **Breaking:** `MeanOptions` has private fields, and `MeanOptions::new(tolerance, max_iterations)?` refuses a
+  tolerance that is negative or not finite, and zero iterations (#152). Write that instead of the struct
+  literal, and `tolerance()` and `max_iterations()` to read them. `MeanError` has the new variant
+  `InvalidArgument` for it.
+- **Breaking:** `fusion::StepReport` is `#[non_exhaustive]` (#152). Reading its fields is unchanged; a pattern on
+  it needs a `..`.
+- `ParticleFilter` implements `PartialEq` and `Eq`, as the other filters do.
+- CONTRIBUTING.md says what a release may change.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
