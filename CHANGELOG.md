@@ -32,6 +32,9 @@ minor version bump (0.x) may contain breaking changes.
   tolerance that is negative or not finite, and zero iterations (#152). Write that instead of the struct
   literal, and `tolerance()` and `max_iterations()` to read them. `MeanError` has the new variant
   `InvalidArgument` for it.
+- A setting out of its range is `InvalidArgument` everywhere (#152): `UnscentedParameters::new`,
+  `EnsembleKalmanFilter::with_inflation` and `DelayedHorizon::with_correction_gain` returned `NonFinite` or
+  `NotPositiveDefinite`.
 - **Breaking:** `fusion::StepReport` is `#[non_exhaustive]` (#152). Reading its fields is unchanged; a pattern on
   it needs a `..`.
 - `ParticleFilter` implements `PartialEq` and `Eq`, as the other filters do.

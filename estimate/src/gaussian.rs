@@ -816,7 +816,7 @@ where
 ///
 /// let parameters = UnscentedParameters::<f64>::default();
 /// assert_eq!((parameters.spread(), parameters.distribution_correction(), parameters.secondary_scaling()), (1.0, 2.0, 0.0));
-/// assert_eq!(UnscentedParameters::new(0.0, 2.0, 0.0), Err(FilterError::NotPositiveDefinite));
+/// assert_eq!(UnscentedParameters::new(0.0, 2.0, 0.0), Err(FilterError::InvalidArgument));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnscentedParameters<T> {
@@ -853,8 +853,7 @@ impl<T: RealField> UnscentedParameters<T> {
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] if $\alpha \le 0$, and [`FilterError::NonFinite`] for
-    /// a NaN or infinite parameter.
+    /// [`FilterError::InvalidArgument`] if $\alpha \le 0$, or for a NaN or infinite parameter.
     ///
     /// The weights also depend on $n$, which is not known here, so the filter checks them at each
     /// step. It returns [`FilterError::NotPositiveDefinite`] if $n + \kappa \le 0$, and
@@ -872,17 +871,16 @@ impl<T: RealField> UnscentedParameters<T> {
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(spread: T, distribution_correction: T, secondary_scaling: T) -> Result<Self, FilterError> {
-        if !(spread.is_finite() && distribution_correction.is_finite() && secondary_scaling.is_finite()) {
-            return Err(FilterError::NonFinite);
+        let finite = spread.is_finite() && distribution_correction.is_finite() && secondary_scaling.is_finite();
+        if finite && spread > T::zero() {
+            Ok(Self {
+                spread,
+                distribution_correction,
+                secondary_scaling,
+            })
+        } else {
+            Err(FilterError::InvalidArgument)
         }
-        if spread <= T::zero() {
-            return Err(FilterError::NotPositiveDefinite);
-        }
-        Ok(Self {
-            spread,
-            distribution_correction,
-            secondary_scaling,
-        })
     }
 
     /// The spread $\alpha$.
