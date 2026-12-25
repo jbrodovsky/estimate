@@ -17,6 +17,11 @@ minor version bump (0.x) may contain breaking changes.
   `SharedLinearProcess` and a `SharedLinearMeasurement`, which cannot express a matrix that depends on the
   particle. `SharedStep::uncoupled` is the step of a model without coupling, such as a discrete mode.
   `PerParticle` runs the same models in `RaoBlackwellizedParticleFilter`.
+- Covariance intersection (#150): `Gaussian::intersect` fuses two estimates whose correlation isn't known, such
+  as those of two filters that have exchanged data, without becoming too sure. `KalmanFilter::intersect` and
+  `UnscentedKalmanFilter::intersect` fuse such an estimate into a filter. `Gaussian::new` makes a belief from
+  a received mean and covariance.
+- Worked example `tracking_shared`: two trackers that send each other their estimates.
 - Worked example `navigation_anomaly`: navigation on an anomaly map, and the benchmark of the two filters.
 
 ## [0.5.0] - 2026-12-23
