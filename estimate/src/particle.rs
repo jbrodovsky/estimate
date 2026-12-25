@@ -360,7 +360,7 @@ impl<T: RealField> UpdateReport for ParticleReport<T> {
 /// assert!(near(0.0) > 50 && near(PI).max(near(-PI)) > 50);
 /// # Ok::<(), FilterError>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParticleFilter<X: Manifold, S, R>
 where
     DefaultAllocator: Allocator<X::Dim>,
@@ -464,8 +464,7 @@ where
     /// Sets when to resample: after an update with $N_{\text{eff}} < \text{threshold} \cdot N$.
     ///
     /// `0` or less never resamples; `1` or more resamples after every update, even when the weights
-    /// are equal. The default is `0.5`. NaN is not a threshold: every update then fails with
-    /// [`FilterError::InvalidArgument`].
+    /// are equal. The default is `0.5`.
     ///
     /// # Arguments
     ///
@@ -475,6 +474,10 @@ where
     ///
     /// The filter, with the new threshold.
     ///
+    /// # Errors
+    ///
+    /// [`FilterError::InvalidArgument`] for NaN.
+    ///
     /// # Examples
     ///
     /// ```
@@ -483,14 +486,13 @@ where
     /// # use nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
     /// let particles = [Particle::new(Vector1::new(0.0)); 8];
-    /// let filter = ParticleFilter::new(particles, Pcg64Mcg::new(0))?.with_resample_threshold(0.3);
+    /// let filter = ParticleFilter::new(particles, Pcg64Mcg::new(0))?.with_resample_threshold(0.3)?;
     /// assert_eq!(filter.resample_threshold(), 0.3);
     /// # Ok::<(), FilterError>(())
     /// ```
-    #[must_use]
-    pub fn with_resample_threshold(mut self, threshold: T) -> Self {
-        self.resample_threshold = threshold;
-        self
+    pub fn with_resample_threshold(mut self, threshold: T) -> Result<Self, FilterError> {
+        self.resample_threshold = checked_resample_threshold(threshold)?;
+        Ok(self)
     }
 
     /// Sets how the weighted manifold mean behind [`Estimate::estimate`] converges.
@@ -511,7 +513,7 @@ where
     /// # use estimate::particle::{Particle, ParticleFilter};
     /// # use nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
-    /// let options = MeanOptions { tolerance: 1e-12, max_iterations: 50 };
+    /// let options = MeanOptions::new(1e-12, 50)?;
     /// let particles = [Particle::new(Vector1::new(0.0)); 8];
     /// let filter = ParticleFilter::new(particles, Pcg64Mcg::new(0))?.with_mean_options(options);
     /// assert_eq!(filter.mean_options(), &options);
@@ -579,7 +581,7 @@ where
     /// # use nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
     /// let filter = ParticleFilter::new([Particle::new(Vector1::new(0.0))], Pcg64Mcg::new(0))?;
-    /// assert_eq!(filter.mean_options().max_iterations, 20);
+    /// assert_eq!(filter.mean_options().max_iterations(), 20);
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn mean_options(&self) -> &MeanOptions<T> {
@@ -967,8 +969,7 @@ fn largest_log_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> Result<T
 ///
 /// # Errors
 ///
-/// [`FilterError::Degenerate`] if no weight is left, and [`FilterError::InvalidArgument`] for a NaN
-/// threshold.
+/// [`FilterError::Degenerate`] if no weight is left.
 pub(crate) fn settle_weights<T, X, S, R>(
     mut weighted: S,
     resampling: Resampling,
@@ -984,7 +985,7 @@ where
     let log_likelihood = normalize(weighted.as_mut())?;
     let effective_sample_size = effective_sample_size(weighted.as_ref());
     let count = count_as_scalar::<T>(weighted.as_ref().len())?;
-    let resampled = resampling_is_due(&effective_sample_size, threshold, &count)?;
+    let resampled = resampling_is_due(&effective_sample_size, threshold, &count);
     if resampled {
         weighted = resample(&weighted, resampling, rng)?;
     }
@@ -1048,21 +1049,23 @@ pub(crate) fn highest_weight<X, T: RealField>(particles: &[Particle<X, T>]) -> R
 ///
 /// A threshold of one or more is always due and one of zero or less never, by definition: rounding
 /// can put the $N_{\text{eff}}$ of equal weights on either side of $N$.
+pub(crate) fn resampling_is_due<T: RealField>(effective_sample_size: &T, threshold: &T, count: &T) -> bool {
+    if *threshold >= T::one() {
+        true
+    } else {
+        *threshold > T::zero() && *effective_sample_size < threshold.clone() * count.clone()
+    }
+}
+
+/// A resampling threshold, unless it is NaN. $\pm\infty$ are thresholds: always and never.
 ///
 /// # Errors
 ///
-/// [`FilterError::InvalidArgument`] for a NaN threshold.
-pub(crate) fn resampling_is_due<T: RealField>(
-    effective_sample_size: &T,
-    threshold: &T,
-    count: &T,
-) -> Result<bool, FilterError> {
-    if *threshold >= T::one() {
-        Ok(true)
-    } else if *threshold > T::zero() {
-        Ok(*effective_sample_size < threshold.clone() * count.clone())
-    } else if *threshold <= T::zero() {
-        Ok(false)
+/// [`FilterError::InvalidArgument`] for NaN.
+pub(crate) fn checked_resample_threshold<T: RealField>(threshold: T) -> Result<T, FilterError> {
+    // Only NaN compares with nothing.
+    if threshold.partial_cmp(&T::zero()).is_some() {
+        Ok(threshold)
     } else {
         Err(FilterError::InvalidArgument)
     }
@@ -1334,13 +1337,14 @@ mod tests {
     fn resampling_follows_the_threshold() {
         let (_, sensor) = random_walk();
         // Never resample: weights stay unequal.
-        let mut filter = two_particles().with_resample_threshold(0.0);
+        let mut filter = two_particles().with_resample_threshold(0.0).unwrap();
         let report = filter.update(&sensor, &Vector1::new(1.0)).unwrap();
         assert!(!report.resampled());
         assert!(filter.effective_sample_size() < 2.0);
         // Always resample: weights reset to 1/N.
         let mut filter = two_particles()
             .with_resample_threshold(2.0)
+            .unwrap()
             .with_resampling(Resampling::Stratified);
         assert!(filter.update(&sensor, &Vector1::new(1.0)).unwrap().resampled());
         assert!((filter.effective_sample_size() - 2.0).abs() < 1e-12);
@@ -1360,7 +1364,7 @@ mod tests {
                 (-1.0, false),
                 (f64::NEG_INFINITY, false),
             ] {
-                let mut filter = filter.clone().with_resample_threshold(threshold);
+                let mut filter = filter.clone().with_resample_threshold(threshold).unwrap();
                 let report = filter.update(&sensor, &Vector1::new(1.0)).unwrap();
                 assert_eq!(report.resampled(), expected, "N = {count}, threshold {threshold}");
             }
@@ -1369,14 +1373,10 @@ mod tests {
 
     #[test]
     fn a_nan_threshold_is_an_error() {
-        let (_, sensor) = random_walk();
-        let mut filter = two_particles().with_resample_threshold(f64::NAN);
-        let before = *filter.belief();
         assert_eq!(
-            filter.update(&sensor, &Vector1::new(1.0)).unwrap_err(),
+            two_particles().with_resample_threshold(f64::NAN).unwrap_err(),
             FilterError::InvalidArgument
         );
-        assert_eq!(*filter.belief(), before);
     }
 
     #[test]

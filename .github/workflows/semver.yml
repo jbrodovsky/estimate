@@ -5,9 +5,9 @@ name: Semver
 # - On every pull request, cargo-semver-checks compares each publishable crate against its latest
 #   release on crates.io. A crate that has never been published has no baseline and is skipped.
 #   Crates with `publish = false` (xtask, the examples crate) are never checked.
-# - Every week, look for a nalgebra release that the workspace requirement does not accept. nalgebra
-#   is part of the public API, so moving to it is a breaking change for `estimate` (see "Versioning"
-#   in CONTRIBUTING.md). Opens an issue, or updates the open one.
+# - Every week, look for a release of nalgebra or rand_core that the workspace requirement does not
+#   accept. Both are part of the public API, so moving to it is a breaking change for `estimate` (see
+#   "Versioning" in CONTRIBUTING.md). Opens an issue, or updates the open one.
 
 on:
   pull_request:
@@ -67,10 +67,16 @@ jobs:
         if: steps.crates.outputs.args != ''
         run: cargo semver-checks ${{ steps.crates.outputs.args }}
 
-  nalgebra-release:
-    name: new nalgebra release
+  public-dependency-release:
+    name: new ${{ matrix.dependency }} release
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dependency: [nalgebra, rand_core]
+    env:
+      DEPENDENCY: ${{ matrix.dependency }}
     permissions:
       contents: read
       issues: write
@@ -81,18 +87,18 @@ jobs:
       - name: Compare the requirement with the latest release
         id: compare
         run: |
-          # The requirement `estimate` declares, e.g. "^0.35". nalgebra is also a dev-dependency
-          # (with `std`), so take only the normal dependency, whose `kind` is null: a second line
+          # The requirement `estimate` declares, e.g. "^0.35". The crate may also be a dev-dependency
+          # (nalgebra is, with `std`), so take only the normal dependency, whose `kind` is null: a second line
           # here would be an invalid `$GITHUB_OUTPUT` entry.
-          requirement=$(cargo metadata --no-deps --format-version 1 | jq -r '
+          requirement=$(cargo metadata --no-deps --format-version 1 | jq -r --arg name "$DEPENDENCY" '
             .packages[] | select(.name == "estimate")
-            | .dependencies[] | select(.name == "nalgebra" and .kind == null) | .req')
+            | .dependencies[] | select(.name == $name and .kind == null) | .req')
           if [ -z "$requirement" ] || [ "$(wc -l <<< "$requirement")" -ne 1 ]; then
-            echo "::error::Expected one normal nalgebra dependency in estimate, found: '$requirement'."
+            echo "::error::Expected one normal $DEPENDENCY dependency in estimate, found: '$requirement'."
             exit 1
           fi
           latest=$(curl -sf -A "${{ github.repository }} semver CI" \
-            https://crates.io/api/v1/crates/nalgebra | jq -r '.crate.max_stable_version')
+            "https://crates.io/api/v1/crates/$DEPENDENCY" | jq -r '.crate.max_stable_version')
           current=${requirement#^}
           # Cargo's compatibility rule: the leftmost non-zero component must match.
           compatibility_key() {
@@ -101,7 +107,7 @@ jobs:
           }
           echo "requirement $requirement, latest $latest"
           if [ "$(compatibility_key "$current")" = "$(compatibility_key "$latest")" ]; then
-            echo "::notice::nalgebra $latest is accepted by $requirement."
+            echo "::notice::$DEPENDENCY $latest is accepted by $requirement."
           else
             echo "breaking=true" >> "$GITHUB_OUTPUT"
           fi
@@ -114,15 +120,15 @@ jobs:
           REQUIREMENT: ${{ steps.compare.outputs.requirement }}
           LATEST: ${{ steps.compare.outputs.latest }}
         run: |
-          label=nalgebra-update
+          label="$DEPENDENCY-update"
           gh label create "$label" --color 1d76db --force \
-            --description "A semver-incompatible nalgebra release is out"
-          title="Update nalgebra to $LATEST (breaking release for estimate)"
-          body="nalgebra $LATEST is out, and the workspace requires \`nalgebra = \"$REQUIREMENT\"\`, which does not accept it.
+            --description "A semver-incompatible $DEPENDENCY release is out"
+          title="Update $DEPENDENCY to $LATEST (breaking release for estimate)"
+          body="$DEPENDENCY $LATEST is out, and the workspace requires \`$DEPENDENCY = \"$REQUIREMENT\"\`, which does not accept it.
 
-          nalgebra types are part of \`estimate\`'s public API and \`estimate::nalgebra\` re-exports the crate, so moving to it is a breaking change for \`estimate\`: a minor bump while 0.x, a major bump after 1.0. See \"Versioning\" in CONTRIBUTING.md.
+          Its types are part of \`estimate\`'s public API and \`estimate::$DEPENDENCY\` re-exports the crate, so moving to it is a breaking change for \`estimate\`: a minor bump while 0.x, a major bump after 1.0. See \"Versioning\" in CONTRIBUTING.md.
 
-          Opened by the \`Semver\` workflow; it updates this issue when a newer nalgebra comes out."
+          Opened by the \`Semver\` workflow; it updates this issue when a newer $DEPENDENCY comes out."
           existing=$(gh issue list --label "$label" --state open --json number --jq '.[0].number')
           if [ -n "$existing" ]; then
             gh issue edit "$existing" --title "$title" --body "$body"

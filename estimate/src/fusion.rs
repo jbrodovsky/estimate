@@ -2044,6 +2044,7 @@ pub trait PropagateEstimate<F: Filter>: Models<F> {
 /// assert_eq!((report.fused, report.rejected, report.advanced), (0, 0, false));
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StepReport {
     /// Whether the delayed filter advanced (it waits until `D` inputs are buffered).
     pub advanced: bool,
@@ -2439,7 +2440,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NonFinite`] unless $0 < \tau \le 1$.
+    /// [`FilterError::InvalidArgument`] unless $0 < \tau \le 1$.
     ///
     /// # Examples
     ///
@@ -2475,7 +2476,7 @@ where
             self.correction_gain = correction_gain;
             Ok(self)
         } else {
-            Err(FilterError::NonFinite)
+            Err(FilterError::InvalidArgument)
         }
     }
 
@@ -4183,18 +4184,13 @@ mod tests {
                 rejected: 1
             }
         );
-        assert!(
-            DelayedHorizon::<_, _, u32, 2, 1>::new(start_filter(), Tracking::new(), 0)
-                .unwrap()
-                .with_correction_gain(0.0)
-                .is_err()
-        );
-        assert!(
-            DelayedHorizon::<_, _, u32, 2, 1>::new(start_filter(), Tracking::new(), 0)
-                .unwrap()
-                .with_correction_gain(1.5)
-                .is_err()
-        );
+        for outside in [0.0, 1.5, f64::NAN] {
+            let estimator = DelayedHorizon::<_, _, u32, 2, 1>::new(start_filter(), Tracking::new(), 0).unwrap();
+            assert_eq!(
+                estimator.with_correction_gain(outside).err(),
+                Some(FilterError::InvalidArgument)
+            );
+        }
         assert!(std::format!("{delayed:?}").starts_with("DelayedHorizon"));
         assert_eq!(delayed.models(), &Tracking::new());
         assert_eq!((delayed.time(), delayed.correction_gain()), (4, 1.0));

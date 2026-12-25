@@ -817,7 +817,7 @@ where
 ///
 /// let parameters = UnscentedParameters::<f64>::default();
 /// assert_eq!((parameters.spread(), parameters.distribution_correction(), parameters.secondary_scaling()), (1.0, 2.0, 0.0));
-/// assert_eq!(UnscentedParameters::new(0.0, 2.0, 0.0), Err(FilterError::NotPositiveDefinite));
+/// assert_eq!(UnscentedParameters::new(0.0, 2.0, 0.0), Err(FilterError::InvalidArgument));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnscentedParameters<T> {
@@ -854,8 +854,7 @@ impl<T: RealField> UnscentedParameters<T> {
     ///
     /// # Errors
     ///
-    /// [`FilterError::NotPositiveDefinite`] if $\alpha \le 0$, and [`FilterError::NonFinite`] for
-    /// a NaN or infinite parameter.
+    /// [`FilterError::InvalidArgument`] if $\alpha \le 0$, or for a NaN or infinite parameter.
     ///
     /// The weights also depend on $n$, which is not known here, so the filter checks them at each
     /// step. It returns [`FilterError::NotPositiveDefinite`] if $n + \kappa \le 0$, and
@@ -873,17 +872,16 @@ impl<T: RealField> UnscentedParameters<T> {
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(spread: T, distribution_correction: T, secondary_scaling: T) -> Result<Self, FilterError> {
-        if !(spread.is_finite() && distribution_correction.is_finite() && secondary_scaling.is_finite()) {
-            return Err(FilterError::NonFinite);
+        let finite = spread.is_finite() && distribution_correction.is_finite() && secondary_scaling.is_finite();
+        if finite && spread > T::zero() {
+            Ok(Self {
+                spread,
+                distribution_correction,
+                secondary_scaling,
+            })
+        } else {
+            Err(FilterError::InvalidArgument)
         }
-        if spread <= T::zero() {
-            return Err(FilterError::NotPositiveDefinite);
-        }
-        Ok(Self {
-            spread,
-            distribution_correction,
-            secondary_scaling,
-        })
     }
 
     /// The spread $\alpha$.
@@ -1442,7 +1440,7 @@ where
     /// use estimate::manifold::MeanOptions;
     /// use estimate::nalgebra::{Matrix2, Vector2};
     ///
-    /// let options = MeanOptions { tolerance: 1e-12, max_iterations: 50 };
+    /// let options = MeanOptions::new(1e-12, 50)?;
     /// let filter = Ukf::new(Vector2::new(0.0, 0.0), Dense::new(Matrix2::identity())?)?.with_mean_options(options);
     /// assert_eq!(filter.mean_options(), &options);
     /// # Ok::<(), FilterError>(())
@@ -1559,7 +1557,7 @@ where
     /// # use estimate::gaussian::Ukf;
     /// # use estimate::nalgebra::{Matrix1, Vector1};
     /// let filter = Ukf::new(Vector1::new(0.0), Dense::new(Matrix1::new(1.0))?)?;
-    /// assert_eq!(filter.mean_options().max_iterations, 20);
+    /// assert_eq!(filter.mean_options().max_iterations(), 20);
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn mean_options(&self) -> &MeanOptions<T> {
@@ -3552,10 +3550,7 @@ mod tests {
         let mean = Attitude::from_rotation_vector(&Vector3::zeros());
         let mut filter = Ukf::new(mean, Dense::new(Matrix3::identity() * 0.8).unwrap())
             .unwrap()
-            .with_mean_options(MeanOptions {
-                tolerance: 1e-14,
-                max_iterations: 1,
-            });
+            .with_mean_options(MeanOptions::new(1e-14, 1).unwrap());
         let before = filter.clone();
         // h(𝒳ᵢ) averages to a shorter vector than h(x), so one step cannot confirm the mean.
         let gravity = VectorSensor(Vector3::new(0.0, 0.0, 1.0));

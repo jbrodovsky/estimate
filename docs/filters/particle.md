@@ -43,7 +43,7 @@ concentrates the weight on few particles; more particles or a broader likelihood
 | Builder | Default | Purpose |
 |---|---|---|
 | `with_resampling(Resampling::..)` | `Systematic` | also `Stratified`, `Multinomial`, `Residual`; all $O(N)$ |
-| `with_resample_threshold(t)` | `0.5` | resample when $N_{\text{eff}} < t N$; `0` or less never, `1` or more always, and NaN makes every update an `InvalidArgument` error |
+| `with_resample_threshold(t)?` | `0.5` | resample when $N_{\text{eff}} < t N$; `0` or less never, `1` or more always; NaN is an `InvalidArgument` error |
 | `with_mean_options(..)` | as the UKF | convergence of the weighted manifold mean behind `estimate()` |
 
 `estimate()` is the weighted manifold mean; for a multimodal belief, `highest_weight_state()` is

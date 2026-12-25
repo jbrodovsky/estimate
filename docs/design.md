@@ -467,6 +467,16 @@ This page records the decisions that shape the code.
     - **Left out:** an estimate of only part of the state, which needs a weight chosen for $H$, and the
       ensemble, particle and information filters.
 
+38. **The API for v0.x (#152):** the crate stays 0.x while nalgebra and rand_core are (James, 2026-12-25). What a
+    release may change is in CONTRIBUTING.md, "Versioning". A pass over every public item left the structure as
+    it was, and changed these, all in one release:
+    - **A setting that can't work is refused when it is set,** not by every later update: `MeanOptions::new` and
+      `with_resample_threshold` return a `Result`, as `with_inflation`, `UnscentedParameters::new` and `Gate::new`
+      already did, and the error is `InvalidArgument` for all of them. On a vehicle, setup is the time to find out.
+    - **`MeanOptions` has private fields** and `StepReport` is `#[non_exhaustive]`, so that a field can be added
+      without a break. The other structs with public fields are the terms of an equation, which the user's model
+      fills in (`LinearStep`, `Particle`, ...): these stay open on purpose, and a new term would be a break anyway.
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,

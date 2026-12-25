@@ -34,7 +34,7 @@ filter that returns an error **leaves its belief unchanged**.
 | `OutsideHorizon`      | a late measurement is older than `Rollback`'s history                |
 | `UnalignedTime`       | a measurement's time is not one the filter stepped to, and the wrapper does not [split steps](../filters/fusion.md#times-between-predicts) |
 | `BufferFull`          | `DelayedHorizon` has no free measurement slot                        |
-| `InvalidArgument`     | a call to `consistency` or `gate` is wrong, such as a probability outside (0, 1), or a particle filter's resampling threshold is NaN |
+| `InvalidArgument`     | a call to `consistency` or `gate` is wrong, or a setting is one no filter can work with, such as a probability outside (0, 1) or a NaN as a particle filter's resampling threshold |
 
 The enum is `#[non_exhaustive]`, so match with a `_` arm.
 

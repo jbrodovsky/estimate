@@ -280,7 +280,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::NonFinite`] unless $\gamma$ is finite and at least 1.
+    /// [`FilterError::InvalidArgument`] unless $\gamma$ is finite and at least 1.
     ///
     /// # Examples
     ///
@@ -291,7 +291,7 @@ where
     /// # use rand_pcg::Pcg64Mcg;
     /// let filter = EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(1.0)], Pcg64Mcg::new(0))?;
     /// assert_eq!(filter.clone().with_inflation(1.05)?.inflation(), 1.05);
-    /// assert!(filter.with_inflation(0.9).is_err());
+    /// assert!(matches!(filter.with_inflation(0.9), Err(FilterError::InvalidArgument)));
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn with_inflation(mut self, inflation: T) -> Result<Self, FilterError> {
@@ -299,7 +299,7 @@ where
             self.inflation = inflation;
             Ok(self)
         } else {
-            Err(FilterError::NonFinite)
+            Err(FilterError::InvalidArgument)
         }
     }
 
@@ -321,10 +321,10 @@ where
     /// use estimate::manifold::MeanOptions;
     /// # use estimate::nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
-    /// let options = MeanOptions { tolerance: 1e-12, max_iterations: 50 };
+    /// let options = MeanOptions::new(1e-12, 50)?;
     /// let filter = EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(1.0)], Pcg64Mcg::new(0))?
     ///     .with_mean_options(options);
-    /// assert_eq!(filter.mean_options().max_iterations, 50);
+    /// assert_eq!(filter.mean_options().max_iterations(), 50);
     /// # Ok::<(), FilterError>(())
     /// ```
     #[must_use]
@@ -410,7 +410,7 @@ where
     /// # use estimate::nalgebra::Vector1;
     /// # use rand_pcg::Pcg64Mcg;
     /// let filter = EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(1.0)], Pcg64Mcg::new(0))?;
-    /// assert_eq!(filter.mean_options().max_iterations, 20);
+    /// assert_eq!(filter.mean_options().max_iterations(), 20);
     /// # Ok::<(), FilterError>(())
     /// ```
     pub const fn mean_options(&self) -> &MeanOptions<T> {
@@ -1147,7 +1147,10 @@ mod tests {
         assert!((filter.covariance().unwrap() - before * 4.0).norm() < 1e-12);
         assert!((filter.estimate().unwrap() - Vector1::new(1.0)).norm() < 1e-12);
         assert_eq!(filter.belief().len(), 3);
-        assert!(filter.clone().with_inflation(f64::NAN).is_err());
+        assert_eq!(
+            filter.clone().with_inflation(f64::NAN).unwrap_err(),
+            FilterError::InvalidArgument
+        );
     }
 
     /// Every pair of components of a nonlinear measurement, with correlated noise.
