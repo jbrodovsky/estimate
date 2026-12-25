@@ -24,9 +24,11 @@
 //! [`chi_squared_bounds`] has exactly the probability it is given if every sample is
 //! $\chi^2$-distributed and the samples are **independent**.
 //!
-//! Each sample is $\chi^2$-distributed if the models are linear, the noise is Gaussian, white and
-//! independent between process, sensors and prior, the model and the initial belief are the true
-//! ones, every measurement is fused, without a gate, and no sample is left out for its value. Then:
+//! Each sample is $\chi^2$-distributed if the models are linear and the true ones, the true initial
+//! state is Gaussian with the mean and covariance of the initial belief, the noise is Gaussian, white
+//! and independent between process, sensors and initial state, every measurement is fused, without a
+//! gate, and no sample is left out for its value. The right mean and covariance alone are not enough:
+//! if the initial state is $-1$ or $+1$ with equal chances, its first NEES is always 1. Then:
 //!
 //! - The NIS over the steps of one run: independent.
 //! - The NEES at one step over many independent runs: independent.
@@ -38,8 +40,9 @@
 //! a curved manifold or a nonlinear model makes the distribution approximate: close when the errors are
 //! small compared with the curvature, and not otherwise. Coloured noise, a bias, or smoothed or repeated
 //! readings correlate the NIS from step to step, so its average spreads wider. The NIS of only the
-//! readings that a gate accepted is cut off at the threshold, so its average is too low: count the
-//! rejected ones too. And an average inside the bounds does not prove that a filter is consistent,
+//! readings that passed a gate is cut off at the threshold, so its average is too low: count the
+//! rejected ones too. Even then a rejection, and any recovery from it, changes the predictions that
+//! follow. And an average inside the bounds does not prove that a filter is consistent,
 //! because two mistakes can cancel.
 //!
 //! # Cost
@@ -213,9 +216,9 @@ where
 /// ```
 ///
 /// The NIS of a measurement of dimension $m$ is below $\chi^2_m(p)$ with probability $p$ in a linear
-/// Gaussian filter with the right model, so this is the threshold for a gate that passes that share
-/// of good measurements. In any other filter the share is approximate; see the
-/// [module docs](self#when-the-bounds-hold).
+/// Gaussian filter with the right model and no gate, so this is the threshold for a gate that passes a
+/// good measurement with that probability. In any other filter, and after a gate's first rejection, the
+/// probability is approximate; see the [module docs](self#when-the-bounds-hold).
 ///
 /// Found by Newton's method, on $1 - P$ if $p$ is above 1/2. Use it for setup, not for every step.
 ///

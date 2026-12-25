@@ -75,12 +75,16 @@ too small. One below them suggests that it is underconfident. How strongly depen
 The bounds have exactly the probability you ask for when **all** of this holds:
 
 - the process and the measurement are linear,
-- the noise is Gaussian, white, and independent between process, sensors and prior,
-- the model's matrices, its noise covariances and the filter's initial mean and covariance are the true ones,
+- the true initial state is Gaussian, with the mean and covariance that the filter starts from,
+- the noise is Gaussian, white, and independent between process, sensors and the initial state,
+- the model's matrices and its noise covariances are the true ones,
 - every measurement is fused, without a gate, and no NIS is left out for its value,
 - the samples you average are independent.
 
-Under the first four, a Kalman filter's NIS is $\chi^2_m$ and its NEES is $\chi^2_n$. The NIS values over
+The right mean and covariance are not enough for the initial state. If it is −1 or +1 with equal chances,
+its mean is 0 and its variance 1, but the first NEES of a filter that starts there is always 1.
+
+Under the first five, a Kalman filter's NIS is $\chi^2_m$ and its NEES is $\chi^2_n$. The NIS values over
 the steps of a run are then independent, and so are the NEES values at one step over many runs. The NEES
 values over the steps of **one** run are not: the error at one step carries over to the next, so even this
 filter's average falls outside the bounds more often than they say.
@@ -94,7 +98,7 @@ Anywhere else the bounds are a yardstick, and their probability is not a confide
 | EKF, UKF, EnKF, or any nonlinear model or state on a manifold | the errors are not exactly Gaussian and the covariance is an approximation. With mild nonlinearity and small errors the bounds are close; with a poor prior or a strong curvature they are not |
 | a wrong model or wrong noise | neither the size of the statistics nor their independence is as assumed. That is what the check is there to find, but the average can also land inside by chance, when two mistakes cancel |
 | correlated measurements: coloured noise, a constant bias, smoothed or repeated readings | the NIS values are correlated, so their average spreads wider than the bounds, or sits off the expected value |
-| a gate | the accepted readings alone have a NIS cut off at the threshold, so their average is too low. Count the rejected ones too. Even then a filter that has gone without a good reading is a little more wrong at the next one |
+| a gate | the readings that pass it have a NIS cut off at the threshold, so their average is too low. Count the rejected ones too. Even then the statistics are those of a filter that the gate has changed: see [Outliers](#outliers) |
 
 So look at more than one number. An average inside its bounds does not prove a filter consistent, and one
 just outside does not prove a nonlinear filter broken. In a simulation, compare filters on the same runs,
@@ -110,10 +114,19 @@ between the sensor and the filter, one per sensor:
 --8<-- "estimate/tests/filters_guide.rs:gate"
 ```
 
-The gate compares the NIS with the $\chi^2$ quantile for the measurement's dimension. The share of good
-readings that pass is exactly that probability only [under the same conditions](#when-the-bounds-are-exact);
-for other filters it is approximate, so count the rejections on data you trust. The gate never looks
-at the state, so it works with any filter that reports a NIS (KF, EKF, UKF, EnKF) and any manifold.
+The gate compares the NIS with the $\chi^2$ quantile for the measurement's dimension. The probability you
+choose is that of one test: a good reading passes with exactly that chance if the prediction it is compared
+with is Gaussian with the covariance the filter reports. A filter without a gate, [under the conditions
+above](#when-the-bounds-are-exact), has such predictions at every step.
+
+The share that passes over a run of the gated filter is another number, because each rejection changes the
+predictions after it, and it can move either way. A good reading is rejected when the prediction is off, and
+without that reading it stays off, so the next one is more likely to fail too. Inflation makes the filter less
+sure, which lowers the NIS of the next readings, so more of them pass. Count the rejections on data you
+trust.
+
+The gate never looks at the state, so it works with any filter that reports a NIS (KF, EKF, UKF, EnKF) and
+any manifold.
 You choose the probability: a higher one loses fewer good readings and lets larger outliers in.
 
 **Choose a recovery.** A gate cannot tell a bad reading from a bad filter. A filter that is wrong and
@@ -164,8 +177,8 @@ Until its window is full a monitor is `Undecided`, which is not the same as heal
 the chance that a consistent filter passes one look at a full window, exactly so only [for a linear
 Gaussian filter with the right model](#when-the-bounds-are-exact). For any other, set the probability from
 runs that you know to be good. A monitor read after every update
-looks many times, so expect an occasional false alarm, and slightly more behind a tight gate. The
-checks count updates, not seconds: noticing that a sensor has gone silent takes your own clock.
+looks many times, so expect an occasional false alarm. A tight gate changes how often, by
+changing the predictions. The checks count updates, not seconds: noticing that a sensor has gone silent takes your own clock.
 
 An overconfident filter can pass `UncertaintyLimits` and be far off, so use both checks. Around
 `Rollback` or `DelayedHorizon`, give the monitors the [reports](../filters/fusion.md#reports) that the

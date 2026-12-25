@@ -39,12 +39,18 @@
 //!
 //! # Choosing the probability
 //!
-//! A linear Gaussian filter with the right model rejects a fraction $1 - p$ of good readings; for any
-//! other filter that fraction is
-//! [approximate](crate::consistency#when-the-bounds-hold). In use it is a little more,
-//! because a filter that goes without a good reading is a little more wrong at the next one. A
-//! larger $p$ loses fewer good readings and lets larger outliers through. There is no default, because the right value depends on
-//! how common outliers are and what each kind of mistake costs.
+//! $p$ is the probability that one good reading passes, if the prediction it is compared with is
+//! Gaussian with the covariance that the filter reports. A linear Gaussian filter with the right model
+//! has [such predictions](crate::consistency#when-the-bounds-hold) until its gate first rejects a
+//! reading; for any other filter $p$ is approximate.
+//!
+//! The share that passes over a run is another number, since each rejection changes the predictions
+//! after it. It can be lower: a good reading is rejected when the prediction is off, and without that
+//! reading it stays off. It can be higher: inflation makes the filter less sure, which lowers the NIS
+//! of the next readings. Count the rejections on data you trust.
+//!
+//! A larger $p$ loses fewer good readings and lets larger outliers through. There is no default,
+//! because the right value depends on how common outliers are and what each kind of mistake costs.
 //!
 //! # Examples
 //!
@@ -418,8 +424,8 @@ impl<T: RealField, M: DimName> Gate<T, M> {
     ///
     /// # Arguments
     ///
-    /// * `probability` - The probability $p$ that a linear Gaussian filter accepts a good measurement,
-    ///   in $(0, 1)$.
+    /// * `probability` - The probability $p$ that one good measurement passes, in $(0, 1)$, if the
+    ///   filter's prediction of it is right; see the [module docs](self#choosing-the-probability).
     /// * `recovery` - What to do after a rejection.
     ///
     /// # Returns
