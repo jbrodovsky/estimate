@@ -291,7 +291,7 @@ where
     /// # use rand_pcg::Pcg64Mcg;
     /// let filter = EnsembleKalmanFilter::new([Vector1::new(0.0), Vector1::new(1.0)], Pcg64Mcg::new(0))?;
     /// assert_eq!(filter.clone().with_inflation(1.05)?.inflation(), 1.05);
-    /// assert_eq!(filter.with_inflation(0.9).unwrap_err(), FilterError::InvalidArgument);
+    /// assert!(matches!(filter.with_inflation(0.9), Err(FilterError::InvalidArgument)));
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn with_inflation(mut self, inflation: T) -> Result<Self, FilterError> {
