@@ -280,6 +280,142 @@ impl<X, C> Gaussian<X, C> {
     }
 }
 
+impl<T, X, C> Gaussian<X, C>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// A belief from its parts, such as an estimate received from another filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `mean` - The mean $x \in \mathcal{M}$.
+    /// * `covariance` - The covariance $P$, in the tangent space at $x$.
+    ///
+    /// # Returns
+    ///
+    /// The belief $\mathcal{N}(x, P)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if $x$ holds a NaN or $\pm\infty$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::gaussian::Gaussian;
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let received = Gaussian::new(Vector2::new(3.0, 1.0), Dense::new(Matrix2::identity())?)?;
+    /// assert_eq!(received.mean().x, 3.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
+        if is_finite(&mean) {
+            Ok(Self { mean, covariance })
+        } else {
+            Err(FilterError::NonFinite)
+        }
+    }
+
+    /// Fuses two estimates of the same state whose correlation isn't known: covariance intersection.
+    ///
+    /// Two filters that have exchanged data, or that share a sensor or a process, share some of their
+    /// errors. Fusing them as if they were independent counts that part twice, and the result is too
+    /// sure of itself. This fusion is safe for every correlation (Julier and Uhlmann, 1997). It is a
+    /// weighted sum of the two informations, with one weight $\omega \in [0, 1]$:
+    ///
+    /// ```math
+    /// \begin{aligned}
+    /// P^{-1} &= \omega P_a^{-1} + (1 - \omega) P_b^{-1}, \qquad e = x_b \boxminus x_a \\
+    /// x &= x_a \boxplus (1 - \omega)\, P P_b^{-1} e
+    /// \end{aligned}
+    /// ```
+    ///
+    /// If both inputs are honest, that is, if neither claims less than the covariance of its error, then
+    /// so is the result, for any $\omega$. The price is that it claims less than a fusion that knows the
+    /// correlation could. If the two are known to be independent, use an ordinary
+    /// [`Update`] instead.
+    ///
+    /// # Choice of the weight
+    ///
+    /// $\omega$ makes $\det P$ smallest, which does not depend on the units of the state, as the trace of
+    /// $P$ would. An estimate that adds nothing by that measure gets no weight, and the other comes back
+    /// exactly as it was. The search takes a fixed number of steps, each a Cholesky factorization and a
+    /// solve in $n$ dimensions.
+    ///
+    /// # On a manifold
+    ///
+    /// $P_b$ lives in the tangent space at $x_b$, so it is first moved to the one at $x_a$, and $P$ is
+    /// moved to the one at $x$. As in an EKF that is a first-order approximation, exact on $\mathbb{R}^n$:
+    /// the promise above holds as far as the errors are small compared with the curvature. The two means
+    /// must be closer than $\boxminus$ is unique, on $SO(3)$ less than half a turn.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other estimate $\mathcal{N}(x_b, P_b)$ of the same state.
+    ///
+    /// # Returns
+    ///
+    /// The fused belief $\mathcal{N}(x, P)$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NotPositiveDefinite`] if $P_a$ or $P_b$ has no Cholesky factor, as when part of the
+    /// state is known exactly, and [`FilterError::NonFinite`] if a result is not finite.
+    ///
+    /// # Examples
+    ///
+    /// Two robots know a beacon's position, each precisely along another axis. They have talked before,
+    /// so nobody knows how much of their errors they share:
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::gaussian::Gaussian;
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let own = Gaussian::new(Vector2::new(1.0, 9.0), Dense::new(Matrix2::new(1.0, 0.0, 0.0, 100.0))?)?;
+    /// let received = Gaussian::new(Vector2::new(8.0, 2.0), Dense::new(Matrix2::new(100.0, 0.0, 0.0, 1.0))?)?;
+    /// let fused = own.intersect(&received)?;
+    /// // Good along both axes, with twice the variance that independent estimates would give.
+    /// assert!((fused.mean() - Vector2::new(1.07, 2.07)).norm() < 0.01);
+    /// assert!((fused.covariance().dense() - Matrix2::identity() * 1.98).norm() < 0.01);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn intersect(&self, other: &Self) -> Result<Self, FilterError> {
+        self.covariance.square_root()?;
+        other.covariance.square_root()?;
+        let offset = other.mean.boxminus(&self.mean);
+        let own_covariance = self.covariance.dense();
+        let other_covariance = transport_covariance(self, other, &offset)?;
+        let weight = intersection_weight(&own_covariance, &other_covariance)?;
+        if weight == T::one() {
+            return Ok(self.clone());
+        }
+        if weight.is_zero() {
+            return Ok(other.clone());
+        }
+        // P M⁻¹ = (M⁻¹ P)ᵀ, since both are symmetric.
+        let factor = mixed_factor(&own_covariance, &other_covariance, &weight)?;
+        let own_share = factor.solve(&own_covariance).transpose();
+        let other_share = factor.solve(&other_covariance).transpose();
+        let covariance = intersection_covariance(
+            (&own_covariance, &own_share),
+            (&other_covariance, &other_share),
+            &weight,
+        );
+        let mean = self.mean.boxplus(&(own_share * offset * (T::one() - weight)));
+        let mut covariance = C::from_dense(covariance)?;
+        reset_covariance(&self.mean, &mean, &mut covariance)?;
+        Self::new(mean, covariance)
+    }
+}
+
 /// The Kalman filter on a manifold: one type that is the KF, the EKF and the ESKF.
 ///
 /// **There is no separate EKF type.** [`Kf`] and [`Ekf`] are both aliases of this struct with a
@@ -447,13 +583,49 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
-        if !is_finite(&mean) {
-            return Err(FilterError::NonFinite);
-        }
         Ok(Self {
-            belief: Gaussian { mean, covariance },
+            belief: Gaussian::new(mean, covariance)?,
             covariance_reset: false,
         })
+    }
+
+    /// Fuses another estimate of the same state, whose correlation with this one isn't known.
+    ///
+    /// The belief becomes [`Gaussian::intersect`] of the two; see there for what that promises. Use it for
+    /// an estimate from a filter that this one has exchanged data with. For an independent measurement use
+    /// [`update`](Update::update), which gives a better result.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other estimate $\mathcal{N}(x_b, P_b)$.
+    ///
+    /// # Returns
+    ///
+    /// Nothing: the belief is replaced by the fused one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Gaussian::intersect`]. The belief is then unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::filter::Filter;
+    /// use estimate::gaussian::{Gaussian, Kf};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let mut filter = Kf::new(Vector1::new(1.0), Dense::new(Matrix1::new(4.0))?)?;
+    /// let received = Gaussian::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// filter.intersect(&received)?;
+    /// // Of two scalars, the better one is all that is certain.
+    /// assert_eq!(filter.belief(), &received);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn intersect(&mut self, other: &Gaussian<X, C>) -> Result<(), FilterError> {
+        self.belief = self.belief.intersect(other)?;
+        Ok(())
     }
 
     /// Turns the covariance reset $P \leftarrow G P G^\top$ on or off.
@@ -1214,11 +1386,8 @@ where
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn new(mean: X, covariance: C) -> Result<Self, FilterError> {
-        if !is_finite(&mean) {
-            return Err(FilterError::NonFinite);
-        }
         Ok(Self {
-            belief: Gaussian { mean, covariance },
+            belief: Gaussian::new(mean, covariance)?,
             parameters: UnscentedParameters::default(),
             mean_options: MeanOptions::default(),
             covariance_reset: false,
@@ -1282,6 +1451,45 @@ where
     pub fn with_mean_options(mut self, options: MeanOptions<T>) -> Self {
         self.mean_options = options;
         self
+    }
+
+    /// Fuses another estimate of the same state, whose correlation with this one isn't known.
+    ///
+    /// The belief becomes [`Gaussian::intersect`] of the two; see there for what that promises. Use it for
+    /// an estimate from a filter that this one has exchanged data with. For an independent measurement use
+    /// [`update`](Update::update), which gives a better result.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other estimate $\mathcal{N}(x_b, P_b)$.
+    ///
+    /// # Returns
+    ///
+    /// Nothing: the belief is replaced by the fused one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Gaussian::intersect`]. The belief is then unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::filter::Filter;
+    /// use estimate::gaussian::{Gaussian, Ukf};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let mut filter = Ukf::new(Vector1::new(1.0), Dense::new(Matrix1::new(4.0))?)?;
+    /// let received = Gaussian::new(Vector1::new(2.0), Dense::new(Matrix1::new(1.0))?)?;
+    /// filter.intersect(&received)?;
+    /// // Of two scalars, the better one is all that is certain.
+    /// assert_eq!(filter.belief(), &received);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn intersect(&mut self, other: &Gaussian<X, C>) -> Result<(), FilterError> {
+        self.belief = self.belief.intersect(other)?;
+        Ok(())
     }
 
     /// Turns the covariance reset $P \leftarrow G P G^\top$ on or off.
@@ -2608,6 +2816,138 @@ where
         None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
     };
     covariance.propagate(&reset_jacobian, &OMatrix::<T, X::Dim, X::Dim>::zeros())
+}
+
+/// $J P_b J^\top$: the covariance of `other` in the tangent space at the mean of `own`.
+///
+/// ```math
+/// J = \left. \frac{\partial \left[ (x_b \boxplus \delta) \boxminus x_a \right]}{\partial \delta}
+///   \right|_{\delta = 0}
+/// ```
+///
+/// $J$ is the inverse of the reset Jacobian at $c = x_b \boxminus x_a$ when the state knows that, else it
+/// comes from central differences.
+fn transport_covariance<T, X, C>(
+    own: &Gaussian<X, C>,
+    other: &Gaussian<X, C>,
+    offset: &Tangent<X>,
+) -> Result<OMatrix<T, X::Dim, X::Dim>, FilterError>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    C: Covariance<T, X::Dim>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    let jacobian = match own.mean.reset_jacobian(offset) {
+        Some(reset) => reset.try_inverse().ok_or(FilterError::NonFinite)?,
+        None => central_difference(&other.mean, |state: &X| state.boxminus(&own.mean))?,
+    };
+    let mut covariance = other.covariance.clone();
+    covariance.propagate(&jacobian, &OMatrix::<T, X::Dim, X::Dim>::zeros())?;
+    Ok(covariance.dense())
+}
+
+/// Halvings of $[0, 1]$ in the search for the weight, so that it is within $2^{-16}$ of the best.
+///
+/// Any weight is safe, so this only decides how much is given away. $\ln \det P$ is flat at the best
+/// weight, with a curvature of about $n^2$ at most, so the loss is about $n^2 2^{-32}$.
+const WEIGHT_HALVINGS: usize = 16;
+
+/// The weight $\omega$ of $P_a$ that makes the determinant of the intersection smallest.
+///
+/// ```math
+/// \det P = \frac{\det P_a \det P_b}{\det M(\omega)}, \qquad M(\omega) = \omega P_b + (1 - \omega) P_a
+/// ```
+///
+/// $\ln \det M$ is concave, so its slope changes sign once: bisection finds where. If it does not change
+/// sign inside the interval, the weight is exactly 0 or 1. For equal covariances, where every weight is the
+/// best one, it is $1/2$, which does not depend on the order.
+///
+/// The slope is $n - \operatorname{tr}(P_b^{-1} P_a)$ at $\omega = 1$, and
+/// $\operatorname{tr}(P_a^{-1} P_b) - n$ at $\omega = 0$. A trace too large for `T` has the same sign as
+/// one that fits, so covariances of any two sizes have an answer.
+fn intersection_weight<T: RealField, N: DimName>(
+    first: &OMatrix<T, N, N>,
+    second: &OMatrix<T, N, N>,
+) -> Result<T, FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let first_root = Cholesky::new(first.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+    let second_root = Cholesky::new(second.clone()).ok_or(FilterError::NotPositiveDefinite)?;
+    let dimension = OMatrix::<T, N, N>::identity().trace();
+    if relative_trace(&second_root, &first_root) < dimension {
+        return Ok(T::one());
+    }
+    if relative_trace(&first_root, &second_root) < dimension {
+        return Ok(T::zero());
+    }
+    let (mut lower, mut upper) = (T::zero(), T::one());
+    let half: T = nalgebra::convert(0.5);
+    for _ in 0..WEIGHT_HALVINGS {
+        let middle = (lower.clone() + upper.clone()) * half.clone();
+        let mixed = mixed_factor(first, second, &middle)?;
+        // d/dω ln det M = tr(M⁻¹ P_b) - tr(M⁻¹ P_a). M is at least ω P_b and (1 - ω) P_a, so the two
+        // traces are at most n / ω and n / (1 - ω): neither overflows.
+        let slope = relative_trace(&mixed, &second_root) - relative_trace(&mixed, &first_root);
+        if slope.is_zero() {
+            return Ok(middle);
+        }
+        if slope > T::zero() {
+            lower = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    Ok((lower + upper) * half)
+}
+
+/// $\operatorname{tr}(A^{-1} B) = \lVert L_A^{-1} L_B \rVert_F^2$, from the Cholesky factors of $A$ and $B$.
+///
+/// Not finite if $B$ is so much larger than $A$ that the trace overflows.
+fn relative_trace<T: RealField, N: DimName>(denominator: &Cholesky<T, N>, numerator: &Cholesky<T, N>) -> T
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let mut ratio = numerator.l();
+    // Only false for a zero on the diagonal, which a Cholesky factor doesn't have.
+    denominator.l_dirty().solve_lower_triangular_mut(&mut ratio);
+    ratio.norm_squared()
+}
+
+/// The Cholesky factor of $M(\omega) = \omega P_b + (1 - \omega) P_a$.
+fn mixed_factor<T: RealField, N: DimName>(
+    first: &OMatrix<T, N, N>,
+    second: &OMatrix<T, N, N>,
+    weight: &T,
+) -> Result<Cholesky<T, N>, FilterError>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let mixed = second * weight.clone() + first * (T::one() - weight.clone());
+    Cholesky::new(mixed).ok_or(FilterError::NotPositiveDefinite)
+}
+
+/// The covariance of the intersection, in the tangent space at $x_a$, from the shares
+/// $A = P_a M^{-1}$ and $B = P_b M^{-1}$.
+///
+/// ```math
+/// P = \omega\, B P_a B^\top + (1 - \omega)\, A P_b A^\top
+/// ```
+///
+/// This is the Joseph form of an update with $P_a / \omega$ and $P_b / (1 - \omega)$, whose gain is
+/// $K = (1 - \omega) A$, with $I - K = \omega B$. It inverts neither covariance and is a sum of positive
+/// terms, so nothing cancels.
+fn intersection_covariance<T: RealField, N: DimName>(
+    (first, first_share): (&OMatrix<T, N, N>, &OMatrix<T, N, N>),
+    (second, second_share): (&OMatrix<T, N, N>, &OMatrix<T, N, N>),
+    weight: &T,
+) -> OMatrix<T, N, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    second_share * first * second_share.transpose() * weight.clone()
+        + first_share * second * first_share.transpose() * (T::one() - weight.clone())
 }
 
 /// Whether a state holds only finite values, checked through $x \boxminus x$ so it works on any
@@ -4538,5 +4878,370 @@ mod tests {
             let partial = Information::new(Vector3::zeros(), observed * observed.transpose())?;
             prop_assert_eq!(partial.mean(), Err(FilterError::NotPositiveDefinite));
         }
+    }
+}
+
+#[cfg(test)]
+mod intersection_tests {
+    use nalgebra::{Matrix1, Matrix2, Matrix3, SMatrix, SVector, SymmetricEigen, Vector1, Vector2, Vector3};
+    use proptest::prelude::*;
+    use rand_core::Rng;
+    use rand_pcg::Pcg64Mcg;
+
+    use super::{Ekf, Gaussian, Kf, Ukf};
+    use crate::FilterError;
+    use crate::covariance::{Covariance, Dense};
+    use crate::filter::Filter;
+    use crate::manifold::Manifold;
+    use crate::manifold::so3::{Right, So3};
+
+    type Belief<const N: usize> = Gaussian<SVector<f64, N>, Dense<f64, nalgebra::Const<N>>>;
+
+    fn belief<const N: usize>(mean: SVector<f64, N>, covariance: SMatrix<f64, N, N>) -> Belief<N> {
+        Gaussian::new(mean, Dense::new(covariance).unwrap()).unwrap()
+    }
+
+    /// A standard normal vector (Box–Muller).
+    fn normal<const N: usize>(rng: &mut Pcg64Mcg) -> SVector<f64, N> {
+        let mut uniform = || (f64::from(rng.next_u32()) + 1.0) / 4_294_967_296.0;
+        SVector::from_fn(|_, _| (-2.0 * uniform().ln()).sqrt() * (2.0 * core::f64::consts::PI * uniform()).cos())
+    }
+
+    fn lower<const N: usize>(covariance: &SMatrix<f64, N, N>) -> SMatrix<f64, N, N> {
+        covariance.cholesky().unwrap().l()
+    }
+
+    /// The largest ratio of actual to claimed variance over all directions: above 1 is overconfident.
+    fn overconfidence<const N: usize>(actual: &SMatrix<f64, N, N>, claimed: &SMatrix<f64, N, N>) -> f64 {
+        // |A - λ B| = 0, by power iteration on B⁻¹A, whose eigenvalues are real and not negative.
+        let ratio = claimed.cholesky().unwrap().solve(actual);
+        let mut direction = SVector::<f64, N>::from_fn(|row, _| 1.0 + 0.3 * f64::from(u8::try_from(row).unwrap()));
+        let mut value = 0.0;
+        for _ in 0..500 {
+            let next = ratio * direction;
+            value = next.norm() / direction.norm();
+            if next.norm() == 0.0 {
+                return 0.0;
+            }
+            direction = next.normalize();
+        }
+        value
+    }
+
+    fn covariance3() -> impl Strategy<Value = Matrix3<f64>> {
+        prop::array::uniform9(-2.0..2.0_f64).prop_map(|entries| {
+            let root = Matrix3::from_column_slice(&entries);
+            root * root.transpose() + Matrix3::identity() * 1e-2
+        })
+    }
+
+    /// $K$ with $\lVert K \rVert_2 \le 1$: every correlation two errors can have.
+    fn contraction() -> impl Strategy<Value = Matrix3<f64>> {
+        (
+            prop::array::uniform3(-3.0..3.0_f64),
+            prop::array::uniform3(-3.0..3.0_f64),
+            prop::array::uniform3(-1.0..=1.0_f64),
+        )
+            .prop_map(|(left, right, singular_values)| {
+                let rotation = |angles: [f64; 3]| *nalgebra::Rotation3::new(Vector3::from(angles)).matrix();
+                rotation(left) * Matrix3::from_diagonal(&Vector3::from(singular_values)) * rotation(right)
+            })
+    }
+
+    proptest! {
+        /// The exact covariance of the fused error is never above the claimed one, whatever the
+        /// correlation. The fusion is linear in the two means, so its gain is read off unit means.
+        #[test]
+        fn never_overconfident_for_any_correlation(
+            first in covariance3(), second in covariance3(), correlation in contraction(),
+        ) {
+            let origin = belief(Vector3::zeros(), first);
+            let gain = Matrix3::from_columns(&[Vector3::x(), Vector3::y(), Vector3::z()].map(|axis| {
+                *origin.intersect(&belief(axis, second)).unwrap().mean()
+            }));
+            let claimed = origin.intersect(&belief(Vector3::zeros(), second)).unwrap().covariance().dense();
+            let cross = lower(&first) * correlation * lower(&second).transpose();
+            let rest = Matrix3::identity() - gain;
+            let actual = rest * first * rest.transpose() + gain * second * gain.transpose()
+                + rest * cross * gain.transpose() + gain * cross.transpose() * rest.transpose();
+            let slack = SymmetricEigen::new(claimed - actual).eigenvalues.min();
+            prop_assert!(slack > -1e-9 * claimed.norm(), "slack {slack}");
+        }
+
+        #[test]
+        fn fusing_with_itself_changes_nothing(covariance in covariance3(), mean in prop::array::uniform3(-1e3..1e3_f64)) {
+            let own = belief(Vector3::from(mean), covariance);
+            let fused = own.intersect(&own).unwrap();
+            prop_assert_eq!(fused.mean(), own.mean());
+            prop_assert!((fused.covariance().dense() - covariance).norm() < 1e-9 * covariance.norm());
+        }
+
+        #[test]
+        fn order_does_not_matter(
+            first in covariance3(), second in covariance3(), offset in prop::array::uniform3(-5.0..5.0_f64),
+        ) {
+            let (one, other) = (belief(Vector3::zeros(), first), belief(Vector3::from(offset), second));
+            let (forward, backward) = (one.intersect(&other).unwrap(), other.intersect(&one).unwrap());
+            prop_assert!((forward.mean() - backward.mean()).norm() < 1e-2);
+            let (forward, backward) = (forward.covariance().dense(), backward.covariance().dense());
+            prop_assert!((forward - backward).norm() < 1e-2 * forward.norm());
+        }
+
+        /// The result's determinant is the smallest that any weight gives, to within 0.1%, and so it
+        /// is never above that of either input.
+        #[test]
+        fn weight_is_the_best_one(first in covariance3(), second in covariance3()) {
+            let fused = belief(Vector3::zeros(), first).intersect(&belief(Vector3::zeros(), second)).unwrap();
+            let information = |covariance: &Matrix3<f64>| covariance.cholesky().unwrap().inverse();
+            let (first, second) = (information(&first), information(&second));
+            let best = (0..=1000_u32)
+                .map(|step| f64::from(step) / 1000.0)
+                .map(|weight| (first * weight + second * (1.0 - weight)).determinant().recip())
+                .fold(f64::INFINITY, f64::min);
+            let determinant = fused.covariance().dense().determinant();
+            prop_assert!(determinant <= best * 1.001, "{determinant} above {best}");
+        }
+
+        /// Metres or millimetres, radians or degrees: the same fusion.
+        #[test]
+        fn units_do_not_matter(first in covariance3(), second in covariance3()) {
+            let units = Matrix3::from_diagonal(&Vector3::new(1e3, 1.0, 1e-4));
+            let offset = Vector3::new(1.0, -2.0, 0.5);
+            let fused = belief(Vector3::zeros(), first).intersect(&belief(offset, second)).unwrap();
+            let scaled = belief(Vector3::zeros(), units * first * units)
+                .intersect(&belief(units * offset, units * second * units))
+                .unwrap();
+            let back = units.try_inverse().unwrap();
+            prop_assert!((back * scaled.mean() - fused.mean()).norm() < 1e-6);
+            let covariance = back * scaled.covariance().dense() * back;
+            prop_assert!((covariance - fused.covariance().dense()).norm() < 1e-6 * covariance.norm());
+        }
+    }
+
+    /// Two estimates that each know one axis: the textbook case, where $\omega = 1/2$ doubles the
+    /// smaller variance of each axis (all but the share $1/(1 + 10^{-4})$).
+    #[test]
+    fn complementary_estimates_keep_the_best_of_each() {
+        let east = belief(Vector2::new(1.0, 50.0), Matrix2::from_diagonal(&Vector2::new(1.0, 1e4)));
+        let north = belief(Vector2::new(80.0, 2.0), Matrix2::from_diagonal(&Vector2::new(1e4, 1.0)));
+        let fused = east.intersect(&north).unwrap();
+        let expected = 2.0 / (1.0 + 1e-4);
+        let covariance = fused.covariance().dense();
+        assert!(
+            (covariance - Matrix2::identity() * expected).norm() < 1e-3,
+            "{covariance}"
+        );
+        assert!((fused.mean() - Vector2::new(1.0, 2.0)).norm() < 0.02);
+    }
+
+    /// The other estimate has nothing to add in any direction, so the better one comes back as it was.
+    #[test]
+    fn a_better_estimate_is_returned_exactly() {
+        let good = belief(Vector2::new(1.0, 2.0), Matrix2::new(1.0, 0.3, 0.3, 2.0));
+        let poor = belief(Vector2::new(5.0, -3.0), Matrix2::new(4.0, 0.1, 0.1, 9.0));
+        assert_eq!(good.intersect(&poor).unwrap(), good);
+        assert_eq!(poor.intersect(&good).unwrap(), good);
+    }
+
+    /// Variances whose ratio no `f64` can hold. The better estimate still comes back, in either order.
+    #[test]
+    fn a_far_better_estimate_is_returned_in_either_order() {
+        let tight = belief(Vector1::new(1.0), Matrix1::new(1e-200));
+        let wide = belief(Vector1::new(2.0), Matrix1::new(1e200));
+        assert_eq!(wide.intersect(&tight).unwrap(), tight);
+        assert_eq!(tight.intersect(&wide).unwrap(), tight);
+
+        let shape = Matrix2::new(1.0, 0.9, 0.9, 1.0);
+        let tight = belief(Vector2::new(1.0, 2.0), shape * 1e-200);
+        let wide = belief(Vector2::new(-3.0, 4.0), shape.try_inverse().unwrap() * 1e200);
+        assert_eq!(wide.intersect(&tight).unwrap(), tight);
+        assert_eq!(tight.intersect(&wide).unwrap(), tight);
+    }
+
+    /// Each knows one axis, with variances whose ratio no `f64` can hold: the weight is $1/2$.
+    #[test]
+    fn far_apart_variances_on_different_axes_are_shared() {
+        let east = belief(
+            Vector2::new(1.0, 0.0),
+            Matrix2::from_diagonal(&Vector2::new(1e-200, 1e200)),
+        );
+        let north = belief(
+            Vector2::new(0.0, 2.0),
+            Matrix2::from_diagonal(&Vector2::new(1e200, 1e-200)),
+        );
+        for fused in [east.intersect(&north).unwrap(), north.intersect(&east).unwrap()] {
+            assert!((fused.mean() - Vector2::new(1.0, 2.0)).norm() < 1e-9);
+            assert!((fused.covariance().dense() * 1e200 - Matrix2::identity() * 2.0).norm() < 1e-9);
+        }
+    }
+
+    /// Variances at both ends of single precision, a subnormal one included.
+    #[test]
+    fn extreme_single_precision_variances() {
+        let belief = |mean: f32, variance: f32| {
+            Gaussian::new(Vector1::new(mean), Dense::new(Matrix1::new(variance)).unwrap()).unwrap()
+        };
+        for (small, large) in [(1e-30, 1e30), (f32::MIN_POSITIVE, f32::MAX), (1e-40, f32::MAX)] {
+            let (tight, wide) = (belief(1.0, small), belief(2.0, large));
+            assert_eq!(wide.intersect(&tight).unwrap(), tight, "{small} and {large}");
+            assert_eq!(tight.intersect(&wide).unwrap(), tight, "{small} and {large}");
+        }
+    }
+
+    /// 20 000 pairs of estimates per correlation: covariance intersection stays honest, and fusing as
+    /// if they were independent does not.
+    #[test]
+    fn monte_carlo_is_honest_for_every_correlation() {
+        let first = Matrix2::new(1.0, 0.4, 0.4, 2.0);
+        let second = Matrix2::new(3.0, -0.5, -0.5, 0.8);
+        let (first_root, second_root) = (lower(&first), lower(&second));
+        let mut rng = Pcg64Mcg::new(150);
+        let mut independent_worst = 0.0_f64;
+        for correlation in [-1.0, -0.6, 0.0, 0.6, 0.95, 1.0_f64] {
+            let (mut sum, mut independent_sum) = (Matrix2::zeros(), Matrix2::zeros());
+            let (mut claimed, mut independent_claimed) = (Matrix2::zeros(), Matrix2::zeros());
+            let samples = 20_000_u32;
+            for _ in 0..samples {
+                let (shared, own): (Vector2<f64>, Vector2<f64>) = (normal(&mut rng), normal(&mut rng));
+                let first_error = first_root * shared;
+                let mixed = shared * correlation + own * (1.0 - correlation * correlation).sqrt();
+                let second_error = second_root * mixed;
+                let fused = belief(first_error, first)
+                    .intersect(&belief(second_error, second))
+                    .unwrap();
+                claimed = fused.covariance().dense();
+                sum += fused.mean() * fused.mean().transpose();
+                let gain = first * (first + second).try_inverse().unwrap();
+                let independent = first_error + gain * (second_error - first_error);
+                independent_claimed = first - gain * first;
+                independent_sum += independent * independent.transpose();
+            }
+            let ratio = overconfidence(&(sum / f64::from(samples)), &claimed);
+            assert!(
+                ratio < 1.03,
+                "correlation {correlation}: variance {ratio} times the claimed one"
+            );
+            independent_worst = independent_worst.max(overconfidence(
+                &(independent_sum / f64::from(samples)),
+                &independent_claimed,
+            ));
+        }
+        assert!(
+            independent_worst > 1.5,
+            "fusing as independent looked honest: {independent_worst}"
+        );
+    }
+
+    /// On $SO(3)$, with a fully shared, an opposite and an independent error, 0.1 to 0.3 rad large.
+    #[test]
+    fn monte_carlo_is_honest_on_rotations() {
+        let first = Matrix3::from_diagonal(&Vector3::new(0.01, 0.09, 0.02));
+        let second = Matrix3::from_diagonal(&Vector3::new(0.08, 0.01, 0.03));
+        let truth = So3::<f64, Right>::identity().boxplus(&Vector3::new(1.0, -2.0, 0.5));
+        let mut rng = Pcg64Mcg::new(151);
+        for correlation in [-1.0, 0.0, 1.0_f64] {
+            let mut sum = Matrix3::zeros();
+            let samples = 10_000_u32;
+            for _ in 0..samples {
+                let (shared, own): (Vector3<f64>, Vector3<f64>) = (normal(&mut rng), normal(&mut rng));
+                let mixed = shared * correlation + own * (1.0 - correlation * correlation).sqrt();
+                let one = Gaussian::new(truth.boxplus(&(lower(&first) * shared)), Dense::new(first).unwrap()).unwrap();
+                let other =
+                    Gaussian::new(truth.boxplus(&(lower(&second) * mixed)), Dense::new(second).unwrap()).unwrap();
+                let fused = one.intersect(&other).unwrap();
+                let whitened = lower(&fused.covariance().dense())
+                    .solve_lower_triangular(&truth.boxminus(fused.mean()))
+                    .unwrap();
+                sum += whitened * whitened.transpose();
+            }
+            let ratio = overconfidence(&(sum / f64::from(samples)), &Matrix3::identity());
+            assert!(
+                ratio < 1.05,
+                "correlation {correlation}: variance {ratio} times the claimed one"
+            );
+        }
+    }
+
+    /// The other covariance is stated at the other mean. Here that is half a radian away, about z, and
+    /// the fused mean is nearly there. A covariance that was not moved would come out with its long axis
+    /// a quarter of a radian off, a difference of 25%. Moving it is first order: the two orders linearize
+    /// at different ends of the arc, which leaves 4%.
+    #[test]
+    fn other_covariance_is_moved_to_this_tangent_space() {
+        let one = Gaussian::new(
+            So3::<f64, Right>::identity(),
+            Dense::new(Matrix3::identity() * 4.0).unwrap(),
+        )
+        .unwrap();
+        let turn = Vector3::new(0.0, 0.0, 0.5);
+        let turned = So3::<f64, Right>::identity().boxplus(&turn);
+        let at_other = Matrix3::from_diagonal(&Vector3::new(1.0, 1e-4, 1e-4));
+        let other = Gaussian::new(turned, Dense::new(at_other).unwrap()).unwrap();
+        // It wins outright, and comes back untouched: moved there and back would not be exact.
+        assert_eq!(one.intersect(&other).unwrap(), other);
+        let at_other = Matrix3::from_diagonal(&Vector3::new(40.0, 1e-6, 1e-6));
+        let other = Gaussian::new(turned, Dense::new(at_other).unwrap()).unwrap();
+        let (forward, backward) = (one.intersect(&other).unwrap(), other.intersect(&one).unwrap());
+        assert!(forward.mean().boxminus(backward.mean()).norm() < 0.02);
+        let (forward, backward) = (forward.covariance().dense(), backward.covariance().dense());
+        assert!(
+            (forward - backward).norm() < 0.05 * forward.norm(),
+            "{forward}{backward}"
+        );
+    }
+
+    #[test]
+    fn single_precision_and_large_coordinates() {
+        let one = Gaussian::new(
+            Vector2::new(1e6_f32, 0.0),
+            Dense::new(Matrix2::new(1.0, 0.0, 0.0, 1e4)).unwrap(),
+        )
+        .unwrap();
+        let other = Gaussian::new(
+            Vector2::new(1e6_f32, 4.0),
+            Dense::new(Matrix2::new(1e4, 0.0, 0.0, 1.0)).unwrap(),
+        )
+        .unwrap();
+        let fused = one.intersect(&other).unwrap();
+        assert_eq!(fused.mean().x, 1e6);
+        assert!((fused.mean().y - 4.0).abs() < 0.01);
+        assert!((fused.covariance().dense() - Matrix2::identity() * 2.0).norm() < 0.01);
+    }
+
+    #[test]
+    fn filters_take_the_fused_belief() {
+        let other = belief(Vector2::new(0.0, 4.0), Matrix2::new(9.0, 0.0, 0.0, 1.0));
+        let covariance = Dense::new(Matrix2::new(1.0, 0.0, 0.0, 9.0)).unwrap();
+        let mut kalman = Ekf::new(Vector2::zeros(), covariance.clone())
+            .unwrap()
+            .with_covariance_reset(true);
+        let mut unscented = Ukf::new(Vector2::zeros(), covariance).unwrap();
+        let expected = kalman.belief().intersect(&other).unwrap();
+        kalman.intersect(&other).unwrap();
+        unscented.intersect(&other).unwrap();
+        assert_eq!(kalman.belief(), &expected);
+        assert!(kalman.covariance_reset());
+        assert_eq!(unscented.belief(), &expected);
+    }
+
+    #[test]
+    fn bad_inputs_are_errors_and_change_nothing() {
+        assert_eq!(
+            Gaussian::new(Vector2::new(f64::NAN, 0.0), Dense::new(Matrix2::identity()).unwrap()).unwrap_err(),
+            FilterError::NonFinite
+        );
+        let good = belief(Vector2::zeros(), Matrix2::identity());
+        let indefinite = belief(Vector2::zeros(), Matrix2::new(1.0, 0.0, 0.0, -1e-3));
+        let mut filter = Kf::new(Vector2::zeros(), Dense::new(Matrix2::identity()).unwrap()).unwrap();
+        let before = filter.clone();
+        assert_eq!(filter.intersect(&indefinite), Err(FilterError::NotPositiveDefinite));
+        assert_eq!(
+            indefinite.intersect(&good).unwrap_err(),
+            FilterError::NotPositiveDefinite
+        );
+        let far = belief(Vector2::new(f64::MAX, 0.0), Matrix2::new(2.0, 0.0, 0.0, 0.1));
+        let opposite = belief(Vector2::new(-f64::MAX, 0.0), Matrix2::identity());
+        assert_eq!(far.intersect(&opposite).unwrap_err(), FilterError::NonFinite);
+        assert_eq!(filter, before);
     }
 }

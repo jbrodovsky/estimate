@@ -874,7 +874,47 @@ Each particle's KF is cheap, so the RBPF costs about 60 µs per step with 200 pa
 filter runs, with three KFs merged deterministically instead of 200 sampled; IMM is not in the
 library.
 
+## Two trackers that share estimates
+
+Two trackers follow the same target, each with its own sensor: one reads the position to 10 m along $x$
+and 50 m along $y$, the other the reverse. After every reading they send each other their estimates.
+Those estimates share errors: the target's accelerations, which neither tracker knows, and all that they
+told each other before. How much they share isn't known to either.
+
+The tempting way is to use the other's estimate like a measurement of the whole state, with its covariance
+as the noise. That counts the shared part again on every exchange. [Covariance
+intersection](../filters/kalman.md#estimates-from-another-filter) doesn't need to know what is shared:
+
+```rust
+--8<-- "estimate-examples/examples/tracking_shared.rs:exchange"
+```
+
+```sh
+cargo run --release -p estimate-examples --example tracking_shared -- --figure
+```
+
+With the defaults (seed 150, 100 runs of 100 steps), for the first tracker:
+
+| | RMSE | mean NEES (4 if consistent) |
+|---|---|---|
+| one filter with both sensors | 8.2 | 3.8 |
+| alone, no exchange | 21.4 | 3.9 |
+| exchange, fused as independent | 49.6 | 2400 |
+| exchange, `intersect` | 8.4 | 2.8 |
+
+The RMSE is over the whole state, metres and metres per second together.
+
+![Run-averaged NEES of the three ways, on a logarithmic scale](figures/tracking_shared_nees.svg)
+
+Fused as independent, the estimate is worse than with no exchange at all: within seconds the filters are so
+sure of themselves that they ignore their sensors. With intersection the tracker is nearly as good as one
+filter with both sensors. Its NEES is below the bounds: it claims less than it could, which is the price of
+not knowing the correlation.
+
 ## References
+
+- S. J. Julier, J. K. Uhlmann. A non-divergent estimation algorithm in the presence of unknown
+  correlations. *American Control Conference*, 1997. (Covariance intersection.)
 
 - Y. Bar-Shalom, X. R. Li, T. Kirubarajan. *Estimation with Applications to Tracking and
   Navigation.* Wiley, 2001. (Kinematic models, NEES/NIS consistency tests.)

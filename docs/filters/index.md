@@ -33,6 +33,8 @@ starts with that theory, then shows the implementation. Its code is compiled and
 - **Mildly nonlinear, Gaussian:** the [EKF](kalman.md) if Jacobians are easy, the [UKF](ukf.md) if
   not or if the EKF is overconfident. Both run on manifolds such as SO(3).
 - **No prior, or many independent sensors to fuse:** the [information filter](information.md).
+- **Estimates from other filters, which may share errors with yours:** [covariance
+  intersection](kalman.md#estimates-from-another-filter), in the KF, EKF and UKF.
 - **Multimodal or non-Gaussian, low dimension:** the [particle filter](particle.md), or the
   [histogram filter](histogram.md) if the state is discrete or fits on a grid.
 - **Large state (hundreds or more), nonlinear dynamics:** the [EnKF](enkf.md).

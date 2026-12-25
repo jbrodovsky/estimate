@@ -42,6 +42,33 @@ the textbook equations.
 **Assumptions:** white, zero-mean, Gaussian noise uncorrelated between process and measurement; a
 unimodal belief; for the EKF, mild nonlinearity relative to $P$.
 
+## Estimates from another filter
+
+An update assumes that the measurement's error is independent of the filter's. An estimate that comes from
+another filter usually isn't: the two may have exchanged data before, share a sensor, or use the same
+process model for the same target. `filter.intersect(&other)?` fuses such an estimate by **covariance
+intersection**, which is safe for any correlation:
+
+$$
+P^{-1} = \omega P_a^{-1} + (1 - \omega) P_b^{-1}, \qquad
+x = x_a \boxplus (1 - \omega)\, P P_b^{-1} (x_b \boxminus x_a), \qquad \omega \in [0, 1]
+$$
+
+- **What it promises:** if neither estimate claims less than its error, the result doesn't either. Fusing an
+  estimate with itself changes nothing.
+- **What it costs:** for two estimates that are independent, the variances come out up to twice as large as
+  an update would give. If you know that they are independent, use `update`.
+- **The weight** $\omega$ makes $\det P$ smallest. If one estimate adds nothing to the other, the better one
+  comes back as it was.
+- **On a manifold** the other covariance is moved to this filter's tangent space, to first order. The promise
+  then holds as far as an EKF's covariance does.
+- **What it doesn't do:** it takes two estimates of the *same whole state*, at the same time. It does not
+  reject a wrong one.
+
+`intersect` is a method of `KalmanFilter`, of `UnscentedKalmanFilter` and of their belief,
+`gaussian::Gaussian`. `Gaussian::new` makes one from a mean and a covariance that came over the network. The
+[two trackers](../examples/tracking.md#two-trackers-that-share-estimates) show what happens without it.
+
 ## In estimate
 
 !!! note "One type, three names"

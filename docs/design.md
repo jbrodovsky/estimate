@@ -448,6 +448,25 @@ This page records the decisions that shape the code.
     - **One difference:** a particle ruled out as impossibly distant keeps its mean, but not its covariance,
       which goes on with the others'. Its weight is zero, so no estimate shows it.
 
+37. **Covariance intersection (#150):** `Gaussian::intersect` fuses two beliefs whose correlation isn't known,
+    and `KalmanFilter::intersect` and `UnscentedKalmanFilter::intersect` apply it to theirs.
+    - **On the belief,** not a trait and not a measurement model: it needs nothing but a mean and a covariance,
+      and it has no innovation covariance to report, since the correlation is unknown. `Gaussian::new` is
+      public for it, so that a belief can be received.
+    - **The weight minimizes $\det P$,** which has no units. Rejected: the trace, which adds metres to radians.
+      With $M = \omega P_b + (1 - \omega) P_a$, $\det P = \det P_a \det P_b / \det M$, and $\ln \det M$ is concave,
+      so 16 halvings find its slope's zero, always at the same cost. Any weight is safe, so the search only
+      decides how tight the result is. Rejected: an eigendecomposition, whose sizes nalgebra cannot express for
+      a generic `DimName`, and an argument for the weight, until someone needs it.
+    - **No inverse.** $P = \omega B P_a B^\top + (1 - \omega) A P_b A^\top$ with $A = P_a M^{-1}$ and $B = P_b M^{-1}$, a
+      sum of positive terms.
+    - **A weight of 0 or 1 returns the better input bit for bit,** so repeated exchanges of the same estimate
+      don't add rounding. Equal covariances get $1/2$, which does not depend on the order.
+    - **Tangent spaces:** $P_b$ is moved to $x_a$ and the result to its own mean, always. The filters' reset is
+      opt-in (13) because corrections are usually small. The distance between two filters' means need not be.
+    - **Left out:** an estimate of only part of the state, which needs a weight chosen for $H$, and the
+      ensemble, particle and information filters.
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,
