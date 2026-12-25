@@ -69,6 +69,37 @@ $$
 `gaussian::Gaussian`. `Gaussian::new` makes one from a mean and a covariance that came over the network. The
 [two trackers](../examples/tracking.md#two-trackers-that-share-estimates) show what happens without it.
 
+## Looking back: the smoother
+
+A filter's estimate at time $k$ knows only the measurements up to $k$. Once a recording is over, those after
+$k$ can help too. `belief.smooth(&model, &input, &next)?` is one step of the **Rauch–Tung–Striebel smoother**:
+it takes the filter's belief at $k$ and the smoothed one at $k + 1$, and returns the smoothed one at $k$.
+
+$$
+G = P_k F^\top (F P_k F^\top + Q)^{-1}, \qquad
+x_k^s = x_k \boxplus G \left( x_{k+1}^s \boxminus f(x_k, u_k) \right), \qquad
+P_k^s = (I - G F) P_k (I - G F)^\top + G (P_{k+1}^s + Q) G^\top
+$$
+
+It starts from the filter's last belief and goes back to the first:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_smoothed.rs:smooth"
+```
+
+- **What to keep:** for each prediction, the belief before it and its input. The measurements aren't needed. The
+  filter itself keeps nothing for this and doesn't know about it, so on a vehicle that only filters it costs
+  nothing.
+- **What it gives:** on a linear problem, exactly the least-squares fit to all the measurements at once. With an
+  EKF, or on a manifold, a first-order approximation, linearized at the filter's estimates. Where the filter was
+  far off, so is the linearization.
+- **Which filters:** the Kalman filter and the UKF, whose beliefs are both a `gaussian::Gaussian`. For the UKF the
+  step back is linearized too.
+- **A few steps late** instead of at the end: keep the last $L$ beliefs, and run back over those after each
+  update. The cost is $L$ steps of about one prediction and one update each.
+
+[A drive with a gap in GNSS](../examples/navigation.md#looking-back-on-a-gap-in-gnss) shows what it gains.
+
 ## In estimate
 
 !!! note "One type, three names"

@@ -22,6 +22,10 @@ minor version bump (0.x) may contain breaking changes.
   `UnscentedKalmanFilter::intersect` fuse such an estimate into a filter. `Gaussian::new` makes a belief from
   a received mean and covariance.
 - Worked example `tracking_shared`: two trackers that send each other their estimates.
+- Rauch–Tung–Striebel smoothing (#151): `Gaussian::smooth` improves a filter's belief with what was learned
+  after it, on any manifold. Run it back over a recording of the filter's beliefs and inputs. The filters are
+  unchanged and keep nothing for it.
+- Worked example `navigation_smoothed`: looking back on a drive with a gap in GNSS.
 - Worked example `navigation_anomaly`: navigation on an anomaly map, and the benchmark of the two filters.
 
 ### Changed
