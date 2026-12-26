@@ -710,8 +710,7 @@ where
         transition_jacobian: &OMatrix<T, N, N>,
         process_noise: &OMatrix<T, N, N>,
     ) -> Result<(), FilterError> {
-        let updated =
-            all_finite(transition_jacobian * &self.covariance * transition_jacobian.transpose() + process_noise)?;
+        let updated = all_finite(conjugate(transition_jacobian, &self.covariance) + process_noise)?;
         self.covariance = symmetrize(&updated);
         Ok(())
     }
@@ -725,9 +724,10 @@ where
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let projected = all_finite(observation_jacobian * &self.covariance)?;
+        // H P = (P Hᵀ)ᵀ, since P is symmetric.
+        let projected = all_finite(multiply_by_transpose(&self.covariance, observation_jacobian))?.transpose();
         let innovation_covariance = symmetrize(&all_finite(
-            &projected * observation_jacobian.transpose() + measurement_noise,
+            multiply_by_transpose(&projected, observation_jacobian) + measurement_noise,
         )?);
         let cholesky = Cholesky::new(innovation_covariance.clone()).ok_or(FilterError::NotPositiveDefinite)?;
         // K = P Hᵀ S⁻¹ = (S⁻¹ H P)ᵀ, since P and S are symmetric.
@@ -740,6 +740,11 @@ where
     }
 
     /// $P \leftarrow (I - K H) P (I - K H)^\top + K R K^\top$, then symmetrized.
+    ///
+    /// $I - K H$ is the identity but for the columns of the states that $H$ observes, so most of the products are skipped.
+    /// Multiplied out to $P - K H P - P H^\top K^\top + K S K^\top$ it would be cheaper with a full $H$, but then a
+    /// rounding error as large as that of the prior $P$ stays. A precise measurement of an uncertain state would give a
+    /// negative variance in `f32`.
     fn update<M: DimName>(
         &mut self,
         gain: &Gain<T, N, M>,
@@ -749,11 +754,11 @@ where
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let joseph_factor = OMatrix::<T, N, N>::identity() - &gain.matrix * observation_jacobian;
-        let updated = all_finite(
-            &joseph_factor * &self.covariance * joseph_factor.transpose()
-                + &gain.matrix * measurement_noise * gain.matrix.transpose(),
-        )?;
+        let kalman_gain = &gain.matrix;
+        let joseph_factor =
+            OMatrix::<T, N, N>::identity() - multiply_by_transpose(kalman_gain, &observation_jacobian.transpose());
+        let measured = multiply_by_transpose(&(kalman_gain * measurement_noise), kalman_gain);
+        let updated = all_finite(conjugate(&joseph_factor, &self.covariance) + measured)?;
         self.covariance = symmetrize(&updated);
         Ok(())
     }
@@ -936,7 +941,7 @@ fn all_finite<T: RealField, R: DimName, C: DimName>(matrix: OMatrix<T, R, C>) ->
 where
     DefaultAllocator: Allocator<R, C>,
 {
-    if matrix.iter().all(T::is_finite) {
+    if matrix.as_slice().iter().all(T::is_finite) {
         Ok(matrix)
     } else {
         Err(FilterError::NonFinite)
@@ -977,6 +982,50 @@ where
     Some(whitened.norm_squared()).filter(T::is_finite)
 }
 
+/// $F P F^\top$ for a symmetric $P$.
+fn conjugate<T: RealField, N: DimName>(jacobian: &OMatrix<T, N, N>, covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    let half = multiply_by_transpose(covariance, jacobian);
+    multiply_by_transpose(&half.transpose(), jacobian)
+}
+
+/// $A B^\top$, where $B$ may have many zeros.
+///
+/// The zeros are skipped. The Jacobians of a state with many parts are mostly zeros, so this is what makes them cheap.
+fn multiply_by_transpose<T: RealField, R: DimName, C: DimName, K: DimName>(
+    left: &OMatrix<T, R, K>,
+    right: &OMatrix<T, C, K>,
+) -> OMatrix<T, R, C>
+where
+    DefaultAllocator: Allocator<R, K> + Allocator<C, K> + Allocator<R, C>,
+{
+    // A chunk is a column. Its length may not be zero, which nalgebra's dimensions can be.
+    let rows = R::dim().max(1);
+    let columns = C::dim().max(1);
+    let mut product = OMatrix::<T, R, C>::zeros();
+    for (left_column, factors) in left
+        .as_slice()
+        .chunks_exact(rows)
+        .zip(right.as_slice().chunks_exact(columns))
+    {
+        for (sums, factor) in product.as_mut_slice().chunks_exact_mut(rows).zip(factors) {
+            if !factor.is_zero() {
+                add_scaled(sums, left_column, factor);
+            }
+        }
+    }
+    product
+}
+
+/// Adds `factor` times each value to its sum.
+fn add_scaled<T: RealField>(sums: &mut [T], values: &[T], factor: &T) {
+    for (sum, value) in sums.iter_mut().zip(values) {
+        *sum += value.clone() * factor.clone();
+    }
+}
+
 /// $\tfrac{1}{2} (P + P^\top)$.
 pub(crate) fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
 where
@@ -984,7 +1033,9 @@ where
 {
     // Halve before adding, so the average of finite entries cannot overflow.
     let half: T = nalgebra::convert(0.5);
-    covariance * half.clone() + covariance.transpose() * half
+    covariance.zip_map(&covariance.transpose(), |entry, mirrored| {
+        entry * half.clone() + mirrored * half.clone()
+    })
 }
 
 #[cfg(test)]
@@ -1059,6 +1110,42 @@ mod tests {
             prop_assert!((representation.dense() - short).norm() < 1e-9 * (1.0 + covariance.norm()));
         }
 
+        /// With any gain, and with zeros in $H$, the update is the Joseph form written out.
+        #[test]
+        fn update_matches_joseph_written_out(
+            covariance in spd::<3>(0.1),
+            mut observation_jacobian in matrix::<2, 3>(),
+            measurement_noise in spd::<2>(0.1),
+            scale in 0.0..3.0_f64,
+            zero in 0..6_usize,
+        ) {
+            observation_jacobian[zero] = 0.0;
+            let mut representation = Dense::new(covariance)?;
+            let optimal = representation.gain(&observation_jacobian, &measurement_noise)?;
+            let gain = Gain { matrix: optimal.matrix * scale, ..optimal };
+            let factor = Matrix3::identity() - gain.matrix * observation_jacobian;
+            let expected = factor * covariance * factor.transpose() + gain.matrix * measurement_noise * gain.matrix.transpose();
+            representation.update(&gain, &observation_jacobian, &measurement_noise)?;
+            prop_assert!((representation.dense() - expected).norm() < 1e-9 * (1.0 + expected.norm()));
+        }
+
+        /// Skipping the zeros of $F$ changes nothing.
+        #[test]
+        fn propagate_matches_the_product_written_out(
+            covariance in spd::<3>(0.1),
+            mut transition_jacobian in matrix::<3, 3>(),
+            process_noise in spd::<3>(0.1),
+            zeros in prop::array::uniform::<_, 4>(0..9_usize),
+        ) {
+            for zero in zeros {
+                transition_jacobian[zero] = 0.0;
+            }
+            let mut representation = Dense::new(covariance)?;
+            representation.propagate(&transition_jacobian, &process_noise)?;
+            let expected = transition_jacobian * covariance * transition_jacobian.transpose() + process_noise;
+            prop_assert!((representation.dense() - expected).norm() < 1e-9 * (1.0 + expected.norm()));
+        }
+
         /// The log-likelihood matches the Gaussian density written out.
         #[test]
         fn log_likelihood_matches_density(covariance in spd::<3>(0.1), observation_jacobian in matrix::<2, 3>(), measurement_noise in spd::<2>(0.1), innovation in matrix::<2, 1>()) {
@@ -1091,6 +1178,82 @@ mod tests {
         let joseph = representation.dense();
         assert_eq!(joseph, joseph.transpose());
         assert!(min_eigenvalue(&joseph) >= 0.0);
+    }
+
+    /// The covariance of a position and velocity after some fixes that are good to 1 cm.
+    fn after_precise_fixes<T: RealField + Copy>(prior: &SMatrix<f64, 6, 6>, fixes: usize) -> SMatrix<f64, 6, 6> {
+        let transition_jacobian = SMatrix::<f64, 6, 6>::from_fn(|row, column| match column.checked_sub(row) {
+            Some(0) => 1.0,
+            Some(3) => 0.2,
+            _ => 0.0,
+        });
+        let (transition_jacobian, process_noise): (SMatrix<T, 6, 6>, SMatrix<T, 6, 6>) = (
+            nalgebra::convert(transition_jacobian),
+            nalgebra::convert(SMatrix::<f64, 6, 6>::identity() * 1e-6),
+        );
+        let observation_jacobian = SMatrix::<T, 3, 6>::identity();
+        let measurement_noise: SMatrix<T, 3, 3> = nalgebra::convert(Matrix3::<f64>::identity() * 1e-4);
+        let mut representation = Dense::<T, _>::new(nalgebra::convert(*prior)).unwrap();
+        for _ in 0..fixes {
+            let gain = representation.gain(&observation_jacobian, &measurement_noise).unwrap();
+            representation
+                .update(&gain, &observation_jacobian, &measurement_noise)
+                .unwrap();
+            representation.propagate(&transition_jacobian, &process_noise).unwrap();
+        }
+        representation
+            .dense()
+            .map(|entry| nalgebra::try_convert(entry).unwrap())
+    }
+
+    /// In `f32`, precise fixes of a position known to 100 m give the variances of `f64` within 1%.
+    #[test]
+    fn precise_fixes_agree_in_single_precision() {
+        let spread = SMatrix::<f64, 6, 6>::from_fn(|row, column| {
+            let along = if row == column { 1.0 } else { 0.3 };
+            if row < 3 { 100.0 * along } else { 5.0 * along }
+        });
+        let prior = spread * spread.transpose();
+        for fixes in [1, 2, 5, 100] {
+            let single = after_precise_fixes::<f32>(&prior, fixes);
+            let double = after_precise_fixes::<f64>(&prior, fixes);
+            for (single, double) in single.diagonal().iter().zip(double.diagonal().iter()) {
+                assert!(
+                    (single / double - 1.0).abs() < 0.01,
+                    "{single} instead of {double} after {fixes} fixes"
+                );
+            }
+        }
+    }
+
+    /// In `f32`, no variance gets negative, even if one direction is known to 1 km and the rest to 1 m. An update that
+    /// is multiplied out fails here.
+    #[test]
+    fn precise_fixes_keep_variances_positive_in_single_precision() {
+        let direction = SVector::<f64, 6>::from([600.0, -500.0, 700.0, 3.0, 5.0, -4.0]);
+        let prior = direction * direction.transpose() + SMatrix::identity();
+        for fixes in 1..100 {
+            assert!(after_precise_fixes::<f32>(&prior, fixes).diagonal().min() > 0.0);
+        }
+    }
+
+    /// A NaN in $F$ or $H$ is an error, also next to zeros, and $P$ is unchanged.
+    #[test]
+    fn a_nan_among_zeros_is_an_error() {
+        let covariance = Matrix2::new(4.0, 1.0, 1.0, 2.0);
+        let mut representation = Dense::new(covariance).unwrap();
+        let transition_jacobian = Matrix2::new(0.0, 0.0, f64::NAN, 0.0);
+        assert_eq!(
+            representation.propagate(&transition_jacobian, &Matrix2::identity()),
+            Err(FilterError::NonFinite)
+        );
+        let (observation_jacobian, measurement_noise) = (nalgebra::Matrix1x2::new(1.0, 0.0), Matrix1::new(0.1));
+        let gain = representation.gain(&observation_jacobian, &measurement_noise).unwrap();
+        assert_eq!(
+            representation.update(&gain, &nalgebra::Matrix1x2::new(0.0, f64::NAN), &measurement_noise),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(representation.dense(), covariance);
     }
 
     /// $S$ not positive definite: an error, and $P$ is unchanged.
