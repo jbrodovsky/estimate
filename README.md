@@ -19,7 +19,7 @@
 
 Recursive Bayesian estimation in Rust, written the way the math is written.
 
-> **Status:** v0.5.0 is on [crates.io](https://crates.io/crates/estimate); the API may still
+> **Status:** v0.6.1 is on [crates.io](https://crates.io/crates/estimate); the API may still
 > change between minor versions before 1.0. Manifolds (ℝⁿ, SO(2), SO(3)), the model and filter
 > traits, every filter in the catalog below (KF/EKF/ESKF, UKF, information, particle, histogram,
 > EnKF and RBPF) and the delayed-measurement wrappers are implemented. Worked examples cover 2-D
