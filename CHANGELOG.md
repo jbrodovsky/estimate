@@ -42,6 +42,10 @@ minor version bump (0.x) may contain breaking changes.
 - **Breaking:** `fusion::StepReport` is `#[non_exhaustive]` (#152). Reading its fields is unchanged; a pattern on
   it needs a `..`. Instead of a struct literal, start from `StepReport::default()` and assign the fields you need.
 - `ParticleFilter` implements `PartialEq` and `Eq`, as the other filters do.
+- `Dense` skips the zeros of the Jacobians (#161), so a filter with many states steps and updates in a fraction of the
+  time. With the 19 states of an inertial navigation system, a step that fuses a GNSS fix takes 0.93 instead of
+  1.47 million instructions on a Cortex-M7. Results are the same within rounding. A filter with two states takes
+  about 300 instructions more per step.
 - CONTRIBUTING.md says what a release may change.
 
 ## [0.5.0] - 2026-12-23
