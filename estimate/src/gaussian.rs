@@ -38,7 +38,9 @@ use crate::FilterError;
 use crate::covariance::{Covariance, Dense, Gain, inflate_covariance};
 use crate::filter::{Estimate, Filter, InflateObserved, Predict, Update, UpdateReport};
 use crate::manifold::{Manifold, MeanOptions, Tangent, weighted_mean};
-use crate::model::{GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, central_difference};
+use crate::model::{
+    GaussianMeasurement, GaussianProcess, LinearizeMeasurement, LinearizeProcess, StateMatrix, central_difference,
+};
 
 /// The report of a Gaussian measurement update.
 ///
@@ -2813,12 +2815,24 @@ where
     C: Covariance<T, X::Dim>,
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
 {
+    covariance.propagate(
+        &reset_jacobian(prior, posterior)?,
+        &OMatrix::<T, X::Dim, X::Dim>::zeros(),
+    )
+}
+
+/// The $G$ of [`reset_covariance`].
+pub(crate) fn reset_jacobian<T, X>(prior: &X, posterior: &X) -> Result<StateMatrix<X>, FilterError>
+where
+    T: RealField,
+    X: Manifold<Scalar = T>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
     let correction = posterior.boxminus(prior);
-    let reset_jacobian = match prior.reset_jacobian(&correction) {
-        Some(exact) => exact,
-        None => central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta))?,
-    };
-    covariance.propagate(&reset_jacobian, &OMatrix::<T, X::Dim, X::Dim>::zeros())
+    prior.reset_jacobian(&correction).map_or_else(
+        || central_difference(&correction, |delta: &Tangent<X>| prior.boxplus(delta)),
+        Ok,
+    )
 }
 
 /// $J P_b J^\top$: the covariance of `other` in the tangent space at the mean of `own`.

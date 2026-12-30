@@ -14,6 +14,7 @@
 //! - [`filter`] — how inference is done: belief, predict, update
 //! - [`consistency`] — whether a filter's errors match the uncertainty it reports
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
+//! - [`budget`] — where a Gaussian filter's uncertainty comes from
 //! - [`gate`] — rejecting outliers, and recovering from a wrong rejection
 //! - [`health`] — noticing that a filter has gone wrong without returning an error
 //! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle,
@@ -78,6 +79,7 @@
 extern crate std;
 
 pub mod blocks;
+pub mod budget;
 pub mod consistency;
 pub mod covariance;
 pub mod discrete;

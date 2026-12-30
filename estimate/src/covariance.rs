@@ -1357,7 +1357,9 @@ where
 }
 
 /// Passes a matrix through if every entry is finite.
-fn all_finite<T: RealField, R: DimName, C: DimName>(matrix: OMatrix<T, R, C>) -> Result<OMatrix<T, R, C>, FilterError>
+pub(crate) fn all_finite<T: RealField, R: DimName, C: DimName>(
+    matrix: OMatrix<T, R, C>,
+) -> Result<OMatrix<T, R, C>, FilterError>
 where
     DefaultAllocator: Allocator<R, C>,
 {
@@ -1403,7 +1405,10 @@ where
 }
 
 /// $F P F^\top$ for a symmetric $P$.
-fn conjugate<T: RealField, N: DimName>(jacobian: &OMatrix<T, N, N>, covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+pub(crate) fn conjugate<T: RealField, N: DimName>(
+    jacobian: &OMatrix<T, N, N>,
+    covariance: &OMatrix<T, N, N>,
+) -> OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {

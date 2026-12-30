@@ -1585,6 +1585,32 @@ The EKF's error grows until GNSS is back. The smoother knows the fixes on both s
 largest near the middle, and there about half of the EKF's worst. At the end of the drive the two are the same
 belief: nothing has been learned after it.
 
+## Where the error comes from
+
+`estimate-examples/examples/navigation_budget.rs` runs that drive once more, with an
+[error budget](../filters/kalman.md#where-the-error-comes-from-the-error-budget) beside the EKF:
+
+```sh
+cargo run --release -p estimate-examples --example navigation_budget -- --figure
+```
+
+With the defaults (seed 165, 100 runs), the variance of the position, east and north together, in m²:
+
+| | start | GNSS | compass | slip | speed | turn rate | sum | squared error of the runs |
+|---|---|---|---|---|---|---|---|---|
+| before the gap, 30 s | 0.000 | 0.211 | 0.034 | 0.108 | 0.009 | 0.009 | 0.371 | 0.358 |
+| at its end, 60 s | 0.000 | 0.209 | 0.593 | 1.752 | 0.129 | 0.148 | 2.831 | 3.274 |
+| at the end, 90 s | 0.000 | 0.211 | 0.034 | 0.108 | 0.009 | 0.009 | 0.371 | 0.314 |
+
+![The variance of the position, stacked by source, with the squared error of the runs](figures/navigation_budget.svg)
+
+The shares add up to the EKF's own covariance within $10^{-14}$ of it. The dots are what the filter really got wrong. With 100 runs
+they scatter by about a tenth. With 2000 runs the error at the end of the gap is 2.89 m², where the EKF expects 2.83 m².
+
+With GNSS, more than half of the variance is due to GNSS itself. In the gap it is the slip, and the compass is next: a heading that is
+wrong turns the way travelled. So to get through a longer gap, better wheels would help more than a better compass, and a better
+speed sensor would hardly help at all.
+
 ## References
 
 - S. Thrun, W. Burgard, D. Fox. *Probabilistic Robotics.* MIT Press, 2005. (Beam model, grid and
