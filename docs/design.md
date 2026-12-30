@@ -532,6 +532,16 @@ This page records the decisions that shape the code.
     - **`inflate` leaves considered states alone:** no measurement would ever take their variance down again.
     - **Marked at run time.** A lever arm can be estimated on one vehicle and considered on another, or considered until it
       can be observed.
+42. **Error budget (#165):** `budget::ErrorBudget<T, N, SOURCES>` carries one covariance per named source beside a filter.
+    - **Beside the filter, not in it.** The alternative was a covariance representation that holds the shares. But a filter gives a
+      covariance the whole $Q$ and $R$, and the split of them is what a budget needs. A filter without a budget pays nothing.
+    - **It takes the `KalmanFilter`, not its belief.** The filter's type says that it linearizes, so a UKF doesn't compile, and it knows
+      whether the covariance reset is on. The price is a copy of the filter before each update.
+    - **It computes $F$, $H$ and $K$ again** instead of having the filter report them. That costs time, but only for those who use it.
+    - **The caller splits the noise.** No model says which parts its $Q$ has, and a trait for it would have to be written for every
+      model. The sum isn't checked in each step, since a noise that was split elsewhere may differ by more than rounding.
+      `total` is there to be compared.
+    - **Names, in order of first use.** A noise with the name of another goes into the same share. The room is fixed at compile time.
 
 ## Constraints
 

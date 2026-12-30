@@ -102,6 +102,36 @@ It starts from the filter's last belief and goes back to the first:
 
 [A drive with a gap in GNSS](../examples/navigation.md#looking-back-on-a-gap-in-gnss) shows what it gains.
 
+## Where the error comes from: the error budget
+
+The covariance says how large the error is. It doesn't say whether a better compass would help. To a linearized filter
+each source of error adds a share of its own, whatever the others do. A `budget::ErrorBudget` carries one share $P_i$ per
+source along, through the filter's own $F$, $H$ and $K$:
+
+$$
+P_i \leftarrow F P_i F^\top + Q_i, \qquad
+P_i \leftarrow (I - K H)\, P_i\, (I - K H)^\top + K R_i K^\top
+$$
+
+$Q_i$ and $R_i$ are the source's part of the process noise and of the measurement noise. The program names the sources
+and says what each one adds. Here the process noise of a vehicle is split into its two odometry readings and its slip:
+
+```rust
+--8<-- "estimate-examples/examples/navigation_budget.rs:noises"
+```
+
+- **The start** is a source too, or one for each block of [a state made of blocks](../concepts/blocks.md):
+  `State::blocks().map(|block| (block.name, block.part_of(&covariance)))`.
+- **Compare `budget.total()` with the filter's covariance.** They agree within rounding. If a noise was forgotten, the
+  total is too small.
+- **What it costs:** a covariance per source, in memory, and a covariance step per source at each step of the filter.
+  With 15 states and 6 sources, a step of the filter and its budget takes about seven times as long as one of the filter
+  alone. The filter itself doesn't know about it.
+- **What it believes:** the filter's models. If their noises are wrong, so are the shares.
+- **Which filters:** the KF, EKF and ESKF. A UKF has no $F$ and $H$, and the compiler refuses it.
+
+[The same drive](../examples/navigation.md#where-the-error-comes-from) shows which sensor to improve.
+
 ## In estimate
 
 !!! note "One type, three names"

@@ -17,6 +17,8 @@ minor version bump (0.x) may contain breaking changes.
 - `covariance::Considered`: states that count in the gain and aren't estimated, as in a Schmidt-Kalman filter (#164). It wraps
   the covariance of a `KalmanFilter` or an `UnscentedKalmanFilter`, and which states it considers is set at run time.
   `Contains::rows` gives the rows of a block for it.
+- `budget::ErrorBudget`: how much of a `KalmanFilter`'s covariance is due to each source of error, by name and at every
+  step (#165). It costs a covariance per source. `BlockPlace::part_of` gives the uncertainty of one block at the start.
 - `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
   needs no change.
 - `rao_blackwell::SharedCovarianceParticleFilter`: the Rao-Blackwellized particle filter for models whose

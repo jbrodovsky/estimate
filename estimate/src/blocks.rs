@@ -979,6 +979,59 @@ pub struct BlockPlace {
     pub components: &'static [Component],
 }
 
+impl BlockPlace {
+    /// The part of a covariance that belongs to this block alone.
+    ///
+    /// For an [`ErrorBudget`](crate::budget::ErrorBudget), where the uncertainty of each block at the start can be a
+    /// source of its own. If no two blocks are correlated, the parts of all blocks add up to the covariance. A
+    /// correlation between two blocks is in no part.
+    ///
+    /// # Arguments
+    ///
+    /// * `covariance` - A covariance of the whole state, $n \times n$.
+    ///
+    /// # Returns
+    ///
+    /// The same matrix with zeros outside the rows and columns of the block.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::blocks::{Block, Component, Joined, Label, Layout};
+    /// use estimate::nalgebra::{Matrix2, Vector1};
+    ///
+    /// struct Height;
+    /// impl Label for Height {
+    ///     const NAME: &'static str = "height";
+    ///     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// }
+    /// struct Offset;
+    /// impl Label for Offset {
+    ///     const NAME: &'static str = "barometer offset";
+    ///     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// }
+    /// type State = Joined<Block<Height, Vector1<f64>>, Block<Offset, Vector1<f64>>>;
+    ///
+    /// let covariance = Matrix2::new(4.0, 0.5, 0.5, 9.0);
+    /// let mut parts = State::blocks().map(|block| (block.name, block.part_of(&covariance)));
+    /// assert_eq!(parts.next(), Some(("height", Matrix2::new(4.0, 0.0, 0.0, 0.0))));
+    /// assert_eq!(parts.next(), Some(("barometer offset", Matrix2::new(0.0, 0.0, 0.0, 9.0))));
+    /// ```
+    pub fn part_of<T: RealField, N: DimName>(&self, covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
+    where
+        DefaultAllocator: Allocator<N, N>,
+    {
+        let rows = self.start..self.start.saturating_add(self.components.len());
+        covariance.map_with_location(|row, column, entry| {
+            if rows.contains(&row) && rows.contains(&column) {
+                entry
+            } else {
+                T::zero()
+            }
+        })
+    }
+}
+
 /// A state that can say which blocks it has, in the order of its error vector.
 ///
 /// For reports and checks at run time. A model uses [`Contains`], which the compiler checks.
