@@ -8,6 +8,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+Nothing breaks: code written for 0.6.0 compiles unchanged. There is no 0.6.1 on crates.io.
+
 ### Added
 
 - `blocks`: a state put together from named blocks, each a `Manifold` with a process model of its own (#163):
@@ -554,7 +558,8 @@ checks. Nothing breaks: code written for 0.4.0 compiles unchanged.
 - `arithmetic_side_effects` now allows float scalars (`T`), `nalgebra::Matrix` and
   `nalgebra::Unit` (clippy.toml), so equations stay readable; it still checks integer arithmetic.
 
-[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/jbrodovsky/estimate/compare/v0.6.0...v0.6.2
 [0.6.0]: https://github.com/jbrodovsky/estimate/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jbrodovsky/estimate/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jbrodovsky/estimate/compare/v0.4.0...v0.4.1
