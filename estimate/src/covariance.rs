@@ -1606,6 +1606,11 @@ mod tests {
         multiply_by_transpose(&half.transpose(), jacobian)
     }
 
+    /// Every bit of a matrix: `==` takes $-0$ for $0$.
+    fn bits<const R: usize, const C: usize>(matrix: &SMatrix<f64, R, C>) -> SMatrix<u64, R, C> {
+        matrix.map(f64::to_bits)
+    }
+
     proptest! {
         /// Working in place took nothing from the results: not a bit of a prediction differs.
         #[test]
@@ -1617,7 +1622,7 @@ mod tests {
             let mut covariance = Dense::new(prior).unwrap();
             let expected = symmetrized_from_copies(&(conjugated_from_copies(&transition, &covariance.dense()) + noise));
             covariance.propagate(&transition, &noise).unwrap();
-            prop_assert_eq!(covariance.dense(), expected);
+            prop_assert_eq!(bits(&covariance.dense()), bits(&expected));
         }
 
         /// Nor does a bit of an update, in the Joseph form or in the short one.
@@ -1636,14 +1641,14 @@ mod tests {
             let joseph = symmetrized_from_copies(&(conjugated_from_copies(&joseph_factor, &covariance.dense()) + measured));
             let mut updated = covariance.clone();
             updated.update(&gain, &observation, &noise).unwrap();
-            prop_assert_eq!(updated.dense(), joseph);
+            prop_assert_eq!(bits(&updated.dense()), bits(&joseph));
 
             let short = symmetrized_from_copies(
                 &(covariance.dense() - kalman_gain * gain.innovation_covariance() * kalman_gain.transpose()),
             );
             let mut updated = covariance;
             updated.update_from_gain(&gain).unwrap();
-            prop_assert_eq!(updated.dense(), short);
+            prop_assert_eq!(bits(&updated.dense()), bits(&short));
         }
 
         /// Inflating is a prediction with $F = I$, without its products.
@@ -1653,13 +1658,34 @@ mod tests {
             let mut predicted = inflated.clone();
             inflated.inflate(&increase).unwrap();
             predicted.propagate(&SMatrix::identity(), &increase).unwrap();
-            prop_assert_eq!(inflated, predicted);
+            prop_assert_eq!(bits(&inflated.dense()), bits(&predicted.dense()));
         }
 
         #[test]
         fn symmetrizing_in_place_gives_the_same_bits(square in matrix::<5, 5>()) {
-            prop_assert_eq!(symmetrize(&square), symmetrized_from_copies(&square));
+            prop_assert_eq!(bits(&symmetrize(&square)), bits(&symmetrized_from_copies(&square)));
         }
+    }
+
+    /// Zeros with a sign come out as they did before, too.
+    #[test]
+    fn signed_zeros_keep_their_bits() {
+        let prior = Matrix2::new(1.0, -0.0, -0.0, 0.0);
+        let transition = Matrix2::new(-0.0, 1.0, 0.0, -1.0);
+        for noise in [Matrix2::zeros(), Matrix2::new(-0.0, -0.0, -0.0, -0.0)] {
+            let mut covariance = Dense::new(prior).unwrap();
+            let expected = symmetrized_from_copies(&(conjugated_from_copies(&transition, &covariance.dense()) + noise));
+            covariance.propagate(&transition, &noise).unwrap();
+            assert_eq!(bits(&covariance.dense()), bits(&expected));
+
+            let mut inflated = Dense::new(prior).unwrap();
+            let mut predicted = inflated.clone();
+            inflated.inflate(&noise).unwrap();
+            predicted.propagate(&Matrix2::identity(), &noise).unwrap();
+            assert_eq!(bits(&inflated.dense()), bits(&predicted.dense()));
+        }
+        let skewed = Matrix2::new(-0.0, 0.0, -0.0, -0.0);
+        assert_eq!(bits(&symmetrize(&skewed)), bits(&symmetrized_from_copies(&skewed)));
     }
 
     /// With no copy of $P$ to fall back on, a result that overflows must still leave $P$ alone.
