@@ -563,6 +563,21 @@ This page records the decisions that shape the code.
     - **Unobserved directions are turned to lie along components.** An eigenvector solver returns any basis of the null space, and
       "position east and north, mixed" is no answer. Pivoting on the projection gives the one closest to the axes.
     - **Eigenvalues come from nalgebra**, so `report` has a `DimSub<U1>` bound and the collecting of the span doesn't.
+45. **Federated filter (#168):** `federated::Federated<X, C, LOCALS>` holds `LOCALS` filters `KalmanFilter<X, C>` and no master state.
+    - **The master is a function, `fuse`, and sharing is another, `share`.** The ways of sharing that the literature names (no reset,
+      at a reset, fusion reset) are then when the caller calls which, and need no mode. A stored master would be a copy to keep in step.
+    - **Equal shares, $P_i = n P$ and $Q_i = n Q$, among the local filters that take part.** Carlson's general $\beta_i$ let one filter
+      have more of the common information; nobody has asked, and equal ones need no argument that can be wrong (they must sum to 1).
+    - **`predict` takes the model of the whole** and wraps it so that each local filter sees $n Q$. So the same model serves the
+      federated filter and the central one that it is compared with.
+    - **A local filter has the whole state.** Carlson's local filters may have sensor states of their own that the master doesn't
+      have. That needs a projection between two state types; left out until the blocks (#163) are used for it.
+    - **Taking out drops that filter's share of the common information**, and the rest keep theirs, so the master is cautious until
+      the next sharing. Giving the share to the others would need the master, which may hold the fault. `put_back` does share, since
+      a filter that comes back has nothing of its own.
+    - **Fusion is by Cholesky factors in one tangent space**, that of the first local filter, with the transport that `intersect` uses.
+      A covariance that isn't positive definite is refused. Considered states aren't kept still by the sum; documented, not solved.
+    - **It doesn't find the fault.** That is #169.
 
 ## Constraints
 

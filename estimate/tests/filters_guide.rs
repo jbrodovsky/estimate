@@ -109,6 +109,46 @@ fn information() {
     assert!((along_x - 3.0).abs() < 1e-12 && (along_y + 1.0).abs() < 1e-12);
 }
 
+fn federated_page() -> Result<(f64, f64), FilterError> {
+    // --8<-- [start:federated]
+    use estimate::covariance::{Covariance, Dense};
+    use estimate::federated::Federated;
+    use estimate::model::{LinearMeasurement, LinearProcess};
+    use nalgebra::{Matrix1, Matrix1x2, Matrix2, Matrix2x1, Vector1, Vector2};
+
+    // (position, velocity), one second per step, and two sensors of the position.
+    let motion = LinearProcess::new(
+        Matrix2::new(1.0, 1.0, 0.0, 1.0),
+        Matrix2x1::new(0.5, 1.0),
+        Matrix2::identity() * 0.01,
+    )?;
+    let coarse = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(4.0))?;
+    let fine = LinearMeasurement::new(Matrix1x2::new(1.0, 0.0), Matrix1::new(0.25))?;
+
+    // A local filter for each. Give the prior and the process noise of the whole: the shares are taken care of.
+    let mut federated = Federated::<_, _, 2>::new(Vector2::<f64>::zeros(), &Dense::new(Matrix2::identity())?)?;
+    federated.predict(&motion, &Vector1::new(0.2))?;
+    federated.update(0, &coarse, &Vector1::new(0.9))?;
+    federated.update(1, &fine, &Vector1::new(0.3))?;
+    let master = federated.fuse()?; // or `share()`, to give it back to the local filters
+
+    // The coarse sensor fails: without it, the master is what the fine one knows.
+    federated.take_out(0)?;
+    let without = federated.fuse()?;
+    let deviations = (
+        master.covariance().dense().m11.sqrt(),
+        without.covariance().dense().m11.sqrt(),
+    );
+    // --8<-- [end:federated]
+    Ok(deviations)
+}
+
+#[test]
+fn federated() {
+    let (both, fine_only) = federated_page().unwrap();
+    assert!(both < fine_only && fine_only < 0.5, "{both} {fine_only}");
+}
+
 fn particle_page() -> Result<f64, FilterError> {
     // --8<-- [start:particle]
     use estimate::filter::{Estimate, Predict, Update};

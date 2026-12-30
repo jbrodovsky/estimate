@@ -90,6 +90,7 @@ nav:
       - Kalman filter (KF / EKF / ESKF): filters/kalman.md
       - Unscented Kalman filter: filters/ukf.md
       - Information filter: filters/information.md
+      - Federated filter: filters/federated.md
       - Particle filter: filters/particle.md
       - Histogram / grid filter: filters/histogram.md
       - Ensemble Kalman filter: filters/enkf.md
