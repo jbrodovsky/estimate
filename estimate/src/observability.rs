@@ -46,11 +46,12 @@
 //! let mut span = Observability::new();
 //! span.update(&state, &sensor)?;
 //! let report = span.report(&scales)?;
-//! let unobserved = report.directions().next().unwrap();
-//! assert!(!unobserved.is_observed());
-//! for (_, component, share) in unobserved.components::<Block<Motion, Vector2<f64>>>() {
-//!     assert_eq!(share, if component.name == "velocity" { 1.0 } else { 0.0 });
+//! for unobserved in report.directions().filter(|direction| !direction.is_observed()) {
+//!     for (_, component, share) in unobserved.components::<Block<Motion, Vector2<f64>>>() {
+//!         assert_eq!(share, if component.name == "velocity" { 1.0 } else { 0.0 });
+//!     }
 //! }
+//! assert_eq!(report.remaining_deviations().y, 2.0);
 //!
 //! span.predict(&state, &cart, &SVector::zeros())?;
 //! span.update(&state, &sensor)?;
@@ -493,8 +494,9 @@ where
 /// use estimate::observability::Observability;
 ///
 /// let report = Observability::<Vector1<f64>>::new().report(&Vector1::new(2.0))?;
-/// let direction = report.directions().next().unwrap();
-/// assert_eq!((direction.information(), direction.error().x.abs()), (0.0, 2.0));
+/// let direction = report.directions().next();
+/// let described = direction.map(|direction| (direction.information(), direction.error().x.abs()));
+/// assert_eq!(described, Some((0.0, 2.0)));
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -533,8 +535,9 @@ where
     /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.01))?;
     /// let mut span = Observability::new();
     /// span.update(&Vector1::new(0.0_f64), &sensor)?;
-    /// let direction = span.report(&Vector1::new(1.0))?.directions().next().unwrap();
-    /// assert!((direction.information() - 100.0).abs() < 1e-9);
+    /// for direction in span.report(&Vector1::new(1.0))?.directions() {
+    ///     assert!((direction.information() - 100.0).abs() < 1e-9);
+    /// }
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn information(&self) -> T {
@@ -581,8 +584,11 @@ where
     /// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, -1.0), Matrix1::new(1.0))?;
     /// let mut span = Observability::new();
     /// span.update(&Vector2::new(0.0_f64, 0.0), &sensor)?;
-    /// let error = span.report(&Vector2::new(2.0, 2.0))?.directions().next().unwrap().error();
-    /// assert!((error.x - error.y).abs() < 1e-9 && (error.norm() - 2.0).abs() < 1e-9);
+    /// let report = span.report(&Vector2::new(2.0, 2.0))?;
+    /// for unobserved in report.directions().filter(|direction| !direction.is_observed()) {
+    ///     let error = unobserved.error();
+    ///     assert!((error.x - error.y).abs() < 1e-9 && (error.norm() - 2.0).abs() < 1e-9);
+    /// }
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn error(&self) -> OVector<T, N> {
@@ -617,10 +623,12 @@ where
     /// let reading = LinearMeasurement::new(Matrix1x2::new(1.0, 1.0), Matrix1::new(1.0))?;
     /// let mut span = Observability::new();
     /// span.update(&Vector2::new(5.0_f64, 0.0), &reading)?;
-    /// let unobserved = span.report(&Vector2::new(1.0, 1.0))?.directions().next().unwrap();
-    /// for (block, component, share) in unobserved.components::<Block<Scale, Vector2<f64>>>() {
-    ///     assert_eq!(block.name, "scale");
-    ///     assert!((share - 0.5).abs() < 1e-9, "half of it is the {}", component.name);
+    /// let report = span.report(&Vector2::new(1.0, 1.0))?;
+    /// for unobserved in report.directions().filter(|direction| !direction.is_observed()) {
+    ///     for (block, component, share) in unobserved.components::<Block<Scale, Vector2<f64>>>() {
+    ///         assert_eq!(block.name, "scale");
+    ///         assert!((share - 0.5).abs() < 1e-9, "half of it is the {}", component.name);
+    ///     }
     /// }
     /// # Ok::<(), FilterError>(())
     /// ```
