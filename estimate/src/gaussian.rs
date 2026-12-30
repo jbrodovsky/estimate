@@ -720,12 +720,37 @@ where
         if !is_finite(&predicted) {
             return Err(FilterError::NonFinite);
         }
-        let mut predicted_covariance = self.belief.covariance.clone();
-        predicted_covariance.propagate(&transition_jacobian, &process_noise)?;
-        self.belief = Gaussian {
-            mean: predicted,
-            covariance: predicted_covariance,
-        };
+        // No copy is kept: a covariance that can't be propagated stays as it was.
+        self.belief.covariance.propagate(&transition_jacobian, &process_noise)?;
+        self.belief.mean = predicted;
+        Ok(())
+    }
+}
+
+impl<X, C> KalmanFilter<X, C>
+where
+    X: Manifold,
+    C: Covariance<X::Scalar, X::Dim>,
+    DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
+{
+    /// The covariance update followed by the reset, on a copy that replaces $P$ only if both succeed.
+    ///
+    /// It is a function of its own so that the copy is on the stack only when the reset is on.
+    #[inline(never)]
+    fn update_and_reset_covariance<M: DimName>(
+        &mut self,
+        posterior: &X,
+        gain: &Gain<X::Scalar, X::Dim, M>,
+        observation_jacobian: &OMatrix<X::Scalar, M, X::Dim>,
+        measurement_noise: &OMatrix<X::Scalar, M, M>,
+    ) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, X::Dim> + Allocator<X::Dim, M> + Allocator<M, M>,
+    {
+        let mut covariance = self.belief.covariance.clone();
+        covariance.update(gain, observation_jacobian, measurement_noise)?;
+        reset_covariance(&self.belief.mean, posterior, &mut covariance)?;
+        self.belief.covariance = covariance;
         Ok(())
     }
 }
@@ -759,15 +784,15 @@ where
         if !is_finite(&posterior) {
             return Err(FilterError::NonFinite);
         }
-        let mut covariance = self.belief.covariance.clone();
-        covariance.update(&gain, &observation_jacobian, &measurement_noise)?;
         if self.covariance_reset {
-            reset_covariance(prior, &posterior, &mut covariance)?;
+            self.update_and_reset_covariance(&posterior, &gain, &observation_jacobian, &measurement_noise)?;
+        } else {
+            // No copy is kept: a covariance that can't be updated stays as it was.
+            self.belief
+                .covariance
+                .update(&gain, &observation_jacobian, &measurement_noise)?;
         }
-        self.belief = Gaussian {
-            mean: posterior,
-            covariance,
-        };
+        self.belief.mean = posterior;
         Ok(report)
     }
 }
@@ -785,6 +810,9 @@ where
         + Allocator<X::Dim, <H::Z as Manifold>::Dim>,
 {
     /// $G = P H^\top$, $M = H P H^\top$.
+    ///
+    /// Not inlined, so that a gate has its matrices on the stack only when it rejects a measurement.
+    #[inline(never)]
     fn inflate_observed(&mut self, model: &H, factor: X::Scalar) -> Result<(), FilterError> {
         let observation_jacobian = model.observation_jacobian(&self.belief.mean)?;
         let cross_covariance = &observation_jacobian * self.belief.covariance.dense();
@@ -2810,6 +2838,7 @@ where
 /// $G$ is [`Manifold::reset_jacobian`] when the state knows it, else central differences. Callers
 /// pass a temporary covariance and commit it only on `Ok`, so an error leaves their belief as it
 /// was.
+#[inline(never)]
 pub(crate) fn reset_covariance<T, X, C>(prior: &X, posterior: &X, covariance: &mut C) -> Result<(), FilterError>
 where
     T: RealField,
@@ -3138,6 +3167,21 @@ mod tests {
             filter.predict(&nan, &Vector1::new(f64::NAN)),
             Err(FilterError::NonFinite)
         );
+        assert_eq!(filter, before);
+    }
+
+    /// The filter keeps no copy of its covariance, so one that overflows must leave the mean alone, too.
+    #[test]
+    fn an_overflowing_covariance_leaves_the_belief_unchanged() {
+        let mut filter = Kf::new(Vector2::new(1.0, 2.0), Dense::new(Matrix2::identity()).unwrap()).unwrap();
+        let before = filter.clone();
+        let huge = LinearProcess::new(
+            Matrix2::identity() * 1e200,
+            Matrix2x1::new(1.0, 0.0),
+            Matrix2::identity(),
+        )
+        .unwrap();
+        assert_eq!(filter.predict(&huge, &Vector1::new(0.0)), Err(FilterError::NonFinite));
         assert_eq!(filter, before);
     }
 

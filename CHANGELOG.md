@@ -44,6 +44,10 @@ minor version bump (0.x) may contain breaking changes.
   time. With the 19 states of an inertial navigation system, a step that fuses a GNSS fix takes 0.93 instead of
   1.47 million instructions on a Cortex-M7. Results are the same within rounding. A filter with two states takes
   about 300 instructions more per step.
+- A step of a `KalmanFilter` with a `Dense` covariance works in place (#178, #179), so it needs a third of the stack. With 19
+  states in `f64` on a Cortex-M7, the deepest chain of calls of an update goes from 40.1 to 12.9 kB, of an update behind a
+  `Gate` from 61.9 to 16.2 kB, and of a prediction from 20.6 to 9.0 kB. Results are the same, bit for bit. A failed step
+  still leaves the belief as it was.
 
 ## [0.6.0] - 2026-12-25
 

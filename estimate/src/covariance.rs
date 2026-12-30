@@ -810,9 +810,11 @@ where
         transition_jacobian: &OMatrix<T, N, N>,
         process_noise: &OMatrix<T, N, N>,
     ) -> Result<(), FilterError> {
-        let updated = all_finite(conjugate(transition_jacobian, &self.covariance) + process_noise)?;
-        self.covariance = symmetrize(&updated);
-        Ok(())
+        let mut scratch = OMatrix::<T, N, N>::zeros();
+        let mut updated = OMatrix::<T, N, N>::zeros();
+        conjugate_into(&mut updated, &mut scratch, transition_jacobian, &self.covariance);
+        updated += process_noise;
+        self.replace_with(&mut updated)
     }
 
     /// $S = H P H^\top + R$, $K = (S^{-1} H P)^\top$ by Cholesky solve.
@@ -854,13 +856,18 @@ where
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
+        // Three matrices of the size of P are all that this needs: each is used again once it is free.
         let kalman_gain = &gain.matrix;
-        let joseph_factor =
-            OMatrix::<T, N, N>::identity() - multiply_by_transpose(kalman_gain, &observation_jacobian.transpose());
-        let measured = multiply_by_transpose(&(kalman_gain * measurement_noise), kalman_gain);
-        let updated = all_finite(conjugate(&joseph_factor, &self.covariance) + measured)?;
-        self.covariance = symmetrize(&updated);
-        Ok(())
+        let mut joseph_factor = OMatrix::<T, N, N>::zeros();
+        multiply_by_transpose_into(&mut joseph_factor, kalman_gain, &observation_jacobian.transpose());
+        subtract_from_identity(&mut joseph_factor);
+        let mut scratch = OMatrix::<T, N, N>::zeros();
+        let mut updated = OMatrix::<T, N, N>::zeros();
+        conjugate_into(&mut updated, &mut scratch, &joseph_factor, &self.covariance);
+        let measured = &mut scratch;
+        multiply_by_transpose_into(measured, &(kalman_gain * measurement_noise), kalman_gain);
+        updated += &*measured;
+        self.replace_with(&mut updated)
     }
 
     fn dense(&self) -> OMatrix<T, N, N> {
@@ -882,9 +889,36 @@ where
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
     {
-        let updated =
-            all_finite(&self.covariance - &gain.matrix * &gain.innovation_covariance * gain.matrix.transpose())?;
-        self.covariance = symmetrize(&updated);
+        let mut updated = &gain.matrix * &gain.innovation_covariance * gain.matrix.transpose();
+        // Over the slices: nalgebra's own iterators cost several times as much.
+        for (subtracted, prior) in updated.as_mut_slice().iter_mut().zip(self.covariance.as_slice()) {
+            *subtracted = prior.clone() - subtracted.clone();
+        }
+        self.replace_with(&mut updated)
+    }
+
+    /// $P \leftarrow P + \Delta$, then symmetrized.
+    fn inflate(&mut self, increase: &OMatrix<T, N, N>) -> Result<(), FilterError> {
+        // The sum starts at zero, as a prediction with F = I starts it: the same bits come out, a zero's sign included.
+        let mut updated = increase.clone();
+        for (sum, prior) in updated.as_mut_slice().iter_mut().zip(self.covariance.as_slice()) {
+            *sum = (T::zero() + prior.clone()) + sum.clone();
+        }
+        self.replace_with(&mut updated)
+    }
+}
+
+impl<T: RealField, N: DimName> Dense<T, N>
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    /// Takes a new covariance, symmetrized, if all of it is finite. Otherwise $P$ stays as it is.
+    fn replace_with(&mut self, updated: &mut OMatrix<T, N, N>) -> Result<(), FilterError> {
+        if !updated.as_slice().iter().all(T::is_finite) {
+            return Err(FilterError::NonFinite);
+        }
+        symmetrize_mut(updated);
+        self.covariance.as_mut_slice().clone_from_slice(updated.as_slice());
         Ok(())
     }
 }
@@ -1412,8 +1446,42 @@ pub(crate) fn conjugate<T: RealField, N: DimName>(
 where
     DefaultAllocator: Allocator<N, N>,
 {
-    let half = multiply_by_transpose(covariance, jacobian);
-    multiply_by_transpose(&half.transpose(), jacobian)
+    let mut scratch = OMatrix::<T, N, N>::zeros();
+    let mut product = OMatrix::<T, N, N>::zeros();
+    conjugate_into(&mut product, &mut scratch, jacobian, covariance);
+    product
+}
+
+/// $F P F^\top$ for a symmetric $P$, written into `product`. `scratch` is overwritten.
+///
+/// The callers bring the two matrices, so that no more of this size are on the stack than they need.
+fn conjugate_into<T: RealField, N: DimName>(
+    product: &mut OMatrix<T, N, N>,
+    scratch: &mut OMatrix<T, N, N>,
+    jacobian: &OMatrix<T, N, N>,
+    covariance: &OMatrix<T, N, N>,
+) where
+    DefaultAllocator: Allocator<N, N>,
+{
+    // P Fᵀ, and turned over it is F P, since P is symmetric.
+    multiply_by_transpose_into(scratch, covariance, jacobian);
+    scratch.transpose_mut();
+    multiply_by_transpose_into(product, scratch, jacobian);
+}
+
+/// $I - A$, in place.
+fn subtract_from_identity<T: RealField, N: DimName>(matrix: &mut OMatrix<T, N, N>)
+where
+    DefaultAllocator: Allocator<N, N>,
+{
+    // A chunk is a column. Its length may not be zero, which nalgebra's dimensions can be.
+    let columns = matrix.as_mut_slice().chunks_exact_mut(N::dim().max(1));
+    for (column_index, column) in columns.enumerate() {
+        for (row_index, entry) in column.iter_mut().enumerate() {
+            let identity = if row_index == column_index { T::one() } else { T::zero() };
+            *entry = identity - entry.clone();
+        }
+    }
 }
 
 /// $A B^\top$, where $B$ may have many zeros.
@@ -1426,10 +1494,23 @@ fn multiply_by_transpose<T: RealField, R: DimName, C: DimName, K: DimName>(
 where
     DefaultAllocator: Allocator<R, K> + Allocator<C, K> + Allocator<R, C>,
 {
+    let mut product = OMatrix::<T, R, C>::zeros();
+    multiply_by_transpose_into(&mut product, left, right);
+    product
+}
+
+/// [`multiply_by_transpose`] into a matrix that the caller brings. What it held is overwritten.
+fn multiply_by_transpose_into<T: RealField, R: DimName, C: DimName, K: DimName>(
+    product: &mut OMatrix<T, R, C>,
+    left: &OMatrix<T, R, K>,
+    right: &OMatrix<T, C, K>,
+) where
+    DefaultAllocator: Allocator<R, K> + Allocator<C, K> + Allocator<R, C>,
+{
     // A chunk is a column. Its length may not be zero, which nalgebra's dimensions can be.
     let rows = R::dim().max(1);
     let columns = C::dim().max(1);
-    let mut product = OMatrix::<T, R, C>::zeros();
+    product.as_mut_slice().fill(T::zero());
     for (left_column, factors) in left
         .as_slice()
         .chunks_exact(rows)
@@ -1441,7 +1522,6 @@ where
             }
         }
     }
-    product
 }
 
 /// Adds `factor` times each value to its sum.
@@ -1456,11 +1536,36 @@ pub(crate) fn symmetrize<T: RealField, N: DimName>(covariance: &OMatrix<T, N, N>
 where
     DefaultAllocator: Allocator<N, N>,
 {
+    let mut symmetric = covariance.clone();
+    symmetrize_mut(&mut symmetric);
+    symmetric
+}
+
+/// $\tfrac{1}{2} (P + P^\top)$, in place.
+pub(crate) fn symmetrize_mut<T: RealField, N: DimName>(covariance: &mut OMatrix<T, N, N>)
+where
+    DefaultAllocator: Allocator<N, N>,
+{
     // Halve before adding, so the average of finite entries cannot overflow.
     let half: T = nalgebra::convert(0.5);
-    covariance.zip_map(&covariance.transpose(), |entry, mirrored| {
-        entry * half.clone() + mirrored * half.clone()
-    })
+    let size = N::dim();
+    for column in 0..size {
+        for row in column..size {
+            let (Some(entry), Some(mirrored)) = (covariance.get((row, column)), covariance.get((column, row))) else {
+                continue;
+            };
+            let (below, above) = (
+                entry.clone() * half.clone() + mirrored.clone() * half.clone(),
+                mirrored.clone() * half.clone() + entry.clone() * half.clone(),
+            );
+            if let Some(entry) = covariance.get_mut((row, column)) {
+                *entry = below;
+            }
+            if let Some(mirrored) = covariance.get_mut((column, row)) {
+                *mirrored = above;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1472,7 +1577,9 @@ mod tests {
     use proptest::prelude::*;
     use rand_pcg::Pcg64Mcg;
 
-    use super::{Covariance, Dense, FilterError, Gain, ObservedDirections, inflate_covariance};
+    use super::{
+        Covariance, Dense, FilterError, Gain, ObservedDirections, inflate_covariance, multiply_by_transpose, symmetrize,
+    };
     use crate::ensemble::EnsembleKalmanFilter;
     use crate::filter::InflateObserved;
     use crate::model::{LinearMeasurement, standard_normal};
@@ -1483,6 +1590,124 @@ mod tests {
             let factor = SMatrix::<f64, N, N>::from_fn(|i, j| rows[i][j]);
             factor * factor.transpose() + SMatrix::identity() * min_eigenvalue
         })
+    }
+
+    /// $\tfrac{1}{2} (P + P^\top)$ as it was before it worked in place.
+    fn symmetrized_from_copies<const N: usize>(covariance: &SMatrix<f64, N, N>) -> SMatrix<f64, N, N> {
+        covariance.zip_map(&covariance.transpose(), |entry, mirrored| entry * 0.5 + mirrored * 0.5)
+    }
+
+    /// $F P F^\top$ as it was before it worked in place.
+    fn conjugated_from_copies<const N: usize>(
+        jacobian: &SMatrix<f64, N, N>,
+        covariance: &SMatrix<f64, N, N>,
+    ) -> SMatrix<f64, N, N> {
+        let half = multiply_by_transpose(covariance, jacobian);
+        multiply_by_transpose(&half.transpose(), jacobian)
+    }
+
+    /// Every bit of a matrix: `==` takes $-0$ for $0$.
+    fn bits<const R: usize, const C: usize>(matrix: &SMatrix<f64, R, C>) -> SMatrix<u64, R, C> {
+        matrix.map(f64::to_bits)
+    }
+
+    proptest! {
+        /// Working in place took nothing from the results: not a bit of a prediction differs.
+        #[test]
+        fn propagating_in_place_gives_the_same_bits(
+            prior in spd::<4>(0.1),
+            transition in matrix::<4, 4>(),
+            noise in spd::<4>(0.0),
+        ) {
+            let mut covariance = Dense::new(prior).unwrap();
+            let expected = symmetrized_from_copies(&(conjugated_from_copies(&transition, &covariance.dense()) + noise));
+            covariance.propagate(&transition, &noise).unwrap();
+            prop_assert_eq!(bits(&covariance.dense()), bits(&expected));
+        }
+
+        /// Nor does a bit of an update, in the Joseph form or in the short one.
+        #[test]
+        fn updating_in_place_gives_the_same_bits(
+            prior in spd::<4>(0.1),
+            observation in matrix::<2, 4>(),
+            noise in spd::<2>(0.1),
+        ) {
+            let covariance = Dense::new(prior).unwrap();
+            let gain = covariance.gain(&observation, &noise).unwrap();
+            let kalman_gain = &gain.matrix;
+            let joseph_factor =
+                SMatrix::<f64, 4, 4>::identity() - multiply_by_transpose(kalman_gain, &observation.transpose());
+            let measured = multiply_by_transpose(&(kalman_gain * noise), kalman_gain);
+            let joseph = symmetrized_from_copies(&(conjugated_from_copies(&joseph_factor, &covariance.dense()) + measured));
+            let mut updated = covariance.clone();
+            updated.update(&gain, &observation, &noise).unwrap();
+            prop_assert_eq!(bits(&updated.dense()), bits(&joseph));
+
+            let short = symmetrized_from_copies(
+                &(covariance.dense() - kalman_gain * gain.innovation_covariance() * kalman_gain.transpose()),
+            );
+            let mut updated = covariance;
+            updated.update_from_gain(&gain).unwrap();
+            prop_assert_eq!(bits(&updated.dense()), bits(&short));
+        }
+
+        /// Inflating is a prediction with $F = I$, without its products.
+        #[test]
+        fn inflating_gives_the_bits_of_a_prediction(prior in spd::<4>(0.1), increase in spd::<4>(0.0)) {
+            let mut inflated = Dense::new(prior).unwrap();
+            let mut predicted = inflated.clone();
+            inflated.inflate(&increase).unwrap();
+            predicted.propagate(&SMatrix::identity(), &increase).unwrap();
+            prop_assert_eq!(bits(&inflated.dense()), bits(&predicted.dense()));
+        }
+
+        #[test]
+        fn symmetrizing_in_place_gives_the_same_bits(square in matrix::<5, 5>()) {
+            prop_assert_eq!(bits(&symmetrize(&square)), bits(&symmetrized_from_copies(&square)));
+        }
+    }
+
+    /// Zeros with a sign come out as they did before, too.
+    #[test]
+    fn signed_zeros_keep_their_bits() {
+        let prior = Matrix2::new(1.0, -0.0, -0.0, 0.0);
+        let transition = Matrix2::new(-0.0, 1.0, 0.0, -1.0);
+        for noise in [Matrix2::zeros(), Matrix2::new(-0.0, -0.0, -0.0, -0.0)] {
+            let mut covariance = Dense::new(prior).unwrap();
+            let expected = symmetrized_from_copies(&(conjugated_from_copies(&transition, &covariance.dense()) + noise));
+            covariance.propagate(&transition, &noise).unwrap();
+            assert_eq!(bits(&covariance.dense()), bits(&expected));
+
+            let mut inflated = Dense::new(prior).unwrap();
+            let mut predicted = inflated.clone();
+            inflated.inflate(&noise).unwrap();
+            predicted.propagate(&Matrix2::identity(), &noise).unwrap();
+            assert_eq!(bits(&inflated.dense()), bits(&predicted.dense()));
+        }
+        let skewed = Matrix2::new(-0.0, 0.0, -0.0, -0.0);
+        assert_eq!(bits(&symmetrize(&skewed)), bits(&symmetrized_from_copies(&skewed)));
+    }
+
+    /// With no copy of $P$ to fall back on, a result that overflows must still leave $P$ alone.
+    #[test]
+    fn an_overflow_leaves_the_covariance_unchanged() {
+        let before = Dense::new(Matrix2::new(2.0, 0.5, 0.5, 1.0)).unwrap();
+        let mut covariance = before.clone();
+        assert_eq!(
+            covariance.propagate(&(Matrix2::identity() * 1e200), &Matrix2::identity()),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(covariance, before);
+
+        let gain = Gain::new(Vector2::new(1e200, 0.0), Matrix1::new(1.0)).unwrap();
+        let observation = nalgebra::RowVector2::new(1.0, 0.0);
+        assert_eq!(
+            covariance.update(&gain, &observation, &Matrix1::new(1.0)),
+            Err(FilterError::NonFinite)
+        );
+        assert_eq!(covariance, before);
+        assert_eq!(covariance.update_from_gain(&gain), Err(FilterError::NonFinite));
+        assert_eq!(covariance, before);
     }
 
     fn matrix<const R: usize, const C: usize>() -> impl Strategy<Value = SMatrix<f64, R, C>> {
