@@ -911,6 +911,12 @@ sure of themselves that they ignore their sensors. With intersection the tracker
 filter with both sensors. Its NEES is below the bounds: it claims less than it could, which is the price of
 not knowing the correlation.
 
+## Three sensors, one of which drifts
+
+A [federated filter](../filters/federated.md#worked-example) keeps a local filter for each of three sensors. When one of them
+drifts and is taken out, the estimate is right at once, where one filter with all three sensors needs ten seconds to forget
+the drift. The example is `tracking_federated`, and its page has the numbers.
+
 ## References
 
 - S. J. Julier, J. K. Uhlmann. A non-divergent estimation algorithm in the presence of unknown

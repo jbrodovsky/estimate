@@ -23,6 +23,11 @@ minor version bump (0.x) may contain breaking changes.
   true state has blocks that the filter lacks, without a Monte Carlo run (#166).
 - `observability::Observability`: which directions of the error state a span of predictions and measurements observes, how
   strongly, and which it doesn't, in terms of the blocks of the state (#167).
+- `federated::Federated`: a federated filter (#168). Each group of sensors has a local `KalmanFilter`, and the master
+  sums what they know: `fuse` computes it, `share` gives it back to the local filters. With sharing after every round and
+  linear models it is the one filter with all sensors, within rounding. `take_out` and `put_back` remove and return a local
+  filter while the others run.
+- Worked example `tracking_federated`: three sensors, one of which drifts for a minute.
 - `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
   needs no change.
 
