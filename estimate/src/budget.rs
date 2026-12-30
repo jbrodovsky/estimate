@@ -38,8 +38,8 @@
 //! let covariance = filter.belief().covariance().dense();
 //! assert!((budget.total() - covariance).norm() < 1e-12);
 //! // Most of what is left uncertain is due to the sensor.
-//! let (largest, _) = budget.shares().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
-//! assert_eq!(largest, "sensor");
+//! let largest = budget.shares().max_by(|a, b| a.1.x.total_cmp(&b.1.x));
+//! assert_eq!(largest.map(|(source, _)| source), Some("sensor"));
 //! # Ok::<(), FilterError>(())
 //! ```
 
@@ -107,7 +107,7 @@ use crate::model::{GaussianMeasurement, LinearizeMeasurement, LinearizeProcess};
 /// use estimate::nalgebra::{Matrix1, U1};
 ///
 /// let budget = ErrorBudget::<f64, U1, 2>::new([("tilt", Matrix1::new(1.0)), ("drift", Matrix1::new(3.0))])?;
-/// assert_eq!(budget.share("drift").unwrap().x, 0.75 * budget.total().x);
+/// assert_eq!(budget.share("drift"), Some(&(budget.total() * 0.75)));
 /// # Ok::<(), FilterError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +174,7 @@ where
     /// let covariance = Matrix2::from_diagonal(&Vector2::new(4.0, 0.01));
     /// let by_block = State::blocks().map(|block| (block.name, block.part_of(&covariance)));
     /// let budget = ErrorBudget::<f64, U2, 3>::new(by_block)?;
-    /// assert_eq!(budget.share("sensor offset").unwrap().m22, 0.01);
+    /// assert_eq!(budget.share("sensor offset"), Some(&Matrix2::new(0.0, 0.0, 0.0, 0.01)));
     /// assert_eq!(budget.total(), covariance);
     /// # Ok::<(), FilterError>(())
     /// ```
@@ -214,7 +214,7 @@ where
     /// let mut budget = ErrorBudget::<f64, U1, 2>::new([("start", Matrix1::new(1.0))])?;
     /// budget.add("inflation", &Matrix1::new(0.5))?;
     /// budget.add("inflation", &Matrix1::new(0.25))?;
-    /// assert_eq!(budget.share("inflation").unwrap().x, 0.75);
+    /// assert_eq!(budget.share("inflation"), Some(&Matrix1::new(0.75)));
     /// // Both places are taken.
     /// assert_eq!(budget.add("shock", &Matrix1::new(1.0)), Err(FilterError::BufferFull));
     /// # Ok::<(), FilterError>(())
@@ -288,8 +288,8 @@ where
     /// let filter = Kf::new(Vector1::new(0.0_f64), Dense::new(start)?)?;
     /// let mut budget = ErrorBudget::<f64, U1, 2>::new([("start", start)])?;
     /// budget.predict(&filter, &doubling, &Vector1::zeros(), [("noise", Matrix1::new(1.0))])?;
-    /// assert_eq!(budget.share("start").unwrap().x, 4.0);
-    /// assert_eq!(budget.share("noise").unwrap().x, 1.0);
+    /// assert_eq!(budget.share("start"), Some(&Matrix1::new(4.0)));
+    /// assert_eq!(budget.share("noise"), Some(&Matrix1::new(1.0)));
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn predict<X, C, P>(
@@ -351,8 +351,8 @@ where
     /// filter.update(&sensor, &Vector1::new(1.0))?;
     /// budget.update(&before, &filter, &sensor, [("sensor", noise)])?;
     /// // The gain is 3/4: (1 − 3/4)² · 3 and (3/4)² · 1.
-    /// assert!((budget.share("start").unwrap().x - 0.1875).abs() < 1e-15);
-    /// assert!((budget.share("sensor").unwrap().x - 0.5625).abs() < 1e-15);
+    /// assert_eq!(budget.share("start"), Some(&Matrix1::new(0.1875)));
+    /// assert_eq!(budget.share("sensor"), Some(&Matrix1::new(0.5625)));
     /// # Ok::<(), FilterError>(())
     /// ```
     pub fn update<X, C, H, M>(
@@ -374,15 +374,15 @@ where
         let observation_jacobian = sensor.observation_jacobian(mean)?;
         let optimal = covariance.gain(&observation_jacobian, &sensor.measurement_noise(mean))?;
         let gain = covariance.applied_gain(&optimal);
-        // An error e becomes G ((I − K H) e + K v), where G is the reset, or I without it.
-        let reset = if before.covariance_reset() {
-            reset_jacobian(mean, after.belief().mean())?
-        } else {
-            OMatrix::<T, N, N>::identity()
-        };
         let kept = OMatrix::<T, N, N>::identity() - &gain * observation_jacobian;
-        let noise_gain = &reset * gain;
-        let mut updated = self.carried(&(reset * kept))?;
+        // An error e becomes (I − K H) e + K v, and G times that with the reset.
+        let (kept, noise_gain) = if before.covariance_reset() {
+            let reset = reset_jacobian(mean, after.belief().mean())?;
+            (&reset * kept, reset * gain)
+        } else {
+            (kept, gain)
+        };
+        let mut updated = self.carried(&kept)?;
         updated.add_all(
             noises
                 .into_iter()

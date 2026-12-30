@@ -1012,9 +1012,10 @@ impl BlockPlace {
     /// }
     /// type State = Joined<Block<Height, Vector1<f64>>, Block<Offset, Vector1<f64>>>;
     ///
-    /// let offset = State::block_at(1).unwrap();
-    /// let part = offset.part_of(&Matrix2::new(4.0, 0.5, 0.5, 9.0));
-    /// assert_eq!(part, Matrix2::new(0.0, 0.0, 0.0, 9.0));
+    /// let covariance = Matrix2::new(4.0, 0.5, 0.5, 9.0);
+    /// let mut parts = State::blocks().map(|block| (block.name, block.part_of(&covariance)));
+    /// assert_eq!(parts.next(), Some(("height", Matrix2::new(4.0, 0.0, 0.0, 0.0))));
+    /// assert_eq!(parts.next(), Some(("barometer offset", Matrix2::new(0.0, 0.0, 0.0, 9.0))));
     /// ```
     pub fn part_of<T: RealField, N: DimName>(&self, covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
     where
