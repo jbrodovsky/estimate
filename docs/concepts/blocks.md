@@ -58,6 +58,26 @@ clock's bias on its drift, forms one block with it, or belongs to the base.
 A process carries the label of its block, as in `Block::<GyroscopeBias, _>::new(walk)`. Giving the noise of the
 gyroscope to the accelerometer does not compile.
 
+## Blocks that count but aren't estimated
+
+Some errors are known to be there and can't be found from the measurements: a lever arm that was measured with a ruler, a
+scale error on a flight without turns. Estimating them makes a filter slow and can make it wrong. Leaving them out makes
+it too sure of itself. A Schmidt-Kalman filter does the third thing. It *considers* them: their uncertainty enters the gain of the
+other states, and an update leaves their estimate and their own covariance as they are.
+
+`covariance::Considered` wraps the covariance of a filter and says which states are treated so:
+
+```rust
+--8<-- "estimate/tests/blocks_guide.rs:considered"
+```
+
+It works with the `KalmanFilter` and the `UnscentedKalmanFilter`. With no state marked, the results are the same bits as
+without it. The choice is made at run time, so a block can be considered until the vehicle turns and estimated from then on:
+make the filter again from its mean and `covariance.estimating(&rows)`.
+
+A considered state gets no surer with time, and neither does what depends on it. That is the point, and also the price: where the
+measurements do tell a bias apart, estimating it gives the better filter.
+
 ## Jacobians
 
 Without one, the base gets its Jacobian by central differences. Written by hand, it is set one block at a time, so it

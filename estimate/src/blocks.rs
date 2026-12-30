@@ -851,6 +851,40 @@ where
     {
         place(jacobian, columns, 0, Self::START);
     }
+
+    /// The rows of the state's error vector that belong to this block.
+    ///
+    /// # Returns
+    ///
+    /// `true` for each of them, to mark the block in [`Considered`](crate::covariance::Considered).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::blocks::{Block, Component, Contains, Joined, Label};
+    /// # use estimate::nalgebra::Vector1;
+    /// # struct Bias;
+    /// # impl Label for Bias {
+    /// #     const NAME: &'static str = "bias";
+    /// #     const COMPONENTS: &'static [Component] = &[Component::new("bias", "m")];
+    /// # }
+    /// # struct Height;
+    /// # impl Label for Height {
+    /// #     const NAME: &'static str = "height";
+    /// #     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// # }
+    /// type State = Joined<Block<Height, Vector1<f64>>, Block<Bias, Vector1<f64>>>;
+    /// assert_eq!(<State as Contains<Bias, _>>::rows().as_slice(), [false, true]);
+    /// ```
+    fn rows() -> OVector<bool, Self::Dim> {
+        let mut rows = OVector::<bool, Self::Dim>::from_element(false);
+        let dimension = <<Self::Value as Manifold>::Dim as DimName>::DIM;
+        rows.iter_mut()
+            .skip(Self::START)
+            .take(dimension)
+            .for_each(|row| *row = true);
+        rows
+    }
 }
 
 impl<L: Label, X: Manifold> Contains<L, Here> for Block<L, X>

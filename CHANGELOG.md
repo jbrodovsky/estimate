@@ -14,6 +14,11 @@ minor version bump (0.x) may contain breaking changes.
   `Constant`, `RandomWalk`, `GaussMarkov` or yours. `Joined` makes one state of two, `ComposedProcess` puts the
   motion that depends on all blocks beside those that move by themselves, and `Layout` names every row of the
   error vector. The filters are unchanged, and results are those of the same state written by hand, bit for bit.
+- `covariance::Considered`: states that count in the gain and aren't estimated, as in a Schmidt-Kalman filter (#164). It wraps
+  the covariance of a `KalmanFilter` or an `UnscentedKalmanFilter`, and which states it considers is set at run time.
+  `Contains::rows` gives the rows of a block for it.
+- `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
+  needs no change.
 - `rao_blackwell::SharedCovarianceParticleFilter`: the Rao-Blackwellized particle filter for models whose
   matrices are the same for every particle (#149). It keeps one covariance and gives the estimate of
   `RaoBlackwellizedParticleFilter`, within rounding, in a fraction of the time: a twelfth with 6 linear

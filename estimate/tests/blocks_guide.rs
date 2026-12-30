@@ -7,9 +7,9 @@ use estimate::FilterError;
 use estimate::blocks::{
     BaseProcess, Block, Component, ComposedProcess, Contains, Joined, Label, Layout, NoBlocks, RandomWalk,
 };
-use estimate::covariance::Dense;
+use estimate::covariance::{Considered, Covariance, Dense};
 use estimate::filter::{Filter, Predict, Update};
-use estimate::gaussian::Ekf;
+use estimate::gaussian::{Ekf, KalmanFilter};
 use estimate::model::{GaussianMeasurement, LinearizeMeasurement, MeasurementModel};
 use nalgebra::{Matrix1, Matrix2, Matrix3, Vector1, Vector2};
 
@@ -181,6 +181,30 @@ mod with_a_bias {
         let (bias, drift) = bias_and_drift().unwrap();
         assert!((bias - 0.2).abs() < 0.01, "{bias}");
         assert!(drift.abs() < 0.01, "{drift}");
+    }
+
+    /// The bias and its variance after ten seconds, when it is considered and not estimated.
+    fn considered_bias() -> Result<(f64, f64), FilterError> {
+        let model = ComposedProcess::new(Accelerate, Block::new(RandomWalk::new(Vector1::new(0.0))?));
+        let start: State = Joined::new(Block::new(Vector2::zeros()), Block::new(Vector1::zeros()));
+        let uncertainty = Matrix3::from_diagonal(&nalgebra::Vector3::new(1.0, 1.0, 0.04));
+        // --8<-- [start:considered]
+        let bias = <State as Contains<AccelerometerBias, _>>::rows();
+        let covariance = Considered::new(Dense::new(uncertainty)?).considering(&bias);
+        let mut filter = KalmanFilter::new(start, covariance)?;
+        // --8<-- [end:considered]
+        for _ in 0..100 {
+            filter.predict(&model, &(0.2, 0.1))?;
+            filter.update(&PositionSensor, &Vector1::new(0.0))?;
+        }
+        let belief = filter.belief();
+        let bias = belief.mean().block::<AccelerometerBias, _>().x;
+        Ok((bias, belief.covariance().dense().m33))
+    }
+
+    #[test]
+    fn a_considered_bias_stays() {
+        assert_eq!(considered_bias().unwrap(), (0.0, 0.04));
     }
 
     #[test]

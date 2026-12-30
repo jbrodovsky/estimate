@@ -115,7 +115,8 @@ where
         let carried = &transition_jacobian * &filtered;
         let predicted = Self::new(
             model.transition(self.mean(), input),
-            C::from_dense(&carried * transition_jacobian.transpose() + &process_noise)?,
+            self.covariance()
+                .with_dense(&carried * transition_jacobian.transpose() + &process_noise)?,
         )?;
         let gain = smoother_gain(carried, &predicted.covariance().dense())?;
 
