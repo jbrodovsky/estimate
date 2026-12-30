@@ -563,6 +563,38 @@ This page records the decisions that shape the code.
     - **Unobserved directions are turned to lie along components.** An eigenvector solver returns any basis of the null space, and
       "position east and north, mixed" is no answer. Pivoting on the projection gives the one closest to the axes.
     - **Eigenvalues come from nalgebra**, so `report` has a `DimSub<U1>` bound and the collecting of the span doesn't.
+45. **Federated filter (#168):** `federated::Federated<X, C, LOCALS>` holds `LOCALS` filters `KalmanFilter<X, C>` and no master state.
+    - **The master is a function, `fuse`, and sharing is another, `share`.** The ways of sharing that the literature names (no reset,
+      at a reset, fusion reset) are then when the caller calls which, and need no mode. A stored master would be a copy to keep in step.
+    - **Equal shares, $P_i = n P$ and $Q_i = n Q$, among the local filters that take part.** Carlson's general $\beta_i$ let one filter
+      have more of the common information; nobody has asked, and equal ones need no argument that can be wrong (they must sum to 1).
+    - **`predict` takes the model of the whole** and wraps it so that each local filter sees $n Q$. So the same model serves the
+      federated filter and the central one that it is compared with.
+    - **A local filter has the whole state.** Carlson's local filters may have sensor states of their own that the master doesn't
+      have. That needs a projection between two state types; left out until the blocks (#163) are used for it.
+    - **Taking out drops that filter's share of the common information**, and the rest keep theirs, so the master is cautious until
+      the next sharing. Giving the share to the others would need the master, which may hold the fault. `put_back` does share, since
+      a filter that comes back has nothing of its own.
+    - **Fusion is by Cholesky factors in one tangent space**, that of the first local filter, with the transport that `intersect` uses.
+      A covariance that isn't positive definite is refused. Considered states aren't kept still by the sum; documented, not solved.
+    - **It doesn't find the fault.** That is #169.
+46. **Fault detection and exclusion (#169):** `exclusion::FaultDetector<X, SOURCES>` compares up to `SOURCES` beliefs of one state.
+    - **It takes beliefs, not a filter.** So it serves the local filters of `Federated`, by `sources()`, and any other estimates that
+      don't share errors. `None` in the array is an estimate that isn't there, and the verdict's index is the place in the array.
+    - **One statistic, the sum of squared distances from the fusion**, for detection and, on each rest, for exclusion. It is the sum
+      of the solution separations, so the leave-one-out solutions of the literature are in it without being computed one by one.
+    - **Excluded only if exactly one rest passes.** Taking the rest that agrees best left a sound source out in 1 of 100 runs of a slow
+      fault, at the moment when the fault was just detectable; then the faulty one stays. Waiting until one candidate is left costs a
+      little time and never did that in 700 runs.
+    - **The caller states two rates**, false alarm and missed detection, per comparison. Thresholds and noncentralities for every
+      number of sources are computed once in `new`, by `chi_squared_quantile` and a bisection on a noncentral $\chi^2$ (new, private,
+      a Poisson sum with a fixed bound).
+    - **Protection is two vectors per component**: the smallest detectable offset in each source, and the largest error that a less
+      detectable one causes in the fusion, $\sqrt{\lambda^* [P_{-i} - P_A]_{kk}}$. Not a protection level: the noise isn't added, since
+      how to add it (which quantile, for which integrity risk) is the caller's allocation.
+    - **It doesn't act.** `check` returns a verdict, and the caller takes the source out. A detector that held the federated filter
+      would decide for the caller what to do with `Unidentified`.
+    - **Rates over time aren't modelled.** Successive comparisons are correlated; documented, not corrected.
 
 ## Constraints
 

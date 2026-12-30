@@ -20,6 +20,8 @@
 //! - [`health`] — noticing that a filter has gone wrong without returning an error
 //! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle,
 //!   or over one covariance that all particles share
+//! - [`exclusion`] — finding the faulty one among several estimates, and leaving it out
+//! - [`federated`] — several local filters with sensors of their own, and a master that combines them
 //! - [`fusion`] — time handling around any filter (delayed / out-of-sequence measurements)
 //!
 //! [`error`] sits outside the layers: every layer may return a [`FilterError`].
@@ -86,6 +88,8 @@ pub mod covariance;
 pub mod discrete;
 pub mod ensemble;
 pub mod error;
+pub mod exclusion;
+pub mod federated;
 pub mod filter;
 pub mod fusion;
 pub mod gate;

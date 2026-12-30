@@ -20,6 +20,7 @@ starts with that theory, then shows the implementation. Its code is compiled and
 | [Kalman filter (KF / EKF / ESKF)](kalman.md) | mean on $\mathcal{M}$, covariance in tangent space | Gaussian noise; linear or linearizable | `GaussianProcess` + `LinearizeProcess`, `GaussianMeasurement` + `LinearizeMeasurement` |
 | [Unscented KF (UKF)](ukf.md) | mean and covariance, via sigma points | Gaussian noise; no Jacobians | `GaussianProcess`, `GaussianMeasurement` |
 | [Information filter (IF / EIF)](information.md) | $Y = P^{-1}$, $y = P^{-1}x$ | as the KF, on $\mathbb{R}^n$ | as the KF |
+| [Federated filter](federated.md) | a KF per group of sensors, and a master that sums them | as the KF | as the KF |
 | [Particle filter (SIR)](particle.md) | weighted samples | can sample and evaluate a likelihood | `SampleProcess`, `Likelihood` |
 | [Histogram / grid filter](histogram.md) | probability per cell | finite state set | `TransitionDensity`, `Likelihood` |
 | [Ensemble KF (EnKF)](enkf.md) | ensemble of members | Gaussian update, large state | `SampleProcess`, `GaussianMeasurement` |
@@ -33,6 +34,8 @@ starts with that theory, then shows the implementation. Its code is compiled and
 - **Mildly nonlinear, Gaussian:** the [EKF](kalman.md) if Jacobians are easy, the [UKF](ukf.md) if
   not or if the EKF is overconfident. Both run on manifolds such as SO(3).
 - **No prior, or many independent sensors to fuse:** the [information filter](information.md).
+- **Sensors that can fail, and must not spoil the others:** the [federated filter](federated.md), with a
+  [detector](federated.md#finding-the-faulty-one) that finds the one that has.
 - **Estimates from other filters, which may share errors with yours:** [covariance
   intersection](kalman.md#estimates-from-another-filter), in the KF, EKF and UKF.
 - **A recording that is over, or an answer that may come late:** the [smoother](kalman.md#looking-back-the-smoother),
