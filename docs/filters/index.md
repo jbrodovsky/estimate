@@ -34,7 +34,8 @@ starts with that theory, then shows the implementation. Its code is compiled and
 - **Mildly nonlinear, Gaussian:** the [EKF](kalman.md) if Jacobians are easy, the [UKF](ukf.md) if
   not or if the EKF is overconfident. Both run on manifolds such as SO(3).
 - **No prior, or many independent sensors to fuse:** the [information filter](information.md).
-- **Sensors that can fail, and must not spoil the others:** the [federated filter](federated.md).
+- **Sensors that can fail, and must not spoil the others:** the [federated filter](federated.md), with a
+  [detector](federated.md#finding-the-faulty-one) that finds the one that has.
 - **Estimates from other filters, which may share errors with yours:** [covariance
   intersection](kalman.md#estimates-from-another-filter), in the KF, EKF and UKF.
 - **A recording that is over, or an answer that may come late:** the [smoother](kalman.md#looking-back-the-smoother),
