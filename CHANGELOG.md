@@ -21,6 +21,8 @@ minor version bump (0.x) may contain breaking changes.
   step (#165). It costs a covariance per source. `BlockPlace::part_of` gives the uncertainty of one block at the start.
 - `budget::TrueCovariance`: the covariance of the error that a `KalmanFilter` really makes when the true noises are others or the
   true state has blocks that the filter lacks, without a Monte Carlo run (#166).
+- `observability::Observability`: which directions of the error state a span of predictions and measurements observes, how
+  strongly, and which it doesn't, in terms of the blocks of the state (#167).
 - `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
   needs no change.
 - `rao_blackwell::SharedCovarianceParticleFilter`: the Rao-Blackwellized particle filter for models whose

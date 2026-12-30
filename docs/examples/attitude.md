@@ -93,6 +93,8 @@ perturbations about the vertical, $\delta \parallel \mathbf{g}_0$ (left) or
 $\delta \parallel R^\top \mathbf{g}_0$ (right). The magnetometer restores it. The example shows the yaw variance
 growing without bound when the magnetometer is switched off.
 
+[`Observability`](../concepts/models.md#can-the-state-be-estimated-at-all) finds the same from the models alone.
+
 ## Scenario
 
 The body cones slowly, tumbles through a full turn, then cones again. The full turn takes the
