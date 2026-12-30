@@ -5,6 +5,9 @@
 //! in the motion, each noise in a sensor. [`ErrorBudget`] carries those parts along beside the filter. Their sum is the filter's
 //! covariance, so no Monte Carlo run is needed.
 //!
+//! - [`ErrorBudget`] — the shares in what the filter believes
+//! - [`TrueCovariance`] — the error that a filter with a wrong model really makes, by the same means
+//!
 //! # Examples
 //!
 //! A cart that is known to 2 m, moves with an odometer, and is seen once by a coarse sensor:
@@ -47,11 +50,12 @@ use nalgebra::allocator::Allocator;
 use nalgebra::{DefaultAllocator, DimName, OMatrix, RealField};
 
 use crate::FilterError;
+use crate::blocks::{BlockPlace, Layout};
 use crate::covariance::{Covariance, all_finite, conjugate, symmetrize};
 use crate::filter::Filter;
 use crate::gaussian::{KalmanFilter, reset_jacobian};
 use crate::manifold::Manifold;
-use crate::model::{GaussianMeasurement, LinearizeMeasurement, LinearizeProcess};
+use crate::model::{GaussianMeasurement, LinearizeMeasurement, LinearizeProcess, StateMatrix};
 
 /// The share of each source of error in the covariance of a [`KalmanFilter`].
 ///
@@ -370,26 +374,34 @@ where
         H::Z: Manifold<Dim = M>,
         DefaultAllocator: Allocator<N> + Allocator<M> + Allocator<M, M> + Allocator<M, N> + Allocator<N, M>,
     {
-        let (mean, covariance) = (before.belief().mean(), before.belief().covariance());
-        let observation_jacobian = sensor.observation_jacobian(mean)?;
-        let optimal = covariance.gain(&observation_jacobian, &sensor.measurement_noise(mean))?;
-        let gain = covariance.applied_gain(&optimal);
-        // An error e becomes G ((I − K H) e + K v), where G is the reset, or I without it.
-        let reset = if before.covariance_reset() {
-            reset_jacobian(mean, after.belief().mean())?
-        } else {
-            OMatrix::<T, N, N>::identity()
-        };
-        let kept = OMatrix::<T, N, N>::identity() - &gain * observation_jacobian;
-        let noise_gain = &reset * gain;
+        let correction = Correction::of(before, after, sensor)?;
+        *self = self.corrected(&correction, noises)?;
+        Ok(())
+    }
+
+    /// The shares after an update: an error $e$ becomes $G \left( (I - K H)\, e + K v \right)$.
+    fn corrected<M: DimName>(
+        &self,
+        correction: &Correction<T, N, M>,
+        noises: impl IntoIterator<Item = (&'static str, OMatrix<T, M, M>)>,
+    ) -> Result<Self, FilterError>
+    where
+        DefaultAllocator: Allocator<M, M> + Allocator<M, N> + Allocator<N, M>,
+    {
+        let Correction {
+            gain,
+            observation_jacobian,
+            reset,
+        } = correction;
+        let kept = OMatrix::<T, N, N>::identity() - gain * observation_jacobian;
+        let noise_gain = reset * gain;
         let mut updated = self.carried(&(reset * kept))?;
         updated.add_all(
             noises
                 .into_iter()
                 .map(|(source, noise)| (source, &noise_gain * noise * noise_gain.transpose())),
         )?;
-        *self = updated;
-        Ok(())
+        Ok(updated)
     }
 
     /// The sources and their shares.
@@ -470,14 +482,514 @@ where
     }
 }
 
+/// What an update does to an error of the state.
+struct Correction<T: RealField, N: DimName, M: DimName>
+where
+    DefaultAllocator: Allocator<N, N> + Allocator<M, N> + Allocator<N, M>,
+{
+    /// The gain $K$ that the filter applied.
+    gain: OMatrix<T, N, M>,
+    /// $H$.
+    observation_jacobian: OMatrix<T, M, N>,
+    /// The covariance reset $G$, or $I$ without it.
+    reset: OMatrix<T, N, N>,
+}
+
+impl<T: RealField, N: DimName, M: DimName> Correction<T, N, M>
+where
+    DefaultAllocator:
+        Allocator<N> + Allocator<M> + Allocator<N, N> + Allocator<M, M> + Allocator<M, N> + Allocator<N, M>,
+{
+    /// The correction that a filter made, worked out again as the filter did.
+    fn of<X, C, H>(before: &KalmanFilter<X, C>, after: &KalmanFilter<X, C>, sensor: &H) -> Result<Self, FilterError>
+    where
+        X: Manifold<Scalar = T, Dim = N>,
+        C: Covariance<T, N>,
+        H: GaussianMeasurement<X> + LinearizeMeasurement<X>,
+        H::Z: Manifold<Dim = M>,
+    {
+        let (mean, covariance) = (before.belief().mean(), before.belief().covariance());
+        let observation_jacobian = sensor.observation_jacobian(mean)?;
+        let optimal = covariance.gain(&observation_jacobian, &sensor.measurement_noise(mean))?;
+        let reset = if before.covariance_reset() {
+            reset_jacobian(mean, after.belief().mean())?
+        } else {
+            OMatrix::<T, N, N>::identity()
+        };
+        Ok(Self {
+            gain: covariance.applied_gain(&optimal),
+            observation_jacobian,
+            reset,
+        })
+    }
+}
+
+/// The covariance of the error that a [`KalmanFilter`] really makes, when its model is not the true one.
+///
+/// A filter that is told less noise than there is, or that lacks a state that the truth has, reports less error than it
+/// makes. How much it makes follows from the true model and from the filter's gains, without a Monte Carlo run:
+///
+/// ```math
+/// \begin{aligned}
+/// P &\leftarrow F P F^\top + Q & &\text{in a prediction} \\
+/// P &\leftarrow (I - S K H)\, P\, (I - S K H)^\top + S K R K^\top S^\top & &\text{in an update}
+/// \end{aligned}
+/// ```
+///
+/// Here $F$, $H$, $Q$ and $R$ are those of the truth, whose state `X` may have more blocks than the filter's state
+/// `F`. $K$ is the gain of the filter, which its own wrong model has set. $S$ puts the filter's states in their places in
+/// the true state. The states that the filter lacks have no gain: they are never corrected, and disturb the others.
+///
+/// It is an [`ErrorBudget`] of the true state, so it also says how much each missing state and each noise costs. Compare
+/// [`covariance`](TrueCovariance::covariance) with the one that the filter reports.
+///
+/// # Which blocks are which
+///
+/// Blocks belong together if they have the same name in both states, whatever their order. A block of the truth that the
+/// filter doesn't have is [`missing`](TrueCovariance::missing). The filter must not have a block that the truth lacks. To see
+/// what such a one costs, give the truth the block, with no noise and no uncertainty at the start.
+///
+/// # What it assumes
+///
+/// - **The states that both have move and are measured alike**, given the missing ones. Only the noises may differ, and the
+///   number of states. With another motion, such as another time constant, the error depends on the state itself, and this
+///   covariance doesn't know that.
+/// - **The missing states are zero on average**, or whatever nominal value the filter's model has for them. A bias that is known
+///   to be 1 is no variance.
+/// - **The models are linear**, or the errors small, as in an EKF.
+///
+/// # If only the noises are wrong
+///
+/// Then no block is missing, and a plain [`ErrorBudget`] does it, on a state without blocks, too: give it the true
+/// noises instead of the filter's. Its [`total`](ErrorBudget::total) is the covariance of the real error.
+///
+/// # Cost
+///
+/// That of an [`ErrorBudget`] for the true state.
+///
+/// # Examples
+///
+/// A thermometer has an offset that its filter knows nothing of. After many readings the filter claims to be
+/// almost certain, and the offset is still there:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::blocks::{Block, Component, Joined, Label};
+/// use estimate::budget::TrueCovariance;
+/// use estimate::covariance::{Covariance, Dense};
+/// use estimate::filter::{Filter, Update};
+/// use estimate::gaussian::Ekf;
+/// use estimate::model::{GaussianMeasurement, LinearizeMeasurement, MeasurementModel};
+/// use estimate::nalgebra::{Matrix1, Matrix2, Vector1};
+///
+/// struct Temperature;
+/// impl Label for Temperature {
+///     const NAME: &'static str = "temperature";
+///     const COMPONENTS: &'static [Component] = &[Component::new("room", "K")];
+/// }
+/// struct Offset;
+/// impl Label for Offset {
+///     const NAME: &'static str = "thermometer offset";
+///     const COMPONENTS: &'static [Component] = &[Component::new("offset", "K")];
+/// }
+/// type Room = Block<Temperature, Vector1<f64>>;
+/// type Truth = Joined<Room, Block<Offset, Vector1<f64>>>;
+///
+/// struct Thermometer;
+/// # impl MeasurementModel<Room> for Thermometer {
+/// #     type Z = Vector1<f64>;
+/// # }
+/// # impl MeasurementModel<Truth> for Thermometer {
+/// #     type Z = Vector1<f64>;
+/// # }
+/// impl GaussianMeasurement<Room> for Thermometer {
+///     fn observe(&self, room: &Room) -> Vector1<f64> {
+///         *room.value()
+///     }
+///     fn measurement_noise(&self, _room: &Room) -> Matrix1<f64> {
+///         Matrix1::new(0.01)
+///     }
+/// }
+/// impl GaussianMeasurement<Truth> for Thermometer {
+///     fn observe(&self, truth: &Truth) -> Vector1<f64> {
+///         truth.block::<Temperature, _>() + truth.block::<Offset, _>()
+///     }
+///     fn measurement_noise(&self, _truth: &Truth) -> Matrix1<f64> {
+///         Matrix1::new(0.01)
+///     }
+/// }
+/// # impl LinearizeMeasurement<Room> for Thermometer {}
+/// # impl LinearizeMeasurement<Truth> for Thermometer {}
+///
+/// let mut filter = Ekf::new(Room::new(Vector1::new(20.0)), Dense::new(Matrix1::new(4.0))?)?;
+/// let truth = Truth::new(Block::new(Vector1::new(20.0)), Block::new(Vector1::new(0.0)));
+/// let start = [
+///     ("temperature", Matrix2::new(4.0, 0.0, 0.0, 0.0)),
+///     ("offset", Matrix2::new(0.0, 0.0, 0.0, 0.25)),
+/// ];
+/// let mut real = TrueCovariance::<Room, Truth, 3>::new(start)?;
+/// for _ in 0..100 {
+///     let before = filter.clone();
+///     filter.update(&Thermometer, &Vector1::new(20.0))?;
+///     let noises = [("reading", Matrix1::new(0.01))];
+///     real.update((&before, &filter, &Thermometer), (&truth, &Thermometer), noises)?;
+/// }
+/// // It claims 0.01 K, and makes an error of 0.5 K.
+/// assert!((filter.belief().covariance().dense().x.sqrt() - 0.01).abs() < 1e-4);
+/// assert!((real.covariance().x.sqrt() - 0.5).abs() < 1e-3);
+/// let missing: Vec<&str> = TrueCovariance::<Room, Truth, 3>::missing().map(|block| block.name).collect();
+/// assert_eq!(missing, ["thermometer offset"]);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrueCovariance<F, X, const SOURCES: usize>
+where
+    F: Manifold,
+    X: Manifold<Scalar = F::Scalar>,
+    DefaultAllocator: Allocator<F::Dim> + Allocator<X::Dim> + Allocator<X::Dim, X::Dim> + Allocator<X::Dim, F::Dim>,
+{
+    /// The shares in the error of the whole true state.
+    budget: ErrorBudget<F::Scalar, X::Dim, SOURCES>,
+    /// $S$: a one where a row of the true state is a row of the filter's.
+    places: OMatrix<F::Scalar, X::Dim, F::Dim>,
+}
+
+impl<T, F, X, const SOURCES: usize> TrueCovariance<F, X, SOURCES>
+where
+    T: RealField,
+    F: Layout + Manifold<Scalar = T>,
+    X: Layout + Manifold<Scalar = T>,
+    DefaultAllocator: Allocator<F::Dim>
+        + Allocator<F::Dim, F::Dim>
+        + Allocator<F::Dim, X::Dim>
+        + Allocator<X::Dim>
+        + Allocator<X::Dim, X::Dim>
+        + Allocator<X::Dim, F::Dim>,
+{
+    /// The real error of a filter that has just been started.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - The sources of the real uncertainty at the start, each with its part of the covariance of the true
+    ///   state. The states that the filter lacks belong in it.
+    ///
+    /// # Returns
+    ///
+    /// The covariance, with those sources.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::InvalidArgument`] if the filter has a block that the truth lacks,
+    /// [`FilterError::DimensionMismatch`] if a block has another size there, and those of [`ErrorBudget::new`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::blocks::{Block, NoBlocks, Component, Label};
+    /// use estimate::budget::TrueCovariance;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// struct Height;
+    /// impl Label for Height {
+    ///     const NAME: &'static str = "height";
+    ///     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// }
+    /// type State = Block<Height, Vector1<f64>>;
+    ///
+    /// let real = TrueCovariance::<State, State, 1>::new([("start", Matrix1::new(4.0))])?;
+    /// assert_eq!(real.covariance().x, 4.0);
+    ///
+    /// // A truth without a height can't say how wrong a height is.
+    /// let real = TrueCovariance::<State, NoBlocks<f64>, 1>::new([]);
+    /// assert_eq!(real.unwrap_err(), FilterError::InvalidArgument);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(start: impl IntoIterator<Item = (&'static str, StateMatrix<X>)>) -> Result<Self, FilterError> {
+        let mut places = OMatrix::<T, X::Dim, F::Dim>::zeros();
+        for block in F::blocks() {
+            let counterpart = X::blocks()
+                .find(|candidate| candidate.name == block.name)
+                .ok_or(FilterError::InvalidArgument)?;
+            let size = block.components.len();
+            if counterpart.components.len() != size {
+                return Err(FilterError::DimensionMismatch {
+                    expected: size,
+                    found: counterpart.components.len(),
+                });
+            }
+            let columns = places.column_iter_mut().skip(block.start).take(size);
+            for (mut column, row) in columns.zip(counterpart.start..) {
+                column.iter_mut().skip(row).take(1).for_each(|entry| *entry = T::one());
+            }
+        }
+        Ok(Self {
+            budget: ErrorBudget::new(start)?,
+            places,
+        })
+    }
+
+    /// Carries the real error through a prediction of the filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `truth` - Where to linearize the true model: the true state in a simulation, or the filter's mean with nominal
+    ///   values for the states it lacks.
+    /// * `model` - The true model.
+    /// * `input` - Its input.
+    /// * `noises` - The sources of the true process noise, each with its part $Q_i$.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the covariance is that after the prediction.
+    ///
+    /// # Errors
+    ///
+    /// Those of the model's Jacobian and of [`ErrorBudget::add`]. On error nothing has changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::blocks::{Block, Component, Label};
+    /// use estimate::budget::TrueCovariance;
+    /// # use estimate::model::{GaussianProcess, LinearizeProcess, ProcessModel};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// struct Height;
+    /// impl Label for Height {
+    ///     const NAME: &'static str = "height";
+    ///     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// }
+    /// type State = Block<Height, Vector1<f64>>;
+    ///
+    /// struct Hover;
+    /// # impl ProcessModel<State> for Hover {
+    /// #     type Input = ();
+    /// # }
+    /// impl GaussianProcess<State> for Hover {
+    ///     fn transition(&self, state: &State, _input: &()) -> State {
+    ///         state.clone()
+    ///     }
+    ///     fn process_noise(&self, _state: &State, _input: &()) -> Matrix1<f64> {
+    ///         Matrix1::new(0.5)
+    ///     }
+    /// }
+    /// # impl LinearizeProcess<State> for Hover {}
+    ///
+    /// let mut real = TrueCovariance::<State, State, 2>::new([("start", Matrix1::new(4.0))])?;
+    /// let height = State::new(Vector1::new(10.0));
+    /// real.predict(&height, &Hover, &(), [("gusts", Matrix1::new(0.5))])?;
+    /// assert!((real.covariance().x - 4.5).abs() < 1e-9);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn predict<P: LinearizeProcess<X>>(
+        &mut self,
+        truth: &X,
+        model: &P,
+        input: &P::Input,
+        noises: impl IntoIterator<Item = (&'static str, StateMatrix<X>)>,
+    ) -> Result<(), FilterError> {
+        let mut predicted = self.budget.carried(&model.transition_jacobian(truth, input)?)?;
+        predicted.add_all(noises)?;
+        self.budget = predicted;
+        Ok(())
+    }
+
+    /// Carries the real error through an update of the filter.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - A copy of the filter from before the update, the filter after it, and the measurement model that it
+    ///   updated with. They give the gain.
+    /// * `truth` - The state where to linearize, as for [`predict`](TrueCovariance::predict), and the true measurement model.
+    /// * `noises` - The sources of the true measurement noise, each with its part $R_i$.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the covariance is that after the update.
+    ///
+    /// # Errors
+    ///
+    /// Those of the Jacobians, of [`Covariance::gain`] and of [`ErrorBudget::add`]. On error nothing has changed.
+    ///
+    /// # Examples
+    ///
+    /// See [`TrueCovariance`]. In short:
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::blocks::{Block, Component, Label};
+    /// # use estimate::budget::TrueCovariance;
+    /// # use estimate::covariance::Dense;
+    /// # use estimate::filter::Update;
+    /// # use estimate::gaussian::Ekf;
+    /// # use estimate::model::{GaussianMeasurement, LinearizeMeasurement, MeasurementModel};
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Height;
+    /// # impl Label for Height {
+    /// #     const NAME: &'static str = "height";
+    /// #     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// # }
+    /// # type State = Block<Height, Vector1<f64>>;
+    /// # struct Barometer;
+    /// # impl MeasurementModel<State> for Barometer {
+    /// #     type Z = Vector1<f64>;
+    /// # }
+    /// # impl GaussianMeasurement<State> for Barometer {
+    /// #     fn observe(&self, state: &State) -> Vector1<f64> {
+    /// #         *state.value()
+    /// #     }
+    /// #     fn measurement_noise(&self, _state: &State) -> Matrix1<f64> {
+    /// #         Matrix1::new(1.0)
+    /// #     }
+    /// # }
+    /// # impl LinearizeMeasurement<State> for Barometer {}
+    /// let start = Matrix1::new(1.0);
+    /// let height = State::new(Vector1::new(10.0));
+    /// let mut filter = Ekf::new(height.clone(), Dense::new(start)?)?;
+    /// let mut real = TrueCovariance::<State, State, 2>::new([("start", start)])?;
+    ///
+    /// let before = filter.clone();
+    /// filter.update(&Barometer, &Vector1::new(10.5))?;
+    /// // The barometer has a variance of 3 m², where the filter was told 1 m².
+    /// let noises = [("barometer", Matrix1::new(3.0))];
+    /// real.update((&before, &filter, &Barometer), (&height, &Barometer), noises)?;
+    /// // The gain is 1/2: (1/2)² · 1 + (1/2)² · 3, where the filter believes in 1/2.
+    /// assert!((real.covariance().x - 1.0).abs() < 1e-9);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn update<C, H, W, M>(
+        &mut self,
+        filter: (&KalmanFilter<F, C>, &KalmanFilter<F, C>, &H),
+        truth: (&X, &W),
+        noises: impl IntoIterator<Item = (&'static str, OMatrix<T, M, M>)>,
+    ) -> Result<(), FilterError>
+    where
+        C: Covariance<T, F::Dim>,
+        M: DimName,
+        H: GaussianMeasurement<F> + LinearizeMeasurement<F>,
+        H::Z: Manifold<Dim = M>,
+        W: LinearizeMeasurement<X>,
+        W::Z: Manifold<Dim = M>,
+        DefaultAllocator: Allocator<M>
+            + Allocator<M, M>
+            + Allocator<M, F::Dim>
+            + Allocator<F::Dim, M>
+            + Allocator<M, X::Dim>
+            + Allocator<X::Dim, M>,
+    {
+        let (before, after, sensor) = filter;
+        let (true_state, true_sensor) = truth;
+        let filtered = Correction::of(before, after, sensor)?;
+        let reset_change = filtered.reset - StateMatrix::<F>::identity();
+        let correction = Correction {
+            gain: &self.places * filtered.gain,
+            observation_jacobian: true_sensor.observation_jacobian(true_state)?,
+            reset: StateMatrix::<X>::identity() + &self.places * reset_change * self.places.transpose(),
+        };
+        self.budget = self.budget.corrected(&correction, noises)?;
+        Ok(())
+    }
+
+    /// The covariance of the filter's real error.
+    ///
+    /// # Returns
+    ///
+    /// $S^\top P S$, with the rows of the filter's state, to compare with the covariance that the filter reports.
+    ///
+    /// # Examples
+    ///
+    /// At the start it is what the sources add up to:
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::blocks::{Block, Component, Label};
+    /// # use estimate::budget::TrueCovariance;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Height;
+    /// # impl Label for Height {
+    /// #     const NAME: &'static str = "height";
+    /// #     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// # }
+    /// # type State = Block<Height, Vector1<f64>>;
+    /// let start = [("map", Matrix1::new(1.0)), ("survey", Matrix1::new(0.5))];
+    /// let real = TrueCovariance::<State, State, 2>::new(start)?;
+    /// assert_eq!(real.covariance().x, 1.5);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn covariance(&self) -> StateMatrix<F> {
+        self.places.transpose() * self.budget.total() * &self.places
+    }
+
+    /// The error of the whole true state, by source.
+    ///
+    /// # Returns
+    ///
+    /// The budget, with the rows of the true state. The error of a state that the filter lacks is that state itself, less its
+    /// nominal value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use estimate::FilterError;
+    /// # use estimate::blocks::{Block, Component, Label};
+    /// # use estimate::budget::TrueCovariance;
+    /// # use estimate::nalgebra::{Matrix1, Vector1};
+    /// # struct Height;
+    /// # impl Label for Height {
+    /// #     const NAME: &'static str = "height";
+    /// #     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// # }
+    /// # type State = Block<Height, Vector1<f64>>;
+    /// let start = [("map", Matrix1::new(1.0)), ("survey", Matrix1::new(0.5))];
+    /// let real = TrueCovariance::<State, State, 2>::new(start)?;
+    /// assert_eq!(real.budget().share("survey").unwrap().x, 0.5);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn budget(&self) -> &ErrorBudget<T, X::Dim, SOURCES> {
+        &self.budget
+    }
+
+    /// The blocks of the true state that the filter lacks.
+    ///
+    /// # Returns
+    ///
+    /// An iterator over them, with their places in the true state.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::blocks::{Block, Component, Label, NoBlocks};
+    /// use estimate::budget::TrueCovariance;
+    /// use estimate::nalgebra::Vector1;
+    ///
+    /// struct Height;
+    /// impl Label for Height {
+    ///     const NAME: &'static str = "height";
+    ///     const COMPONENTS: &'static [Component] = &[Component::new("up", "m")];
+    /// }
+    /// type Truth = Block<Height, Vector1<f64>>;
+    ///
+    /// let mut missing = TrueCovariance::<NoBlocks<f64>, Truth, 1>::missing();
+    /// assert_eq!(missing.next().unwrap().name, "height");
+    /// ```
+    pub fn missing() -> impl Iterator<Item = BlockPlace> {
+        X::blocks().filter(|block| F::blocks().all(|known| known.name != block.name))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use nalgebra::{Matrix1, Matrix2, Matrix3, RealField, U1, U3, Vector1, Vector2, Vector3};
+    use std::vec::Vec;
+
+    use nalgebra::{Matrix1, Matrix2, Matrix3, Matrix4, RealField, U1, U3, Vector1, Vector2, Vector3, Vector4};
     use proptest::prelude::*;
     use rand_pcg::Pcg64Mcg;
 
-    use super::ErrorBudget;
+    use super::{ErrorBudget, TrueCovariance};
     use crate::FilterError;
+    use crate::blocks::{Block, Component, Joined, Label, Layout};
     use crate::covariance::{Considered, Covariance, Dense};
     use crate::filter::{Filter, Predict, Update};
     use crate::gaussian::KalmanFilter;
@@ -680,6 +1192,111 @@ mod tests {
         let result = budget.add("start", &(turning() * f64::INFINITY));
         assert_eq!(result, Err(FilterError::NonFinite));
         assert_eq!(budget, unchanged);
+    }
+
+    struct Offset;
+    impl Label for Offset {
+        const NAME: &'static str = "offset";
+        const COMPONENTS: &'static [Component] = &[Component::new("about x", "rad")];
+    }
+    struct Mount;
+    impl Label for Mount {
+        const NAME: &'static str = "mount";
+        const COMPONENTS: &'static [Component] = &[
+            Component::new("about x", "rad"),
+            Component::new("about y", "rad"),
+            Component::new("about z", "rad"),
+        ];
+    }
+    /// Has the name of [`Offset`] and another size.
+    struct WideOffset;
+    impl Label for WideOffset {
+        const NAME: &'static str = "offset";
+        const COMPONENTS: &'static [Component] = &[Component::new("about x", "rad"), Component::new("about y", "rad")];
+    }
+    type Filtered = Block<Mount, Attitude<f64>>;
+    /// The filter's block comes last, so that it has other rows here.
+    type Truth = Joined<Block<Offset, Vector1<f64>>, Filtered>;
+
+    /// Reads the attitude, off by the offset where the state has one.
+    struct Compass;
+    impl MeasurementModel<Filtered> for Compass {
+        type Z = Attitude<f64>;
+    }
+    impl GaussianMeasurement<Filtered> for Compass {
+        fn observe(&self, state: &Filtered) -> Attitude<f64> {
+            *state.value()
+        }
+        fn measurement_noise(&self, _state: &Filtered) -> Matrix3<f64> {
+            Matrix3::identity() * 0.1
+        }
+    }
+    impl LinearizeMeasurement<Filtered> for Compass {}
+    impl MeasurementModel<Truth> for Compass {
+        type Z = Attitude<f64>;
+    }
+    impl GaussianMeasurement<Truth> for Compass {
+        fn observe(&self, state: &Truth) -> Attitude<f64> {
+            let offset = state.block::<Offset, _>().x;
+            state.block::<Mount, _>().boxplus(&Vector3::new(offset, 0.0, 0.0))
+        }
+        fn measurement_noise(&self, _state: &Truth) -> Matrix3<f64> {
+            Matrix3::identity() * 0.1
+        }
+    }
+    impl LinearizeMeasurement<Truth> for Compass {}
+
+    /// The filter's covariance after a large correction, and the real one if the offset has this variance.
+    fn corrected_attitude(offset_variance: f64) -> (Matrix3<f64>, Matrix3<f64>) {
+        let attitude = Attitude::<f64>::identity();
+        let mut filter = KalmanFilter::new(Filtered::new(attitude), prior())
+            .unwrap()
+            .with_covariance_reset(true);
+        let mut start = Matrix4::zeros();
+        start.fixed_view_mut::<3, 3>(1, 1).copy_from(&prior::<f64>().dense());
+        let offset = Matrix4::from_diagonal(&Vector4::new(offset_variance, 0.0, 0.0, 0.0));
+        let mut real = TrueCovariance::<Filtered, Truth, 3>::new([("start", start), ("offset", offset)]).unwrap();
+        let truth = Truth::new(Block::new(Vector1::zeros()), Block::new(attitude));
+
+        let before = filter.clone();
+        let reading = attitude.boxplus(&Vector3::new(1.0, -1.5, 0.5));
+        filter.update(&Compass, &reading).unwrap();
+        let noises = [("compass", Matrix3::identity() * 0.1)];
+        real.update((&before, &filter, &Compass), (&truth, &Compass), noises)
+            .unwrap();
+        (filter.belief().covariance().dense(), real.covariance())
+    }
+
+    #[test]
+    fn with_the_same_model_the_real_covariance_is_the_filters() {
+        let (believed, real) = corrected_attitude(0.0);
+        assert!(
+            (real - believed).norm() < 1e-9 * believed.norm(),
+            "{real} vs {believed}"
+        );
+    }
+
+    #[test]
+    fn a_missing_state_adds_to_the_error() {
+        let (believed, real) = corrected_attitude(0.5);
+        let added = real - believed;
+        // One missing scalar adds one direction.
+        let values = added.symmetric_eigenvalues();
+        assert!(values.max() > 0.01, "{values}");
+        assert!(values.min() > -1e-9 && added.determinant().abs() < 1e-12, "{values}");
+        let missing: Vec<_> = TrueCovariance::<Filtered, Truth, 1>::missing().collect();
+        assert_eq!(missing, [Truth::block_at(0).unwrap()]);
+    }
+
+    #[test]
+    fn a_filter_must_not_know_more_than_the_truth() {
+        let error = TrueCovariance::<Truth, Filtered, 1>::new([]).unwrap_err();
+        assert_eq!(error, FilterError::InvalidArgument);
+        let error = TrueCovariance::<Block<Offset, Vector1<f64>>, Block<WideOffset, Vector2<f64>>, 1>::new([]);
+        assert_eq!(
+            error.unwrap_err(),
+            FilterError::DimensionMismatch { expected: 1, found: 2 }
+        );
     }
 
     #[test]

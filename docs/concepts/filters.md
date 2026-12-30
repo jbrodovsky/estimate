@@ -105,6 +105,57 @@ just outside does not prove a nonlinear filter broken. In a simulation, compare 
 and see whether the average is far from $m$ or $n$, not only which side of a bound it is on. On real data,
 plot the innovations too: a trend or a pattern in them is a modelling error that the average can hide.
 
+### How wrong is a wrong model?
+
+A NEES that is too high says that a filter is overconfident, and it takes many runs to say so. If you know the true model, or
+can guess how bad it could be, the error can be worked out. A state that the filter lacks is never corrected and
+disturbs the others. A noise that is larger than the filter was told comes in through a gain that is too high. A
+`budget::TrueCovariance` carries both through the filter's own gains:
+
+$$
+P \leftarrow F P F^\top + Q, \qquad
+P \leftarrow (I - S K H)\, P\, (I - S K H)^\top + S K R K^\top S^\top
+$$
+
+$F$, $H$, $Q$ and $R$ are the true ones. $K$ is the filter's gain, and $S$ puts the filter's states in their places in the true state.
+
+Take a cart whose filter knows its position and velocity. The true state has the bias of the accelerometer, too, as another
+[block](blocks.md):
+
+```rust
+--8<-- "estimate-examples/examples/unmodelled_bias.rs:states"
+```
+
+The filter runs as always. The real error goes beside it, with the true noises:
+
+```rust
+--8<-- "estimate-examples/examples/unmodelled_bias.rs:run"
+```
+
+```sh
+cargo run --release -p estimate-examples --example unmodelled_bias -- --figure
+```
+
+The filter is told that a fix is good to 1 m, and it is good to 1.5 m. After two minutes (seed 166, 500 runs):
+
+| | deviation of the position |
+|---|---|
+| the filter believes | 0.47 m |
+| it really is | 1.07 m |
+| of that, due to the bias | 0.84 m |
+| RMSE over the runs | 1.11 m |
+
+![Deviation of the position: what the filter believes, the real one, and the RMSE of the runs](../examples/figures/unmodelled_bias.svg)
+
+`TrueCovariance::missing` names the blocks that the filter lacks, and `real.budget()` is the
+[error budget](../filters/kalman.md#where-the-error-comes-from-the-error-budget) of the true state. So you see whether a bias is worth a
+block of its own before you give it one.
+
+- **Only the noises are wrong?** Then a plain `ErrorBudget` with the true noises does it, for a state without blocks, too.
+- **What must be right:** how the states that both have move and are measured, given the missing ones. If the truth moves in another way,
+  the error depends on the state itself, and this covariance leaves that out.
+- **A constant that is known** is not a variance. The missing states vary about zero, or about the value the filter assumes.
+
 ## Outliers
 
 A filter believes every measurement you give it. To reject the implausible ones, put a `Gate`

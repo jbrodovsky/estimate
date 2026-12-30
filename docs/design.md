@@ -542,6 +542,16 @@ This page records the decisions that shape the code.
       model. The sum isn't checked in each step, since a noise that was split elsewhere may differ by more than rounding.
       `total` is there to be compared.
     - **Names, in order of first use.** A noise with the name of another goes into the same share. The room is fixed at compile time.
+43. **The real error of a wrong model (#166):** `budget::TrueCovariance<F, X, SOURCES>` for a filter with the state `F` in a world with the state `X`.
+    - **An error budget of the true state.** The recursion is that of 42 with other matrices, so it shares the code, and says for free
+      what each missing state costs. With only the noises wrong, `ErrorBudget` itself is enough.
+    - **Blocks are matched by name, at run time.** At the type level the filter's state would have to be the first part of the true one. By
+      name, the two may be put together in any order. A mismatch is an error in `new`.
+    - **Only noises and missing states may differ.** If the filter's $F$ were wrong for the states it has, the error would depend on
+      the state, and its covariance would need twice the rows. Nothing checks this: Jacobians at two points of a nonlinear model
+      differ anyway.
+    - **The missing states never move the estimate**, as in the filter, which doesn't know them. That is unlike `Considered` (41), whose
+      gain allows for them.
 
 ## Constraints
 
