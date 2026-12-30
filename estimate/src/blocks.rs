@@ -964,8 +964,9 @@ where
 ///     const NAME: &'static str = "clock bias";
 ///     const COMPONENTS: &'static [Component] = &[Component::new("bias", "m")];
 /// }
-/// let place = Block::<ClockBias, Vector1<f64>>::block_at(0).unwrap();
-/// assert_eq!((place.name, place.start, place.components.len()), ("clock bias", 0, 1));
+/// let place = Block::<ClockBias, Vector1<f64>>::block_at(0);
+/// let described = place.map(|place| (place.name, place.start, place.components.len()));
+/// assert_eq!(described, Some(("clock bias", 0, 1)));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -1011,9 +1012,10 @@ impl BlockPlace {
     /// }
     /// type State = Joined<Block<Height, Vector1<f64>>, Block<Offset, Vector1<f64>>>;
     ///
-    /// let offset = State::block_at(1).unwrap();
-    /// let part = offset.part_of(&Matrix2::new(4.0, 0.5, 0.5, 9.0));
-    /// assert_eq!(part, Matrix2::new(0.0, 0.0, 0.0, 9.0));
+    /// let covariance = Matrix2::new(4.0, 0.5, 0.5, 9.0);
+    /// let mut parts = State::blocks().map(|block| (block.name, block.part_of(&covariance)));
+    /// assert_eq!(parts.next(), Some(("height", Matrix2::new(4.0, 0.0, 0.0, 0.0))));
+    /// assert_eq!(parts.next(), Some(("barometer offset", Matrix2::new(0.0, 0.0, 0.0, 9.0))));
     /// ```
     pub fn part_of<T: RealField, N: DimName>(&self, covariance: &OMatrix<T, N, N>) -> OMatrix<T, N, N>
     where
@@ -1119,8 +1121,9 @@ where
     ///     const NAME: &'static str = "wind";
     ///     const COMPONENTS: &'static [Component] = &[Component::new("north", "m/s"), Component::new("east", "m/s")];
     /// }
-    /// let (block, component) = Block::<Wind, Vector2<f64>>::component_at(1).unwrap();
-    /// assert_eq!((block.name, component.name, component.unit), ("wind", "east", "m/s"));
+    /// let second = Block::<Wind, Vector2<f64>>::component_at(1);
+    /// let described = second.map(|(block, component)| (block.name, component.name, component.unit));
+    /// assert_eq!(described, Some(("wind", "east", "m/s")));
     /// ```
     fn component_at(row: usize) -> Option<(BlockPlace, Component)> {
         Self::blocks().find_map(|block| {
@@ -1316,6 +1319,10 @@ impl<T: RealField> BlockProcess<Self> for NoBlocks<T> {
 
     fn process_noise(&self, _block: &Self, _time_step: &T) -> StateMatrix<Self> {
         StateMatrix::<Self>::zeros()
+    }
+
+    fn transition_jacobian(&self, _block: &Self, _time_step: &T) -> Result<StateMatrix<Self>, FilterError> {
+        Ok(StateMatrix::<Self>::zeros())
     }
 }
 
