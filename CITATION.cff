@@ -16,7 +16,7 @@ license:
   - MIT
   - Apache-2.0
 version: 0.6.0
-date-released: 2026-12-23
+date-released: 2026-12-25
 keywords:
   - kalman filter
   - state estimation
