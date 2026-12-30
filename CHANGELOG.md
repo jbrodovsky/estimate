@@ -19,6 +19,8 @@ minor version bump (0.x) may contain breaking changes.
   `Contains::rows` gives the rows of a block for it.
 - `budget::ErrorBudget`: how much of a `KalmanFilter`'s covariance is due to each source of error, by name and at every
   step (#165). It costs a covariance per source. `BlockPlace::part_of` gives the uncertainty of one block at the start.
+- `budget::TrueCovariance`: the covariance of the error that a `KalmanFilter` really makes when the true noises are others or the
+  true state has blocks that the filter lacks, without a Monte Carlo run (#166).
 - `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
   needs no change.
 
