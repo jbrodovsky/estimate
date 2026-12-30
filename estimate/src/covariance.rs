@@ -2007,7 +2007,7 @@ mod considered_tests {
     use crate::FilterError;
     use crate::consistency::{RunningMean, chi_squared_bounds, projected_nees};
     use crate::filter::{Filter, InflateObserved, Predict, Update};
-    use crate::gaussian::{KalmanFilter, UnscentedKalmanFilter};
+    use crate::gaussian::{Gaussian, KalmanFilter, UnscentedKalmanFilter};
     use crate::model::{
         GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, LinearizeMeasurement, LinearizeProcess,
         MeasurementModel, ProcessModel, standard_normal,
@@ -2052,6 +2052,21 @@ mod considered_tests {
         }
     }
     impl<T: nalgebra::RealField + Copy> LinearizeMeasurement<Vector3<T>> for Shadow {}
+
+    /// The better estimate may win outright, and still which states are considered is this filter's own setting.
+    #[test]
+    fn an_intersection_keeps_what_is_considered() {
+        let bias = Vector3::new(false, false, true);
+        let own = Considered::new(Dense::new(Matrix3::identity() * 4.0).unwrap()).considering(&bias);
+        let own = Gaussian::new(Vector3::zeros(), own).unwrap();
+        for variance in [1.0_f64, 4.0, 9.0] {
+            let received = Considered::new(Dense::new(Matrix3::identity() * variance).unwrap());
+            let received = Gaussian::new(Vector3::repeat(1.0), received).unwrap();
+            let fused = own.intersect(&received).unwrap();
+            assert_eq!(fused.covariance().considered(), &bias, "{variance}");
+            assert_eq!(fused.covariance().dense(), Matrix3::identity() * variance.min(4.0));
+        }
+    }
 
     macro_rules! nothing_considered_changes_nothing {
         ($name:ident, $filter:ident, $scalar:ty) => {
