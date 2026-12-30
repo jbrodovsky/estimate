@@ -27,7 +27,13 @@ minor version bump (0.x) may contain breaking changes.
   sums what they know: `fuse` computes it, `share` gives it back to the local filters. With sharing after every round and
   linear models it is the one filter with all sensors, within rounding. `take_out` and `put_back` remove and return a local
   filter while the others run.
-- Worked example `tracking_federated`: three sensors, one of which drifts for a minute.
+- `exclusion::FaultDetector`: finds the faulty one among several estimates of a state and says which to leave out (#169),
+  for a false-alarm rate and a missed-detection rate that you state. With two estimates, or more than one fault, it says
+  that there is a fault and that it can't be placed. `protection` gives the smallest fault it finds at those rates, and
+  what a smaller one can do. `Federated::sources` gives it the local filters.
+- `consistency::chi_squared_tail`: the probability of a $\chi^2$ sample above a value, the inverse of
+  `chi_squared_quantile`.
+- Worked example `tracking_federated`: three sensors, one of which drifts for a minute, found by the detector.
 - `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
   needs no change.
 - `rao_blackwell::SharedCovarianceParticleFilter`: the Rao-Blackwellized particle filter for models whose

@@ -16,6 +16,7 @@
 //!
 //! - [`nees`] — the NEES of a whole state, and [`projected_nees`] of part of one
 //! - [`chi_squared_quantile`] — the value one sample stays below, for a gate or a one-sided check
+//! - [`chi_squared_tail`] — the probability of a sample above a value, the other way round
 //! - [`chi_squared_bounds`] — where the average of many samples should lie
 //! - [`RunningMean`] — that average, from a sum and a count
 //!
@@ -501,6 +502,124 @@ where
     let cholesky = Cholesky::new(symmetrize(covariance)).ok_or(FilterError::NotPositiveDefinite)?;
     squared_mahalanobis(error, &cholesky).ok_or(FilterError::NonFinite)
 }
+
+/// The value that a $\chi^2_k$ sample is above with the given probability. For a small one, `1 - p` would round it away.
+pub(crate) fn chi_squared_upper_quantile<T: RealField>(tail_probability: &T, dof: u32) -> Result<T, FilterError> {
+    let inside = T::zero() < *tail_probability && *tail_probability < T::one();
+    if dof == 0 || !inside {
+        return Err(FilterError::InvalidArgument);
+    }
+    if *tail_probability <= nalgebra::convert(0.5) {
+        tail_quantile(Tail::Upper, tail_probability, dof)
+    } else {
+        tail_quantile(Tail::Lower, &(T::one() - tail_probability.clone()), dof)
+    }
+}
+
+/// The probability that a $\chi^2_k$ sample is above a value.
+///
+/// It is the p-value of a NIS, a NEES or another sum of squares:
+///
+/// ```math
+/// \Pr\!\left[ \chi^2_k > q \right] = Q\!\left( \tfrac{k}{2}, \tfrac{q}{2} \right)
+/// ```
+///
+/// It is the inverse of [`chi_squared_quantile`], which gives the value for a probability.
+///
+/// # Arguments
+///
+/// * `value` - The value $q$, not negative.
+/// * `dof` - The degrees of freedom $k$, at least 1.
+///
+/// # Returns
+///
+/// The probability, in $[0, 1]$.
+///
+/// # Errors
+///
+/// [`FilterError::InvalidArgument`] if $q$ is negative or not a number, or if $k = 0$.
+/// [`FilterError::NotConverged`] if the continued fraction doesn't converge.
+///
+/// # Examples
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::consistency::{chi_squared_quantile, chi_squared_tail};
+///
+/// // One reading in a hundred has a NIS above the 99% quantile.
+/// let threshold: f64 = chi_squared_quantile(0.99, 3)?;
+/// assert!((chi_squared_tail(threshold, 3)? - 0.01).abs() < 1e-12);
+/// assert_eq!(chi_squared_tail(0.0, 3)?, 1.0);
+/// assert_eq!(chi_squared_tail(-1.0, 3), Err(FilterError::InvalidArgument));
+/// # Ok::<(), FilterError>(())
+/// ```
+pub fn chi_squared_tail<T: RealField>(value: T, dof: u32) -> Result<T, FilterError> {
+    if dof == 0
+        || value
+            .partial_cmp(&T::zero())
+            .is_none_or(|order| order == core::cmp::Ordering::Less)
+    {
+        return Err(FilterError::InvalidArgument);
+    }
+    let two: T = nalgebra::convert(2.0);
+    let shape = T::from_u32(dof).ok_or(FilterError::NonFinite)? / two.clone();
+    let (below, _) = lower_tail_and_density(&(value / two), &shape)?;
+    Ok(T::one() - below)
+}
+
+/// $P(a, y)$, the probability of a gamma sample with the shape $a$ below $y$, and $g(y) = y^a e^{-y} / \Gamma(a)$.
+pub(crate) fn lower_tail_and_density<T: RealField>(half_value: &T, shape: &T) -> Result<(T, T), FilterError> {
+    if *half_value <= T::zero() {
+        return Ok((T::zero(), T::zero()));
+    }
+    if !half_value.is_finite() {
+        return Ok((T::one(), T::zero()));
+    }
+    let density = log_gamma_density(half_value, shape, &stirling_correction(shape)).exp();
+    let below = if half_value <= shape {
+        density.clone() * tail_fraction(Tail::Lower, half_value, shape)?
+    } else {
+        T::one() - density.clone() * tail_fraction(Tail::Upper, half_value, shape)?
+    };
+    Ok((below.clamp(T::zero(), T::one()), density))
+}
+
+/// The probability that a noncentral $\chi^2_k(\lambda)$ sample is below a value.
+///
+/// A Poisson mixture of central ones, whose shapes go up by one from term to term:
+///
+/// ```math
+/// \Pr\!\left[ \chi^2_k(\lambda) \le q \right]
+///     = \sum_{j \ge 0} e^{-\lambda/2} \frac{(\lambda/2)^j}{j!}\, P\!\left( \tfrac{k}{2} + j, \tfrac{q}{2} \right),
+/// \qquad P(a + 1, y) = P(a, y) - \frac{g_a(y)}{a}
+/// ```
+///
+/// The sum stops when the terms that are left can't change it, or after [`MAX_TERMS`]. The absolute error is a few
+/// rounding errors, so a probability far below $10^{-12}$ in `f64` has few right digits.
+pub(crate) fn noncentral_lower_tail<T: RealField>(value: &T, dof: u32, noncentrality: &T) -> Result<T, FilterError> {
+    let two: T = nalgebra::convert(2.0);
+    let mut shape = T::from_u32(dof).ok_or(FilterError::NonFinite)? / two.clone();
+    let half_value = value.clone() / two.clone();
+    let mean = noncentrality.clone() / two;
+    let (mut below, mut density) = lower_tail_and_density(&half_value, &shape)?;
+    let (mut weight, mut index, mut sum) = ((-mean.clone()).exp(), T::zero(), T::zero());
+    for _ in 0..MAX_TERMS {
+        sum += weight.clone() * below.clone();
+        below = (below - density.clone() / shape.clone()).max(T::zero());
+        density *= half_value.clone() / shape.clone();
+        shape += T::one();
+        index += T::one();
+        weight *= mean.clone() / index.clone();
+        // Past the mean of the Poisson weights, the terms only fall.
+        if index > mean && weight.clone() * below.clone() <= T::default_epsilon() * sum.clone() {
+            return Ok(sum);
+        }
+    }
+    Err(FilterError::NotConverged)
+}
+
+/// Terms of the sum in [`noncentral_lower_tail`]. It needs about $\lambda/2 + 10 \sqrt{\lambda/2}$.
+const MAX_TERMS: u32 = 4000;
 
 /// Newton steps in [`tail_quantile`], which takes about 5.
 const MAX_STEPS: u32 = 50;
@@ -1000,6 +1119,45 @@ mod tests {
             assert_eq!(value(zero, Matrix2::identity(), point), Err(FilterError::NonFinite));
             assert_eq!(value(zero, covariance, zero), Err(FilterError::NonFinite));
         }
+    }
+
+    /// Against mpmath, 30 digits.
+    #[test]
+    fn tails_match_references() {
+        for (value, dof, expected) in [
+            (3.0, 2, 0.223_130_160_148_429_83),
+            (0.5, 5, 0.992_123_293_232_629_6),
+            (30.0, 10, 0.000_856_641_210_775_300_4),
+        ] {
+            let tail: f64 = super::chi_squared_tail(value, dof).unwrap();
+            assert!(
+                (tail - expected).abs() < 1e-13 * expected.max(1e-3),
+                "{value} {dof}: {tail}"
+            );
+        }
+        assert_eq!(super::chi_squared_tail(f64::INFINITY, 3), Ok(0.0));
+        assert_eq!(super::chi_squared_tail(f64::NAN, 3), Err(FilterError::InvalidArgument));
+        assert_eq!(super::chi_squared_tail(1.0, 0), Err(FilterError::InvalidArgument));
+    }
+
+    /// Against the series summed by mpmath, 30 digits.
+    #[test]
+    fn noncentral_tails_match_references() {
+        for (value, dof, noncentrality, expected) in [
+            (3.0, 1, 2.0, 0.623_868_949_278_209_7),
+            (11.34, 3, 15.0, 0.215_954_517_670_850_8),
+            (40.0, 12, 30.0, 0.464_549_539_181_039_26),
+            (9.21, 2, 0.5, 0.976_622_138_205_539_4),
+        ] {
+            let below: f64 = super::noncentral_lower_tail(&value, dof, &noncentrality).unwrap();
+            assert!(
+                (below - expected).abs() < 1e-12,
+                "{value} {dof} {noncentrality}: {below}"
+            );
+        }
+        // Without a noncentrality it is the central one.
+        let central: f64 = super::noncentral_lower_tail(&7.0, 4, &0.0).unwrap();
+        assert!((central - (1.0 - super::chi_squared_tail(7.0, 4).unwrap())).abs() < 1e-14);
     }
 
     #[test]

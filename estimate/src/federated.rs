@@ -307,6 +307,45 @@ where
         self.active.iter().filter(|active| **active).count()
     }
 
+    /// The beliefs of the local filters that take part, each in its place.
+    ///
+    /// It is what a [`FaultDetector`](crate::exclusion::FaultDetector) compares.
+    ///
+    /// # Returns
+    ///
+    /// For each local filter its belief, or `None` if it was taken out.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::Dense;
+    /// use estimate::exclusion::{FaultDetector, Verdict};
+    /// use estimate::federated::Federated;
+    /// use estimate::model::LinearMeasurement;
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let sensor = LinearMeasurement::new(Matrix1::new(1.0), Matrix1::new(0.01))?;
+    /// let mut federated = Federated::<_, _, 3>::new(Vector1::new(0.0_f64), &Dense::new(Matrix1::new(1.0))?)?;
+    /// let detector = FaultDetector::new(1e-3, 1e-2)?;
+    /// federated.update(0, &sensor, &Vector1::new(0.1))?;
+    /// federated.update(1, &sensor, &Vector1::new(-0.1))?;
+    /// federated.update(2, &sensor, &Vector1::new(5.0))?;
+    /// let verdict = detector.check(&federated.sources())?.verdict();
+    /// assert_eq!(verdict, Verdict::Excluded(2));
+    /// federated.take_out(2)?;
+    /// assert!(federated.sources().iter().filter(|source| source.is_some()).count() == 2);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn sources(&self) -> [Option<&Gaussian<X, C>>; LOCALS] {
+        let mut sharers = self.locals.iter().zip(&self.active);
+        core::array::from_fn(|_| {
+            sharers
+                .next()
+                .and_then(|(local, active)| active.then_some(local.belief()))
+        })
+    }
+
     /// The local filters that take part.
     fn sharers(&self) -> impl Iterator<Item = &KalmanFilter<X, C>> {
         self.locals
