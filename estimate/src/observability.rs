@@ -398,8 +398,9 @@ where
         }
         // Of a projection with a rank left, the largest pivot is at least 1/n.
         let null_below = T::default_epsilon().sqrt();
+        // Each elimination writes the column of its pivot, which is the only one that is read.
+        let mut factor = OMatrix::<T, N, N>::zeros();
         for index in 0..unobserved {
-            let mut factor = OMatrix::<T, N, N>::zeros();
             let Some(pivot) = eliminate_largest_pivot(&mut projection, &mut factor, &null_below) else {
                 break;
             };
