@@ -552,6 +552,17 @@ This page records the decisions that shape the code.
       differ anyway.
     - **The missing states never move the estimate**, as in the filter, which doesn't know them. That is unlike `Considered` (41), whose
       gain allows for them.
+44. **Observability (#167):** `observability::Observability` sums up the observability Gramian of a span along a trajectory that the caller gives.
+    - **The information at the start of the span, without process noise or prior.** It says what the system and its sensors can give,
+      and not what a certain filter makes of it. The covariance of a filter mixes the two.
+    - **The caller gives scales, and there is no default.** Eigenvalues of a matrix in m⁻² and rad⁻² change with the units. With
+      a prior deviation as the scale, an information of 1 has a meaning: as much as was known before.
+    - **Unobserved means within rounding of zero**, $16 n \varepsilon$ of the largest eigenvalue. So beside a direction that is observed
+      $10^{14}$ times better, a weak one counts as unobserved in `f64`. A square-root form would tell them apart, at more code. Rejected until
+      somebody has such a span.
+    - **Unobserved directions are turned to lie along components.** An eigenvector solver returns any basis of the null space, and
+      "position east and north, mixed" is no answer. Pivoting on the projection gives the one closest to the axes.
+    - **Eigenvalues come from nalgebra**, so `report` has a `DimSub<U1>` bound and the collecting of the span doesn't.
 
 ## Constraints
 

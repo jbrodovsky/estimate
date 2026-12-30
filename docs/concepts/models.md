@@ -237,6 +237,52 @@ of $\boxplus$, so it is only an approximation of the density. The
 
 Densities are always in log space, because products of many small likelihoods underflow.
 
+## Can the state be estimated at all?
+
+A filter runs with any model, also with one whose sensors can't see part of the state. Its covariance for that part just grows, or
+stays where the prior had it. Whether a state is *observable* depends on the sensors and on how the system moves. For a model with
+the Jacobians of an EKF, `observability::Observability` works it out before there is a filter. It takes an error at the start of a
+span along to each measurement and sums up what they see of it, the observability Gramian:
+
+$$
+\mathcal{O} = \sum_k \Phi_k^\top H_k^\top R_k^{-1} H_k \Phi_k, \qquad \Phi_{k+1} = F_k \Phi_k
+$$
+
+Here a body turns with a gyroscope and sees a few world-fixed vectors, with the models of the [attitude example](../examples/attitude.md).
+The report gives the directions of the error from the least observed to the best, in terms of the [blocks](blocks.md) of the state.
+An attitude has none, so a label names its components:
+
+```rust
+--8<-- "estimate-examples/examples/observability.rs:attitude"
+```
+
+```sh
+cargo run --release -p estimate-examples --example observability -- --figure
+```
+
+With an attitude known to 30° about each axis before, 30 s of measurements at 10 Hz leave:
+
+| Sensors | about east | about north | about the vertical | not observed |
+|---|---|---|---|---|
+| accelerometer | 0.017° | 0.017° | 30° | rotation about the vertical (100%) |
+| accelerometer and magnetometer | 0.016° | 0.017° | 0.14° | nothing |
+
+Motion counts as much as the sensors. A vehicle with GNSS and no compass doesn't know where it is heading while it stands. Once it
+drives, it does:
+
+![The remaining deviation of the heading against the length of the span, standing and at two speeds](../examples/figures/observability.svg)
+
+What the numbers depend on:
+
+- **The scales.** `report` takes a deviation for each component: how well it was known before, or what would be a large error.
+  A direction with the information $\lambda$ is known to $1/\sqrt{1 + \lambda}$ of that after the span. Metres and radians can't be
+  compared without it. Only what is not observed at all is so for all scales.
+- **The span.** It says what the measurements tell about the state at the *start*. Each one adds information, so a longer span
+  never observes less.
+- **The trajectory.** Give it a simulated truth. If you linearize at the estimates of a running filter, their jumps can make a
+  direction look observed that isn't.
+- **No process noise.** The motion counts as exact, so a filter gets at most this much out of the span.
+
 ## Dimensions are part of the type
 
 The pendulum's state is a `Vector2<f64>` and its covariance a `Matrix2<f64>`. The sizes are in the

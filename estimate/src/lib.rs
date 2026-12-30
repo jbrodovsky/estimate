@@ -15,6 +15,7 @@
 //! - [`consistency`] — whether a filter's errors match the uncertainty it reports
 //! - [`gaussian`], [`particle`], [`discrete`], [`ensemble`] — filter families
 //! - [`budget`] — where a Gaussian filter's uncertainty comes from
+//! - [`observability`] — what the measurements of a span say about the state, and what they can't
 //! - [`gate`] — rejecting outliers, and recovering from a wrong rejection
 //! - [`health`] — noticing that a filter has gone wrong without returning an error
 //! - [`rao_blackwell`] — composed filters: a particle filter over a Gaussian filter per particle,
@@ -92,6 +93,7 @@ pub mod gaussian;
 pub mod health;
 pub mod manifold;
 pub mod model;
+pub mod observability;
 pub mod particle;
 pub mod rao_blackwell;
 mod smoothing;
