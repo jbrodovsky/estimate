@@ -2428,6 +2428,7 @@ where
         check_finite(matrix.iter().chain(noise.iter()))?;
         let mut covariance = self.belief.covariance.clone();
         let gain = covariance.gain(&matrix, &noise)?;
+        let applied_gain = covariance.applied_gain(&gain);
         covariance.update(&gain, &matrix, &noise)?;
         let mut weighted = self.belief.particles.clone();
         for particle in weighted.as_mut() {
@@ -2437,7 +2438,7 @@ where
             check_finite(innovation.iter())?;
             particle.log_weight += match gain.log_likelihood(&innovation) {
                 Ok(log_likelihood) => {
-                    *mean += gain.kalman_gain() * &innovation;
+                    *mean += &applied_gain * &innovation;
                     check_finite(mean.iter())?;
                     log_likelihood
                 }
@@ -2493,7 +2494,7 @@ where
         let gain = covariance.gain(measurement.observation_matrix(), &measurement_noise)?;
         covariance.update(&gain, measurement.observation_matrix(), &measurement_noise)?;
         // D δ − D Aⁿ x̂ˡ = D L ξ
-        let correction = gain.kalman_gain() * informative * &root;
+        let correction = covariance.applied_gain(&gain) * informative * &root;
         check_finite(correction.iter())?;
         Ok(Self {
             coupling,

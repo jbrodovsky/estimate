@@ -363,7 +363,8 @@ where
     ///
     /// # Returns
     ///
-    /// The fused belief $\mathcal{N}(x, P)$.
+    /// The fused belief $\mathcal{N}(x, P)$. Which states a [`Considered`](crate::covariance::Considered) covariance considers is
+    /// taken from this estimate, and not from the other.
     ///
     /// # Errors
     ///
@@ -400,7 +401,8 @@ where
             return Ok(self.clone());
         }
         if weight.is_zero() {
-            return Ok(other.clone());
+            let covariance = self.covariance.with_dense(other.covariance.dense())?;
+            return Self::new(other.mean.clone(), covariance);
         }
         // P M⁻¹ = (M⁻¹ P)ᵀ, since both are symmetric.
         let factor = mixed_factor(&own_covariance, &other_covariance, &weight)?;
@@ -412,7 +414,7 @@ where
             &weight,
         );
         let mean = self.mean.boxplus(&(own_share * offset * (T::one() - weight)));
-        let mut covariance = C::from_dense(covariance)?;
+        let mut covariance = self.covariance.with_dense(covariance)?;
         reset_covariance(&self.mean, &mean, &mut covariance)?;
         Self::new(mean, covariance)
     }
@@ -750,7 +752,7 @@ where
         let innovation = measurement.boxminus(&predicted_measurement);
         let gain = self.belief.covariance.gain(&observation_jacobian, &measurement_noise)?;
         let report = GaussianReport::new(&gain, innovation)?;
-        let correction: Tangent<X> = gain.kalman_gain() * report.innovation();
+        let correction: Tangent<X> = self.belief.covariance.applied_gain(&gain) * report.innovation();
         let posterior = prior.boxplus(&correction);
         if !is_finite(&posterior) {
             return Err(FilterError::NonFinite);
@@ -1058,7 +1060,7 @@ where
         let lost_variance = (covariance.dense() - &sigma_covariance)
             .diagonal()
             .map(|variance| variance.max(T::zero()));
-        C::from_dense(sigma_covariance + OMatrix::from_diagonal(&lost_variance))
+        covariance.with_dense(sigma_covariance + OMatrix::from_diagonal(&lost_variance))
     }
 }
 
@@ -1633,7 +1635,10 @@ where
         let image = SigmaImage::new(state, &root, |sigma_point: &X| model.transition(sigma_point, input))?;
         let predicted_mean = image.mean(&weights, &self.mean_options)?;
         let process_noise = model.process_noise(state, input);
-        let predicted_covariance = C::from_dense(image.covariance(&predicted_mean, &weights) + process_noise)?;
+        let predicted_covariance = self
+            .belief
+            .covariance
+            .with_dense(image.covariance(&predicted_mean, &weights) + process_noise)?;
         if !is_finite(&predicted_mean) {
             return Err(FilterError::NonFinite);
         }
@@ -1677,7 +1682,7 @@ where
         let gain = Gain::from_cross_covariance(&cross_covariance, innovation_covariance)?;
         let innovation = measurement.boxminus(&predicted_measurement);
         let report = GaussianReport::new(&gain, innovation)?;
-        let correction: Tangent<X> = gain.kalman_gain() * report.innovation();
+        let correction: Tangent<X> = self.belief.covariance.applied_gain(&gain) * report.innovation();
         let posterior = prior.boxplus(&correction);
         if !is_finite(&posterior) {
             return Err(FilterError::NonFinite);

@@ -21,6 +21,7 @@
 //!
 //! - [`Covariance`] — the trait
 //! - [`Dense`] — $P$ stored as a full matrix, updated in Joseph form
+//! - [`Considered`] — states that count in the gain and aren't estimated (Schmidt-Kalman), around any other
 //! - [`Gain`] — $K$ and $S$ from one measurement, with the Cholesky factor of $S$ for the
 //!   log-likelihood
 //!
@@ -361,6 +362,105 @@ where
     fn update_from_gain<M: DimName>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
     where
         DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>;
+
+    /// The gain that corrects the state, for a gain computed as optimal.
+    ///
+    /// It is $K$ itself, unless the representation leaves some states out of the estimate, as [`Considered`]
+    /// does. A filter moves its state by this gain times the innovation, and passes the optimal gain to
+    /// [`update`](Covariance::update) or [`update_from_gain`](Covariance::update_from_gain).
+    ///
+    /// # Arguments
+    ///
+    /// * `gain` - The optimal gain for this measurement.
+    ///
+    /// # Returns
+    ///
+    /// The gain to apply, $n \times m$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let covariance = Dense::new(Matrix1::new(1.0))?;
+    /// let gain = covariance.gain(&Matrix1::new(1.0), &Matrix1::new(1.0))?;
+    /// assert_eq!(covariance.applied_gain(&gain), *gain.kalman_gain());
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn applied_gain<M: DimName>(&self, gain: &Gain<T, N, M>) -> OMatrix<T, N, M>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        gain.matrix.clone()
+    }
+
+    /// Another covariance in this representation, with the settings of this one.
+    ///
+    /// Filters that replace $P$ as a whole use it. The default is [`from_dense`](Covariance::from_dense), which
+    /// is right for a representation that has no settings.
+    ///
+    /// # Arguments
+    ///
+    /// * `covariance` - The new $P$, $n \times n$, symmetric.
+    ///
+    /// # Returns
+    ///
+    /// The representation of the new $P$.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_dense`](Covariance::from_dense).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let covariance = Dense::new(Matrix1::new(1.0))?.with_dense(Matrix1::new(2.0))?;
+    /// assert_eq!(covariance.dense().x, 2.0);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn with_dense(&self, covariance: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        Self::from_dense(covariance)
+    }
+
+    /// Adds to $P$ because the filter has been too sure: $P \leftarrow P + \Delta$.
+    ///
+    /// [`InflateObserved`](crate::filter::InflateObserved) uses it. A representation leaves out the states whose
+    /// variance no measurement could take down again.
+    ///
+    /// # Arguments
+    ///
+    /// * `increase` - The increase $\Delta$, $n \times n$, positive semi-definite.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the representation holds the larger $P$.
+    ///
+    /// # Errors
+    ///
+    /// [`FilterError::NonFinite`] if the result has a NaN or infinite entry. On `Err` the covariance is
+    /// unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Covariance, Dense};
+    /// use estimate::nalgebra::Matrix1;
+    ///
+    /// let mut covariance = Dense::new(Matrix1::new(1.0))?;
+    /// covariance.inflate(&Matrix1::new(0.5))?;
+    /// assert_eq!(covariance.dense().x, 1.5);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    fn inflate(&mut self, increase: &OMatrix<T, N, N>) -> Result<(), FilterError> {
+        self.propagate(&OMatrix::<T, N, N>::identity(), increase)
+    }
 }
 
 /// The Kalman gain $K$ and innovation covariance $S$ for one measurement.
@@ -789,6 +889,326 @@ where
     }
 }
 
+/// A covariance some of whose states are considered and not estimated: the Schmidt-Kalman filter.
+///
+/// Some errors are known to be there and can't be found from the measurements, such as a lever arm that was
+/// measured with a ruler. Estimating them makes a filter slow and can make it wrong. Leaving them out makes it too
+/// sure of itself. A considered state is the third way: its uncertainty enters the gain of the others, and an update
+/// leaves its estimate and its own covariance as they are.
+///
+/// With $o$ for the estimated states and $c$ for the considered ones, the gain that is applied is the optimal one
+/// without the rows of $c$:
+///
+/// ```math
+/// \begin{aligned}
+/// \begin{bmatrix} K_o \\ K_c \end{bmatrix} &= P H^\top S^{-1}, \qquad
+///   x \leftarrow x \boxplus \begin{bmatrix} K_o \\ 0 \end{bmatrix} y \\
+/// P_{oo} &\leftarrow P_{oo} - K_o S K_o^\top, \qquad
+///   P_{oc} \leftarrow P_{oc} - K_o S K_c^\top, \qquad
+///   P_{cc} \leftarrow P_{cc}
+/// \end{aligned}
+/// ```
+///
+/// (Schmidt, 1966). It wraps any other representation `C`, so the [`KalmanFilter`](crate::gaussian::KalmanFilter) and
+/// the [`UnscentedKalmanFilter`](crate::gaussian::UnscentedKalmanFilter) take it as they are. Which states are
+/// considered is a setting, so it can differ between two runs of one program. With none, the results are those of `C`, bit for bit.
+///
+/// # What still moves a considered state
+///
+/// A prediction does, as its process model says, so a Gauss-Markov state still returns to zero. So do
+/// [`Gaussian::intersect`](crate::gaussian::Gaussian::intersect) and
+/// [`Gaussian::smooth`](crate::gaussian::Gaussian::smooth), which don't correct with a measurement. With the filter's
+/// covariance reset switched on, the covariance of a considered rotation can change in its last digits.
+///
+/// # Examples
+///
+/// A position is measured by a sensor whose bias is known to 0.5 m and can't be told from the position. However many
+/// measurements there are, the position is not known better than the bias:
+///
+/// ```
+/// use estimate::FilterError;
+/// use estimate::covariance::{Considered, Covariance, Dense};
+/// use estimate::filter::{Filter, Update};
+/// use estimate::gaussian::KalmanFilter;
+/// use estimate::model::LinearMeasurement;
+/// use estimate::nalgebra::{Matrix1, Matrix1x2, Matrix2, Vector1, Vector2};
+///
+/// // The state is the position and the bias of the sensor.
+/// let prior = Dense::new(Matrix2::new(100.0, 0.0, 0.0, 0.25))?;
+/// let covariance = Considered::new(prior).considering(&Vector2::new(false, true));
+/// let mut filter = KalmanFilter::new(Vector2::zeros(), covariance)?;
+///
+/// let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 1.0), Matrix1::new(1.0))?;
+/// for _ in 0..1000 {
+///     filter.update(&sensor, &Vector1::new(3.0))?;
+/// }
+/// assert_eq!(filter.belief().mean().y, 0.0);
+/// let covariance = filter.belief().covariance().dense();
+/// assert_eq!(covariance[(1, 1)], 0.25);
+/// assert!((covariance[(0, 0)] - 0.25_f64).abs() < 0.01);
+/// # Ok::<(), FilterError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Considered<C, N: DimName>
+where
+    DefaultAllocator: Allocator<N>,
+{
+    covariance: C,
+    considered: OVector<bool, N>,
+}
+
+impl<C, N: DimName> Considered<C, N>
+where
+    DefaultAllocator: Allocator<N>,
+{
+    /// A covariance whose states are all estimated, until some are marked as considered.
+    ///
+    /// # Arguments
+    ///
+    /// * `covariance` - The representation of $P$.
+    ///
+    /// # Returns
+    ///
+    /// The covariance.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Considered, Dense};
+    /// use estimate::nalgebra::{Matrix2, U2, Vector2};
+    ///
+    /// let covariance: Considered<_, U2> = Considered::new(Dense::new(Matrix2::<f64>::identity())?);
+    /// assert_eq!(*covariance.considered(), Vector2::new(false, false));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub fn new(covariance: C) -> Self {
+        Self {
+            covariance,
+            considered: OVector::from_element(false),
+        }
+    }
+
+    /// Marks states as considered, beside those that are already.
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - `true` for each row of the error vector to mark. For a block of a state, this is
+    ///   [`Contains::rows`](crate::blocks::Contains::rows).
+    ///
+    /// # Returns
+    ///
+    /// The covariance, with the setting changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Considered, Dense};
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let covariance = Considered::new(Dense::new(Matrix2::<f64>::identity())?).considering(&Vector2::new(true, false));
+    /// assert_eq!(*covariance.considered(), Vector2::new(true, false));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    #[must_use]
+    pub fn considering(self, rows: &OVector<bool, N>) -> Self {
+        self.mark(rows, true)
+    }
+
+    /// Marks states as estimated again, such as a lever arm once the vehicle has begun to turn.
+    ///
+    /// Their covariance is what it was, and the next update corrects them.
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - `true` for each row of the error vector to mark.
+    ///
+    /// # Returns
+    ///
+    /// The covariance, with the setting changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Considered, Dense};
+    /// use estimate::nalgebra::{Matrix2, Vector2};
+    ///
+    /// let covariance = Considered::new(Dense::new(Matrix2::<f64>::identity())?)
+    ///     .considering(&Vector2::new(true, true))
+    ///     .estimating(&Vector2::new(true, false));
+    /// assert_eq!(*covariance.considered(), Vector2::new(false, true));
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    #[must_use]
+    pub fn estimating(self, rows: &OVector<bool, N>) -> Self {
+        self.mark(rows, false)
+    }
+
+    fn mark(mut self, rows: &OVector<bool, N>, considered: bool) -> Self {
+        for (state, marked) in self.considered.iter_mut().zip(rows.iter()) {
+            if *marked {
+                *state = considered;
+            }
+        }
+        self
+    }
+
+    /// Which states are considered.
+    ///
+    /// # Returns
+    ///
+    /// `true` for each row of the error vector that is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::FilterError;
+    /// use estimate::covariance::{Considered, Dense};
+    /// use estimate::nalgebra::{Matrix1, Vector1};
+    ///
+    /// let covariance = Considered::new(Dense::new(Matrix1::new(1.0))?).considering(&Vector1::new(true));
+    /// assert!(covariance.considered().x);
+    /// # Ok::<(), FilterError>(())
+    /// ```
+    pub const fn considered(&self) -> &OVector<bool, N> {
+        &self.considered
+    }
+
+    /// The gain without the rows of the considered states.
+    fn without_considered<T: RealField, M: DimName>(&self, gain: &OMatrix<T, N, M>) -> OMatrix<T, N, M>
+    where
+        DefaultAllocator: Allocator<N, M>,
+    {
+        let mut applied = gain.clone();
+        for mut column in applied.column_iter_mut() {
+            for (entry, considered) in column.iter_mut().zip(self.considered.iter()) {
+                if *considered {
+                    *entry = T::zero();
+                }
+            }
+        }
+        applied
+    }
+
+    /// `matrix`, with the entries between two considered states taken from `kept`.
+    fn keep_considered<T: RealField>(&self, matrix: &mut OMatrix<T, N, N>, kept: &OMatrix<T, N, N>)
+    where
+        DefaultAllocator: Allocator<N, N>,
+    {
+        let columns = matrix.column_iter_mut().zip(kept.column_iter());
+        for ((mut column, kept), _) in columns
+            .zip(self.considered.iter())
+            .filter(|(_, considered)| **considered)
+        {
+            for ((entry, kept), considered) in column.iter_mut().zip(kept.iter()).zip(self.considered.iter()) {
+                if *considered {
+                    *entry = kept.clone();
+                }
+            }
+        }
+    }
+}
+
+impl<T, N, C> Covariance<T, N> for Considered<C, N>
+where
+    T: RealField,
+    N: DimName,
+    C: Covariance<T, N>,
+    DefaultAllocator: Allocator<N> + Allocator<N, N>,
+{
+    fn propagate(
+        &mut self,
+        transition_jacobian: &OMatrix<T, N, N>,
+        process_noise: &OMatrix<T, N, N>,
+    ) -> Result<(), FilterError> {
+        self.covariance.propagate(transition_jacobian, process_noise)
+    }
+
+    /// The optimal gain, whose $S$ has the uncertainty of the considered states in it.
+    fn gain<M: DimName>(
+        &self,
+        observation_jacobian: &OMatrix<T, M, N>,
+        measurement_noise: &OMatrix<T, M, M>,
+    ) -> Result<Gain<T, N, M>, FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        self.covariance.gain(observation_jacobian, measurement_noise)
+    }
+
+    /// $(I - K H) P (I - K H)^\top + K R K^\top$, which holds for any gain, at the gain that is applied. The rows of
+    /// $I - K H$ for the considered states are those of $I$, so $P_{cc}$ stays as it is.
+    fn update<M: DimName>(
+        &mut self,
+        gain: &Gain<T, N, M>,
+        observation_jacobian: &OMatrix<T, M, N>,
+        measurement_noise: &OMatrix<T, M, M>,
+    ) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        let applied = Gain {
+            matrix: self.without_considered(&gain.matrix),
+            innovation_covariance: gain.innovation_covariance.clone(),
+            cholesky: gain.cholesky.clone(),
+        };
+        self.covariance
+            .update(&applied, observation_jacobian, measurement_noise)
+    }
+
+    fn dense(&self) -> OMatrix<T, N, N> {
+        self.covariance.dense()
+    }
+
+    /// Every state is estimated in the result. [`with_dense`](Covariance::with_dense) keeps the setting.
+    fn from_dense(covariance: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        Ok(Self::new(C::from_dense(covariance)?))
+    }
+
+    fn square_root(&self) -> Result<OMatrix<T, N, N>, FilterError> {
+        self.covariance.square_root()
+    }
+
+    /// $P - K S K^\top$ with the optimal gain, whose entries for $oo$ and $oc$ are right. $P_{cc}$ is put back.
+    fn update_from_gain<M: DimName>(&mut self, gain: &Gain<T, N, M>) -> Result<(), FilterError>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        let mut covariance = self.covariance.clone();
+        covariance.update_from_gain(gain)?;
+        if self.considered.iter().any(|considered| *considered) {
+            let mut updated = covariance.dense();
+            self.keep_considered(&mut updated, &self.covariance.dense());
+            covariance = covariance.with_dense(updated)?;
+        }
+        self.covariance = covariance;
+        Ok(())
+    }
+
+    fn applied_gain<M: DimName>(&self, gain: &Gain<T, N, M>) -> OMatrix<T, N, M>
+    where
+        DefaultAllocator: Allocator<M, N> + Allocator<N, M> + Allocator<M, M>,
+    {
+        self.without_considered(&self.covariance.applied_gain(gain))
+    }
+
+    fn with_dense(&self, covariance: OMatrix<T, N, N>) -> Result<Self, FilterError> {
+        Ok(Self {
+            covariance: self.covariance.with_dense(covariance)?,
+            considered: self.considered.clone(),
+        })
+    }
+
+    /// Only the estimated states get less sure: no measurement takes the variance of a considered one down again.
+    fn inflate(&mut self, increase: &OMatrix<T, N, N>) -> Result<(), FilterError> {
+        // Δ without the rows of the considered states, and then without their columns.
+        let rows = self.without_considered(increase).transpose();
+        self.covariance.inflate(&self.without_considered(&rows))
+    }
+}
+
 /// The directions a measurement observes, from the covariance $M$ of its prediction.
 ///
 /// $M$ may be singular, so its inverse is replaced by a whitening $W$, one row per observed direction
@@ -933,7 +1353,7 @@ where
         direction.unscale_mut(excess);
     }
     let increase = whitened.tr_mul(&whitened) * (factor - T::one());
-    covariance.propagate(&OMatrix::<T, N, N>::identity(), &increase)
+    covariance.inflate(&increase)
 }
 
 /// Passes a matrix through if every entry is finite.
@@ -1574,5 +1994,244 @@ mod tests {
         }
         check::<f64>(1e-10);
         check::<f32>(1e-2);
+    }
+}
+
+#[cfg(test)]
+mod considered_tests {
+    use nalgebra::{Matrix1, Matrix1x2, Matrix1x3, Matrix2, Matrix3, SMatrix, U3, Vector1, Vector2, Vector3};
+    use proptest::prelude::*;
+    use rand_pcg::Pcg64Mcg;
+
+    use super::{Considered, Covariance, Dense};
+    use crate::FilterError;
+    use crate::consistency::{RunningMean, chi_squared_bounds, projected_nees};
+    use crate::filter::{Filter, InflateObserved, Predict, Update};
+    use crate::gaussian::{Gaussian, KalmanFilter, UnscentedKalmanFilter};
+    use crate::model::{
+        GaussianMeasurement, GaussianProcess, LinearMeasurement, LinearProcess, LinearizeMeasurement, LinearizeProcess,
+        MeasurementModel, ProcessModel, standard_normal,
+    };
+    use crate::test_models::scalar;
+
+    type Wrapped<T> = Considered<Dense<T, U3>, U3>;
+
+    fn spd() -> impl Strategy<Value = Matrix3<f64>> {
+        prop::array::uniform9(-2.0..2.0_f64).prop_map(|entries| {
+            let factor = Matrix3::from_column_slice(&entries);
+            factor * factor.transpose() + Matrix3::identity() * 0.1
+        })
+    }
+
+    /// Nonlinear in every state, so that rounding has a chance.
+    struct Swing;
+    impl<T: nalgebra::RealField + Copy> ProcessModel<Vector3<T>> for Swing {
+        type Input = T;
+    }
+    impl<T: nalgebra::RealField + Copy> GaussianProcess<Vector3<T>> for Swing {
+        fn transition(&self, state: &Vector3<T>, step: &T) -> Vector3<T> {
+            let rate = state.y - state.x.sin() * *step + state.z * *step;
+            Vector3::new(state.x + rate * *step, rate, state.z)
+        }
+        fn process_noise(&self, _state: &Vector3<T>, step: &T) -> Matrix3<T> {
+            Matrix3::from_diagonal(&Vector3::new(scalar(1e-6), scalar(1e-3), T::zero())) * *step
+        }
+    }
+    impl<T: nalgebra::RealField + Copy> LinearizeProcess<Vector3<T>> for Swing {}
+
+    struct Shadow;
+    impl<T: nalgebra::RealField + Copy> MeasurementModel<Vector3<T>> for Shadow {
+        type Z = Vector1<T>;
+    }
+    impl<T: nalgebra::RealField + Copy> GaussianMeasurement<Vector3<T>> for Shadow {
+        fn observe(&self, state: &Vector3<T>) -> Vector1<T> {
+            Vector1::new(state.x.sin() + state.z)
+        }
+        fn measurement_noise(&self, _state: &Vector3<T>) -> Matrix1<T> {
+            Matrix1::new(scalar(0.01))
+        }
+    }
+    impl<T: nalgebra::RealField + Copy> LinearizeMeasurement<Vector3<T>> for Shadow {}
+
+    /// The better estimate may win outright, and still which states are considered is this filter's own setting.
+    #[test]
+    fn an_intersection_keeps_what_is_considered() {
+        let bias = Vector3::new(false, false, true);
+        let own = Considered::new(Dense::new(Matrix3::identity() * 4.0).unwrap()).considering(&bias);
+        let own = Gaussian::new(Vector3::zeros(), own).unwrap();
+        for variance in [1.0_f64, 4.0, 9.0] {
+            let received = Considered::new(Dense::new(Matrix3::identity() * variance).unwrap());
+            let received = Gaussian::new(Vector3::repeat(1.0), received).unwrap();
+            let fused = own.intersect(&received).unwrap();
+            assert_eq!(fused.covariance().considered(), &bias, "{variance}");
+            assert_eq!(fused.covariance().dense(), Matrix3::identity() * variance.min(4.0));
+        }
+    }
+
+    macro_rules! nothing_considered_changes_nothing {
+        ($name:ident, $filter:ident, $scalar:ty) => {
+            #[test]
+            fn $name() {
+                let prior = Dense::new(Matrix3::<$scalar>::identity() * 0.3).unwrap();
+                let mut plain = $filter::new(Vector3::zeros(), prior.clone()).unwrap();
+                let mut wrapped = $filter::new(Vector3::zeros(), Considered::new(prior)).unwrap();
+                let mut rng = Pcg64Mcg::new(3);
+                for step in 0..300_u16 {
+                    plain.predict(&Swing, &0.05).unwrap();
+                    wrapped.predict(&Swing, &0.05).unwrap();
+                    let seen = Vector1::new(standard_normal::<$scalar, _>(&mut rng));
+                    plain.update(&Shadow, &seen).unwrap();
+                    wrapped.update(&Shadow, &seen).unwrap();
+                    if step % 50 == 0 {
+                        plain.inflate_observed(&Shadow, 1.5).unwrap();
+                        wrapped.inflate_observed(&Shadow, 1.5).unwrap();
+                    }
+                    assert_eq!(plain.belief().mean(), wrapped.belief().mean());
+                    assert_eq!(
+                        plain.belief().covariance().dense(),
+                        wrapped.belief().covariance().dense()
+                    );
+                }
+            }
+        };
+    }
+    nothing_considered_changes_nothing!(ekf_with_nothing_considered_has_the_same_bits, KalmanFilter, f64);
+    nothing_considered_changes_nothing!(ekf_with_nothing_considered_has_the_same_bits_in_f32, KalmanFilter, f32);
+    nothing_considered_changes_nothing!(
+        ukf_with_nothing_considered_has_the_same_bits,
+        UnscentedKalmanFilter,
+        f64
+    );
+    nothing_considered_changes_nothing!(
+        ukf_with_nothing_considered_has_the_same_bits_in_f32,
+        UnscentedKalmanFilter,
+        f32
+    );
+
+    macro_rules! considered_state_stays {
+        ($name:ident, $filter:ident) => {
+            #[test]
+            fn $name() {
+                let prior = Matrix3::new(0.3, 0.1, 0.05, 0.1, 0.4, -0.02, 0.05, -0.02, 0.2);
+                let covariance =
+                    Considered::new(Dense::new(prior).unwrap()).considering(&Vector3::new(false, false, true));
+                let mut filter = $filter::new(Vector3::new(0.1, 0.0, 0.7), covariance).unwrap();
+                for _ in 0..200 {
+                    filter.predict(&Swing, &0.05).unwrap();
+                    let before = filter.belief().covariance().dense();
+                    filter.update(&Shadow, &Vector1::new(0.4)).unwrap();
+                    filter.inflate_observed(&Shadow, 1.1).unwrap();
+                    assert_eq!(filter.belief().covariance().dense()[(2, 2)], before[(2, 2)]);
+                    // The setting survives a step that replaces the covariance as a whole.
+                    assert!(filter.belief().covariance().considered().z);
+                }
+                let covariance = filter.belief().covariance().dense();
+                assert!((filter.belief().mean().z - 0.7_f64).abs() < 1e-12);
+                // The predictions of the EKF move it by the rounding of their numerical Jacobian.
+                assert!((covariance[(2, 2)] - 0.2_f64).abs() < 1e-7);
+                assert!(covariance.cholesky().is_some());
+            }
+        };
+    }
+    considered_state_stays!(ekf_keeps_a_considered_state, KalmanFilter);
+    considered_state_stays!(ukf_keeps_a_considered_state, UnscentedKalmanFilter);
+
+    #[test]
+    fn a_state_can_be_estimated_again() {
+        let covariance = Considered::new(Dense::new(Matrix3::identity()).unwrap()).considering(&Vector3::repeat(true));
+        let sensor = LinearMeasurement::new(Matrix1x3::new(1.0, 1.0, 1.0), Matrix1::new(1.0)).unwrap();
+        let mut filter = KalmanFilter::new(Vector3::zeros(), covariance).unwrap();
+        filter.update(&sensor, &Vector1::new(4.0)).unwrap();
+        assert_eq!(*filter.belief().mean(), Vector3::zeros());
+        let covariance = filter
+            .belief()
+            .covariance()
+            .clone()
+            .estimating(&Vector3::new(false, true, false));
+        let mut filter = KalmanFilter::new(*filter.belief().mean(), covariance).unwrap();
+        filter.update(&sensor, &Vector1::new(4.0)).unwrap();
+        assert_eq!(*filter.belief().mean(), Vector3::new(0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn a_failed_update_changes_nothing() {
+        let covariance = Considered::new(Dense::new(Matrix3::identity()).unwrap()).considering(&Vector3::repeat(true));
+        let mut updated: Wrapped<f64> = covariance.clone();
+        let gain = super::Gain::new(Vector3::repeat(1e200), Matrix1::new(1e200)).unwrap();
+        assert_eq!(updated.update_from_gain(&gain), Err(FilterError::NonFinite));
+        assert_eq!(updated, covariance);
+    }
+
+    /// How consistent a filter's position is over many runs, when the sensor has a bias that nothing tells apart.
+    fn position_nees(biased: bool) -> (f64, (f64, f64)) {
+        const RUNS: u32 = 400;
+        let walk = LinearProcess::new(
+            Matrix2::identity(),
+            SMatrix::<f64, 2, 0>::zeros(),
+            Matrix2::from_diagonal(&Vector2::new(0.04, 0.0)),
+        )
+        .unwrap();
+        let input = SMatrix::<f64, 0, 1>::zeros();
+        // The filter that doesn't know of the bias is told that there is none.
+        let bias_variance = if biased { 0.25 } else { 1e-12 };
+        let sensor = LinearMeasurement::new(Matrix1x2::new(1.0, 1.0), Matrix1::new(1.0)).unwrap();
+        let mut mean = RunningMean::new();
+        for run in 0..RUNS {
+            let mut rng = Pcg64Mcg::new(u128::from(run));
+            let mut normal = || standard_normal::<f64, _>(&mut rng);
+            let bias = 0.5 * normal();
+            let mut position = normal();
+            let prior = Dense::new(Matrix2::from_diagonal(&Vector2::new(1.0, bias_variance))).unwrap();
+            let covariance = Considered::new(prior).considering(&Vector2::new(false, true));
+            let mut filter = KalmanFilter::new(Vector2::zeros(), covariance).unwrap();
+            for _ in 0..50 {
+                position += 0.2 * normal();
+                filter.predict(&walk, &input).unwrap();
+                filter
+                    .update(&sensor, &Vector1::new(position + bias + normal()))
+                    .unwrap();
+            }
+            let truth = Vector2::new(position, bias);
+            let belief = filter.belief();
+            let nees = projected_nees(
+                &Matrix1x2::new(1.0, 0.0),
+                belief.mean(),
+                &belief.covariance().dense(),
+                &truth,
+            );
+            mean.update(nees.unwrap()).unwrap();
+        }
+        (mean.mean().unwrap(), chi_squared_bounds(RUNS, 1, 0.95).unwrap())
+    }
+
+    #[test]
+    fn it_is_consistent_where_leaving_the_bias_out_is_not() {
+        let (nees, (low, high)) = position_nees(true);
+        assert!(low < nees && nees < high, "{nees}");
+        let (nees, (_, high)) = position_nees(false);
+        assert!(nees > 1.5 * high, "{nees}");
+    }
+
+    proptest! {
+        /// On a linear model, P is the covariance of the error for the gain that was applied, by either update.
+        #[test]
+        fn both_updates_agree_with_the_error_of_the_applied_gain(
+            prior in spd(),
+            row in prop::array::uniform3(-2.0..2.0_f64),
+            marked in prop::array::uniform3(any::<bool>()),
+        ) {
+            let row = Matrix1x3::from(row);
+            let noise = Matrix1::new(0.5);
+            let before = Considered::new(Dense::new(prior)?).considering(&Vector3::from(marked));
+            let gain = before.gain(&row, &noise)?;
+            let applied = before.applied_gain(&gain);
+            let kept = Matrix3::identity() - applied * row;
+            let expected = kept * prior * kept.transpose() + applied * noise * applied.transpose();
+            let (mut joseph, mut short) = (before.clone(), before);
+            joseph.update(&gain, &row, &noise)?;
+            short.update_from_gain(&gain)?;
+            prop_assert!((joseph.dense() - expected).norm() < 1e-9 * prior.norm());
+            prop_assert!((short.dense() - expected).norm() < 1e-9 * prior.norm());
+        }
     }
 }

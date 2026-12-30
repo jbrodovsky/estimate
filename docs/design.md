@@ -519,6 +519,20 @@ This page records the decisions that shape the code.
     - **Cost:** 6.5% more instructions than by hand for a step with 7 states and 5 blocks on x86-64, all of it copying of parts,
       which grows with $n^2$ and not with $n^3$ as the filter's step does.
 
+41. **Considered states (#164):** `covariance::Considered<C, N>` wraps a covariance representation and marks states that an
+    update doesn't estimate (Schmidt-Kalman).
+    - **A covariance, not a filter.** What differs is which gain is applied and what $P$ is after it, and the covariance trait
+      owns both (10). So the KF, EKF, UKF and the shared-covariance RBPF have it without code of their own, and a filter that
+      doesn't use it has the size it had. Rejected: a mask in the filters, which every user would carry, and a filter type of its
+      own, which would repeat both the EKF and the UKF.
+    - **A `Gain` is always the optimal one.** `applied_gain` takes the considered rows out for the correction of the mean, and
+      `update` and `update_from_gain` do what fits their form. The Joseph form is right for any gain, so it gets the applied
+      one. $P - K S K^\top$ is right only for the optimal gain, so it gets that one, and $P_{cc}$ is put back.
+    - **`with_dense`** exists because the UKF replaces $P$ as a whole in a prediction, where `from_dense` would forget the marks.
+    - **`inflate` leaves considered states alone:** no measurement would ever take their variance down again.
+    - **Marked at run time.** A lever arm can be estimated on one vehicle and considered on another, or considered until it
+      can be observed.
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,
