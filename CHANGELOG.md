@@ -8,6 +8,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `blocks::BlockPlace::new`, so that a state of your own can implement `Layout` by hand.
+
 ## [0.6.2] - 2026-12-30
 
 Nothing breaks: code written for 0.6.0 compiles unchanged. There is no 0.6.1 on crates.io.
