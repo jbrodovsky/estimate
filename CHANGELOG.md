@@ -28,8 +28,9 @@ minor version bump (0.x) may contain breaking changes.
   linear models it is the one filter with all sensors, within rounding. `take_out` and `put_back` remove and return a local
   filter while the others run.
 - `exclusion::FaultDetector`: finds the faulty one among several estimates of a state and says which to leave out (#169),
-  for a false-alarm rate and a missed-detection rate that you state. With two estimates, or more than one fault, it says
-  that there is a fault and that it can't be placed. `protection` gives the smallest fault it finds at those rates, and
+  for a false-alarm rate and a missed-detection rate that you state. With two estimates it says
+  that there is a fault and that it can't be placed. It is a test for one fault: several faulty estimates that agree can
+  have a sound one excluded. `protection` gives the smallest fault it finds at those rates, and
   what a smaller one can do. `Federated::sources` gives it the local filters.
 - `consistency::chi_squared_tail`: the probability of a $\chi^2$ sample above a value, the inverse of
   `chi_squared_quantile`.

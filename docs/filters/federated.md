@@ -116,7 +116,7 @@ passes the same test, the one that it leaves out is **excluded**. `check` return
 |---|---|
 | `NoFault` | the estimates agree as well as chance allows |
 | `Excluded(index)` | they disagree, and without this one the rest agree |
-| `Unidentified` | they disagree, and it can't be said which is wrong: there are only two, more than one is wrong, or the fault is still too small to place |
+| `Unidentified` | they disagree, and it can't be said which is wrong: there are only two, several are wrong in different ways, or the fault is still too small to place |
 | `Unchecked` | there is one estimate only |
 
 In a round, after the updates and before any sharing:
@@ -140,7 +140,9 @@ What the rates mean, and what they don't:
   stated. After a sharing they aren't independent any more, so compare before.
 - The **missed-detection rate** is that of not detecting a fault of the protected size. Saying which estimate it is in
   takes a larger fault, or more time with one that grows: 14.5 s of drift at 2 m/s is 29 m.
-- **One fault at a time.** Two faulty estimates out of three give `Unidentified`.
+- **One fault at a time.** With more than one faulty estimate nothing is promised. Two that disagree with each other give
+  `Unidentified`. Two that agree with each other pass as the sound ones, and the sound one is excluded: of three estimates
+  at 0, 20 and 20 with unit variances, the first is.
 - The detector works on any estimates of one state that don't share errors, not only on a federated filter.
 
 ## References

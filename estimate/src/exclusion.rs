@@ -21,9 +21,12 @@
 //! has a $\chi^2$ distribution with $(|A| - 1) n$ degrees of freedom if the errors are independent, Gaussian and as large
 //! as the covariances say. A fault is **detected** when $T$ of all estimates is above the quantile for the false-alarm rate.
 //! Then each estimate is left out in turn, and the rest is tested in the same way. If exactly one rest passes, the
-//! estimate that it leaves out is **excluded**: so there must be three estimates at least. With two, if no rest passes
-//! (more than one fault), or if several do (a fault that is still too small to place), there is a fault and nobody can say
-//! where. A fault that grows is placed a little later.
+//! estimate that it leaves out is **excluded**: so there must be three estimates at least. With two, if no rest passes,
+//! or if several do (a fault that is still too small to place), there is a fault and nobody can say where. A fault that
+//! grows is placed a little later.
+//!
+//! This is a test for **one** fault. With more than one, no rest may pass, but nothing promises that: faulty estimates
+//! that agree with each other pass as the rest, and then a sound one is excluded.
 //!
 //! # What the rates mean
 //!
@@ -364,7 +367,7 @@ where
     state: PhantomData<X>,
 }
 
-/// An estimate in the tangent space of the first one.
+/// An estimate in the tangent space of the first one that takes part.
 struct Source<X: Manifold>
 where
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
@@ -520,7 +523,7 @@ where
     where
         C: Covariance<T, X::Dim>,
     {
-        let sources = sources(estimates)?;
+        let sources = sources(estimates, None)?;
         let count = sources.iter().flatten().count();
         let threshold = self.threshold(count)?;
         if count < 2 {
@@ -530,11 +533,11 @@ where
                 threshold,
             });
         }
-        let statistic = disagreement(&sources, None)?;
+        let statistic = disagreement(&sources)?;
         let verdict = if statistic <= threshold {
             Verdict::NoFault
         } else {
-            self.exclude(&sources, count)?
+            self.exclude(estimates, count)?
         };
         Ok(Check {
             verdict,
@@ -550,14 +553,19 @@ where
     }
 
     /// The one estimate without which the rest agrees, if there is exactly one.
-    fn exclude(&self, sources: &[Option<Source<X>>; SOURCES], count: usize) -> Result<Verdict, FilterError> {
+    fn exclude<C>(&self, estimates: &[Option<&Gaussian<X, C>>; SOURCES], count: usize) -> Result<Verdict, FilterError>
+    where
+        C: Covariance<T, X::Dim>,
+    {
         if count < 3 {
             return Ok(Verdict::Unidentified);
         }
         let threshold = self.threshold(count.saturating_sub(1))?;
         let (mut explains, mut candidates) = (None, 0_u32);
-        for (index, _) in sources.iter().enumerate().filter(|(_, source)| source.is_some()) {
-            if disagreement(sources, Some(index))? <= threshold {
+        for (index, _) in estimates.iter().enumerate().filter(|(_, estimate)| estimate.is_some()) {
+            // The rest is compared at one of its own estimates. At the one left out, which may be the faulty one, two
+            // headings that agree across ±180° would look a whole turn apart.
+            if disagreement(&sources(estimates, Some(index))?)? <= threshold {
                 explains = Some(index);
                 candidates = candidates.saturating_add(1);
             }
@@ -622,7 +630,7 @@ where
     where
         C: Covariance<T, X::Dim>,
     {
-        let sources = sources(estimates)?;
+        let sources = sources(estimates, None)?;
         let count = sources.iter().flatten().count();
         if count < 2 {
             return Err(FilterError::InvalidArgument);
@@ -638,9 +646,14 @@ where
         let fused = inverse(&total)?;
         let mut detectable = [const { None }; SOURCES];
         let mut undetected_error = Tangent::<X>::zeros();
-        for (source, slot) in sources.iter().zip(&mut detectable) {
+        for (index, (source, slot)) in sources.iter().zip(&mut detectable).enumerate() {
             let Some(source) = source else { continue };
-            let rest = inverse(&(&total - &source.information))?;
+            // Summed, not the total less this one: next to a far more precise source, the others would round away.
+            let others = sources.iter().enumerate().filter(|(other, _)| *other != index);
+            let rest_information = others
+                .filter_map(|(_, other)| other.as_ref())
+                .fold(StateMatrix::<X>::zeros(), |sum, other| sum + &other.information);
+            let rest = inverse(&rest_information)?;
             let separation = inverse(&(inverse(&source.information)? + &rest))?;
             *slot = Some(
                 separation
@@ -662,6 +675,7 @@ where
 /// The estimates as offsets from the first one and informations, all in its tangent space.
 fn sources<T, X, C, const SOURCES: usize>(
     estimates: &[Option<&Gaussian<X, C>>; SOURCES],
+    left_out: Option<usize>,
 ) -> Result<[Option<Source<X>>; SOURCES], FilterError>
 where
     T: RealField,
@@ -669,10 +683,17 @@ where
     C: Covariance<T, X::Dim>,
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
 {
-    let reference = estimates.iter().flatten().next().ok_or(FilterError::InvalidArgument)?;
+    let taking_part = || {
+        let kept = estimates
+            .iter()
+            .enumerate()
+            .filter(move |(index, _)| Some(*index) != left_out);
+        kept.filter_map(|(index, estimate)| Some((index, (*estimate)?)))
+    };
+    let (_, reference) = taking_part().next().ok_or(FilterError::InvalidArgument)?;
     let mut sources = [const { None }; SOURCES];
-    for (estimate, slot) in estimates.iter().zip(&mut sources) {
-        let Some(estimate) = estimate else { continue };
+    for (index, estimate) in taking_part() {
+        let Some(slot) = sources.get_mut(index) else { continue };
         let offset = estimate.mean().boxminus(reference.mean());
         let covariance = transport_covariance(reference, estimate, &offset)?;
         *slot = Some(Source {
@@ -699,22 +720,13 @@ where
 }
 
 /// $T$ of the estimates, without the one to leave out.
-fn disagreement<T, X, const SOURCES: usize>(
-    sources: &[Option<Source<X>>; SOURCES],
-    left_out: Option<usize>,
-) -> Result<T, FilterError>
+fn disagreement<T, X, const SOURCES: usize>(sources: &[Option<Source<X>>; SOURCES]) -> Result<T, FilterError>
 where
     T: RealField,
     X: Manifold<Scalar = T>,
     DefaultAllocator: Allocator<X::Dim> + Allocator<X::Dim, X::Dim>,
 {
-    let taking_part = || {
-        sources
-            .iter()
-            .enumerate()
-            .filter(move |(index, _)| Some(*index) != left_out)
-            .filter_map(|(_, source)| source.as_ref())
-    };
+    let taking_part = || sources.iter().flatten();
     let mut total = StateMatrix::<X>::zeros();
     let mut weighted = Tangent::<X>::zeros();
     for source in taking_part() {
@@ -780,6 +792,7 @@ mod tests {
     use crate::federated::Federated;
     use crate::gaussian::Gaussian;
     use crate::manifold::Manifold;
+    use crate::manifold::so2::So2;
     use crate::model::{LinearMeasurement, LinearProcess, standard_normal};
     use crate::test_models::Attitude;
 
@@ -893,10 +906,9 @@ mod tests {
             let mut means = means.into_iter().map(Vector2::from);
             let estimates = covariances()
                 .map(|covariance| Gaussian::new(means.next().unwrap(), Dense::new(covariance).unwrap()).unwrap());
-            let sources = super::sources(&estimates.each_ref().map(Some))?;
-            let all = super::disagreement(&sources, None)?;
+            let all = super::disagreement(&super::sources(&estimates.each_ref().map(Some), None)?)?;
             let [first, second, third] = &estimates;
-            let rest = super::disagreement(&sources, Some(0))?;
+            let rest = super::disagreement(&super::sources(&estimates.each_ref().map(Some), Some(0))?)?;
             let rest_information = covariances()[1].try_inverse().unwrap() + covariances()[2].try_inverse().unwrap();
             let rest_covariance = rest_information.try_inverse().unwrap();
             let rest_mean = rest_covariance
@@ -943,6 +955,68 @@ mod tests {
         let estimates = [0.0, 0.5, 40.0, -40.0].map(|mean| Gaussian::new(Vector1::new(mean), unit.clone()).unwrap());
         let check = detector.check(&estimates.each_ref().map(Some)).unwrap();
         assert_eq!(check.verdict(), Verdict::Unidentified);
+    }
+
+    /// The test is for one fault. Two faulty estimates that agree pass as the sound ones.
+    #[test]
+    fn two_faults_that_agree_have_the_sound_one_left_out() {
+        let detector = FaultDetector::<Vector1<f64>, 3>::new(1e-3, 1e-2).unwrap();
+        let unit = Dense::new(Matrix1::new(1.0)).unwrap();
+        let estimates = [0.0, 20.0, 20.0].map(|mean| Gaussian::new(Vector1::new(mean), unit.clone()).unwrap());
+        let check = detector.check(&estimates.each_ref().map(Some)).unwrap();
+        assert_eq!(check.verdict(), Verdict::Excluded(0));
+    }
+
+    /// Two headings on either side of ±180° are 2° apart, wherever the faulty third one stands in the list.
+    #[test]
+    fn the_rest_is_compared_at_one_of_its_own() {
+        let detector = FaultDetector::<So2<f64>, 3>::new(1e-3, 1e-2).unwrap();
+        let degree = core::f64::consts::PI / 180.0;
+        let heading = |degrees: f64| {
+            let variance = Dense::new(Matrix1::new(degree * degree)).unwrap();
+            Gaussian::new(So2::from_radians(degrees * degree), variance).unwrap()
+        };
+        let (faulty, sound) = (heading(0.0), [heading(179.0), heading(-179.0)]);
+        for place in 0..3 {
+            let mut estimates = [None; 3];
+            estimates[place] = Some(&faulty);
+            estimates[(place + 1) % 3] = Some(&sound[0]);
+            estimates[(place + 2) % 3] = Some(&sound[1]);
+            assert_eq!(detector.check(&estimates).unwrap().verdict(), Verdict::Excluded(place));
+        }
+    }
+
+    /// Next to a source that is 10^8 times as precise, the other one must not round away.
+    #[test]
+    fn protection_with_sources_of_very_different_precision() {
+        let detector = FaultDetector::<Vector1<f32>, 2>::new(1e-3, 1e-2).unwrap();
+        let estimates = [1e-8_f32, 1.0]
+            .map(|variance| Gaussian::new(Vector1::new(0.0), Dense::new(Matrix1::new(variance)).unwrap()).unwrap());
+        let estimates = estimates.each_ref().map(Some);
+        assert_eq!(detector.check(&estimates).unwrap().verdict(), Verdict::NoFault);
+        let protection = detector.protection(&estimates).unwrap();
+        // Either is told from the other by their difference, whose variance is 1.
+        let expected = missed_noncentrality(&chi_squared_quantile(1.0 - 1e-3_f32, 1).unwrap(), 1, &1e-2)
+            .unwrap()
+            .sqrt();
+        for source in 0..2 {
+            let detectable = protection.detectable(source).unwrap().x;
+            assert!(
+                (detectable - expected).abs() < 1e-3 * expected,
+                "{detectable} {expected}"
+            );
+        }
+    }
+
+    /// In `f32`, the first Poisson weight of this noncentrality is zero. The reference is from mpmath.
+    #[test]
+    fn protection_in_single_precision_at_a_tiny_false_alarm_rate() {
+        let detector = FaultDetector::<Vector1<f32>, 2>::new(1e-38, 0.01).unwrap();
+        let unit = Dense::new(Matrix1::new(1.0_f32)).unwrap();
+        let estimates = [0.0, 0.0].map(|mean| Gaussian::new(Vector1::new(mean), unit.clone()).unwrap());
+        let protection = detector.protection(&estimates.each_ref().map(Some)).unwrap();
+        let detectable = protection.detectable(0).unwrap().x;
+        assert!((detectable - 21.697).abs() < 0.05, "{detectable}");
     }
 
     #[test]

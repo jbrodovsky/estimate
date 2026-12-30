@@ -563,25 +563,36 @@ pub fn chi_squared_tail<T: RealField>(value: T, dof: u32) -> Result<T, FilterErr
     }
     let two: T = nalgebra::convert(2.0);
     let shape = T::from_u32(dof).ok_or(FilterError::NonFinite)? / two.clone();
-    let (below, _) = lower_tail_and_density(&(value / two), &shape)?;
-    Ok(T::one() - below)
+    let (_, above, _) = tails_and_density(&(value / two), &shape)?;
+    Ok(above)
 }
 
 /// $P(a, y)$, the probability of a gamma sample with the shape $a$ below $y$, and $g(y) = y^a e^{-y} / \Gamma(a)$.
 pub(crate) fn lower_tail_and_density<T: RealField>(half_value: &T, shape: &T) -> Result<(T, T), FilterError> {
+    let (below, _, density) = tails_and_density(half_value, shape)?;
+    Ok((below, density))
+}
+
+/// $P(a, y)$, $Q(a, y) = 1 - P(a, y)$ and $g(y) = y^a e^{-y} / \Gamma(a)$.
+///
+/// The smaller of the two tails is computed, and the other is one less it. So a tail far below the rounding of one, such
+/// as $Q(1, 50) = e^{-50}$, keeps its digits.
+fn tails_and_density<T: RealField>(half_value: &T, shape: &T) -> Result<(T, T, T), FilterError> {
     if *half_value <= T::zero() {
-        return Ok((T::zero(), T::zero()));
+        return Ok((T::zero(), T::one(), T::zero()));
     }
     if !half_value.is_finite() {
-        return Ok((T::one(), T::zero()));
+        return Ok((T::one(), T::zero(), T::zero()));
     }
     let density = log_gamma_density(half_value, shape, &stirling_correction(shape)).exp();
-    let below = if half_value <= shape {
-        density.clone() * tail_fraction(Tail::Lower, half_value, shape)?
+    let unit = |tail: T| tail.clamp(T::zero(), T::one());
+    if half_value <= shape {
+        let below = unit(density.clone() * tail_fraction(Tail::Lower, half_value, shape)?);
+        Ok((below.clone(), T::one() - below, density))
     } else {
-        T::one() - density.clone() * tail_fraction(Tail::Upper, half_value, shape)?
-    };
-    Ok((below.clamp(T::zero(), T::one()), density))
+        let above = unit(density.clone() * tail_fraction(Tail::Upper, half_value, shape)?);
+        Ok((unit(T::one() - above.clone()), above, density))
+    }
 }
 
 /// The probability that a noncentral $\chi^2_k(\lambda)$ sample is below a value.
@@ -594,24 +605,89 @@ pub(crate) fn lower_tail_and_density<T: RealField>(half_value: &T, shape: &T) ->
 /// \qquad P(a + 1, y) = P(a, y) - \frac{g_a(y)}{a}
 /// ```
 ///
-/// The sum stops when the terms that are left can't change it, or after [`MAX_TERMS`]. The absolute error is a few
-/// rounding errors, so a probability far below $10^{-12}$ in `f64` has few right digits.
+/// The sum starts at the largest weight, $j = \lfloor \lambda / 2 \rfloor$, and goes up and down from there: the first
+/// weight $e^{-\lambda/2}$ underflows for a large $\lambda$, in `f32` from 207 on, and every weight after it would be zero
+/// with it. Each way stops when the terms that are left can't change the sum, or after [`MAX_TERMS`]. The absolute error
+/// is a few rounding errors, so a probability far below $10^{-12}$ in `f64` has few right digits.
 pub(crate) fn noncentral_lower_tail<T: RealField>(value: &T, dof: u32, noncentrality: &T) -> Result<T, FilterError> {
     let two: T = nalgebra::convert(2.0);
-    let mut shape = T::from_u32(dof).ok_or(FilterError::NonFinite)? / two.clone();
     let half_value = value.clone() / two.clone();
-    let mean = noncentrality.clone() / two;
-    let (mut below, mut density) = lower_tail_and_density(&half_value, &shape)?;
-    let (mut weight, mut index, mut sum) = ((-mean.clone()).exp(), T::zero(), T::zero());
+    if half_value <= T::zero() {
+        return Ok(T::zero());
+    }
+    let mean = noncentrality.clone() / two.clone();
+    let mode = mean.clone().floor();
+    let weight = if mode >= T::one() {
+        // e^{-m} m^j / j! is g(m) / j of the shape j.
+        log_gamma_density(&mean, &mode, &stirling_correction(&mode)).exp() / mode.clone()
+    } else {
+        (-mean.clone()).exp()
+    };
+    let shape = T::from_u32(dof).ok_or(FilterError::NonFinite)? / two + mode.clone();
+    let (below, density) = lower_tail_and_density(&half_value, &shape)?;
+    let start = MixtureTerm {
+        weight,
+        index: mode,
+        below,
+        density,
+        shape,
+    };
+    let upper = sum_upward(start.clone(), &half_value, &mean)?;
+    Ok(sum_downward(start, &half_value, &mean, upper)?.min(T::one()))
+}
+
+/// A term of the Poisson mixture in [`noncentral_lower_tail`].
+#[derive(Clone)]
+struct MixtureTerm<T> {
+    /// $e^{-\lambda/2} (\lambda/2)^j / j!$.
+    weight: T,
+    /// $j$.
+    index: T,
+    /// $P(a, y)$ with the shape $a = k/2 + j$.
+    below: T,
+    /// $g_a(y)$.
+    density: T,
+    /// $a$.
+    shape: T,
+}
+
+/// The terms from `term` on, with $P(a + 1, y) = P(a, y) - g_a(y) / a$.
+fn sum_upward<T: RealField>(mut term: MixtureTerm<T>, half_value: &T, mean: &T) -> Result<T, FilterError> {
+    let mut sum = T::zero();
     for _ in 0..MAX_TERMS {
-        sum += weight.clone() * below.clone();
-        below = (below - density.clone() / shape.clone()).max(T::zero());
-        density *= half_value.clone() / shape.clone();
-        shape += T::one();
-        index += T::one();
-        weight *= mean.clone() / index.clone();
+        sum += term.weight.clone() * term.below.clone();
+        term.below = (term.below - term.density.clone() / term.shape.clone()).max(T::zero());
+        term.density *= half_value.clone() / term.shape.clone();
+        term.shape += T::one();
+        term.index += T::one();
+        term.weight *= mean.clone() / term.index.clone();
         // Past the mean of the Poisson weights, the terms only fall.
-        if index > mean && weight.clone() * below.clone() <= T::default_epsilon() * sum.clone() {
+        if term.index > *mean && term.weight.clone() * term.below.clone() <= T::default_epsilon() * sum.clone() {
+            return Ok(sum);
+        }
+    }
+    Err(FilterError::NotConverged)
+}
+
+/// `sum` and the terms before `term`, with the same relation the other way: it adds, so it loses nothing.
+fn sum_downward<T: RealField>(
+    mut term: MixtureTerm<T>,
+    half_value: &T,
+    mean: &T,
+    mut sum: T,
+) -> Result<T, FilterError> {
+    for _ in 0..MAX_TERMS {
+        if term.index < T::one() {
+            return Ok(sum);
+        }
+        term.weight *= term.index.clone() / mean.clone();
+        term.index -= T::one();
+        term.shape -= T::one();
+        term.density *= term.shape.clone() / half_value.clone();
+        term.below = (term.below + term.density.clone() / term.shape.clone()).min(T::one());
+        let next = term.weight.clone() * term.below.clone();
+        sum += next.clone();
+        if next <= T::default_epsilon() * sum.clone() {
             return Ok(sum);
         }
     }
@@ -1135,6 +1211,15 @@ mod tests {
                 "{value} {dof}: {tail}"
             );
         }
+        // Far below the rounding of one, where one less the lower tail is zero.
+        for (value, dof, expected) in [
+            (100.0, 2, 1.928_749_847_963_917_8e-22),
+            (200.0, 5, 2.840_622_898_641_531_7e-41),
+            (1000.0, 3, 1.799_420_876_531_447_7e-216),
+        ] {
+            let tail: f64 = super::chi_squared_tail(value, dof).unwrap();
+            assert!((tail - expected).abs() < 1e-11 * expected, "{value} {dof}: {tail}");
+        }
         assert_eq!(super::chi_squared_tail(f64::INFINITY, 3), Ok(0.0));
         assert_eq!(super::chi_squared_tail(f64::NAN, 3), Err(FilterError::InvalidArgument));
         assert_eq!(super::chi_squared_tail(1.0, 0), Err(FilterError::InvalidArgument));
@@ -1152,6 +1237,30 @@ mod tests {
             let below: f64 = super::noncentral_lower_tail(&value, dof, &noncentrality).unwrap();
             assert!(
                 (below - expected).abs() < 1e-12,
+                "{value} {dof} {noncentrality}: {below}"
+            );
+        }
+        // With a noncentrality whose first Poisson weight is tiny, or zero in `f32`.
+        for (value, dof, noncentrality, expected) in [
+            (400.0, 1, 470.0, 0.046_528_936_798_737),
+            (1500.0, 3, 1600.0, 0.097_561_002_890_973_3),
+            (2000.0, 6, 1800.0, 0.987_375_142_313_544_8),
+            (30.0, 2, 200.0, 1.393_783_311_891_022_7e-18),
+        ] {
+            let below: f64 = super::noncentral_lower_tail(&value, dof, &noncentrality).unwrap();
+            assert!(
+                (below - expected).abs() < 1e-11 * expected.max(1e-3),
+                "{value} {dof} {noncentrality}: {below}"
+            );
+        }
+        for (value, dof, noncentrality, expected) in [
+            (400.0_f32, 1, 470.0_f32, 0.046_528_94_f32),
+            (1500.0, 3, 1600.0, 0.097_561),
+            (2000.0, 6, 1800.0, 0.987_375_1),
+        ] {
+            let below = super::noncentral_lower_tail(&value, dof, &noncentrality).unwrap();
+            assert!(
+                (below - expected).abs() < 2e-4,
                 "{value} {dof} {noncentrality}: {below}"
             );
         }
