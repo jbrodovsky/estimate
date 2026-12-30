@@ -365,7 +365,8 @@ where
     ///
     /// # Returns
     ///
-    /// The fused belief $\mathcal{N}(x, P)$.
+    /// The fused belief $\mathcal{N}(x, P)$. Which states a [`Considered`](crate::covariance::Considered) covariance considers is
+    /// taken from this estimate, and not from the other.
     ///
     /// # Errors
     ///
@@ -402,7 +403,8 @@ where
             return Ok(self.clone());
         }
         if weight.is_zero() {
-            return Ok(other.clone());
+            let covariance = self.covariance.with_dense(other.covariance.dense())?;
+            return Self::new(other.mean.clone(), covariance);
         }
         // P M⁻¹ = (M⁻¹ P)ᵀ, since both are symmetric.
         let factor = mixed_factor(&own_covariance, &other_covariance, &weight)?;
