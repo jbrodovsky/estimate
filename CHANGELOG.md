@@ -10,6 +10,10 @@ minor version bump (0.x) may contain breaking changes.
 
 ### Added
 
+- `blocks`: a state put together from named blocks, each a `Manifold` with a process model of its own (#163):
+  `Constant`, `RandomWalk`, `GaussMarkov` or yours. `Joined` makes one state of two, `ComposedProcess` puts the
+  motion that depends on all blocks beside those that move by themselves, and `Layout` names every row of the
+  error vector. The filters are unchanged, and results are those of the same state written by hand, bit for bit.
 - `rao_blackwell::SharedCovarianceParticleFilter`: the Rao-Blackwellized particle filter for models whose
   matrices are the same for every particle (#149). It keeps one covariance and gives the estimate of
   `RaoBlackwellizedParticleFilter`, within rounding, in a fraction of the time: a twelfth with 6 linear

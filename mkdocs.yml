@@ -83,6 +83,7 @@ nav:
       - Bayesian Estimation: concepts/bayesian-estimation.md
       - Manifolds: concepts/manifolds.md
       - Models: concepts/models.md
+      - States made of blocks: concepts/blocks.md
       - Filter interface: concepts/filters.md
   - Filters:
       - filters/index.md

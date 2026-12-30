@@ -29,7 +29,7 @@ short), so everything is stack-allocated and works under `no_std`. nalgebra's ru
 | SO(2) | `So2<T>`, a unit complex number; left and right perturbations coincide; $\boxminus \in (-\pi, \pi]$ | v0.1 |
 | SO(3) | `So3<T, P>`, a unit quaternion; perturbation side `P` is `Right` or `Left` | v0.1 |
 | SE(2), SE(3), SE₂(3) | | later |
-| Products | `#[derive(Manifold)]` | later |
+| Products | [`blocks::Joined`](blocks.md) | yes |
 
 For SO(3), the two perturbation conventions are:
 
@@ -84,7 +84,7 @@ proptest! {
 
 ## Your own states
 
-Any type can implement `Manifold`. Until `#[derive(Manifold)]` lands, a composite state such as a
-planar pose $(p, \theta) \in \mathbb{R}^2 \times SO(2)$ implements $\boxplus$ and $\boxminus$
+Any type can implement `Manifold`. A composite state can be [made of blocks](blocks.md), or, like a
+planar pose $(p, \theta) \in \mathbb{R}^2 \times SO(2)$, implement $\boxplus$ and $\boxminus$
 componentwise by hand. The [2-D navigation example](../examples/navigation.md)
 does exactly this.
