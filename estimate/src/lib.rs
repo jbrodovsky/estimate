@@ -9,6 +9,7 @@
 //!
 //! - [`manifold`] — geometry: $\boxplus$ and $\boxminus$
 //! - [`model`] — what the problem is: capability traits
+//! - [`blocks`] — states put together from parts, each with a process model of its own
 //! - [`covariance`] — covariance representations for Gaussian filters
 //! - [`filter`] — how inference is done: belief, predict, update
 //! - [`consistency`] — whether a filter's errors match the uncertainty it reports
@@ -76,6 +77,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod blocks;
 pub mod consistency;
 pub mod covariance;
 pub mod discrete;

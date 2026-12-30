@@ -21,7 +21,7 @@
 //! - [`euclidean`] — $\mathbb{R}^n$, the trivial case, where $\boxplus$ and $\boxminus$ reduce to
 //!   vector addition and subtraction
 //! - [`so2`], [`so3`] — rotations; perturbation side (left/right) as a type parameter
-//! - later: $SE(2)$, $SE(3)$, $SE_2(3)$, products via `#[derive(Manifold)]`
+//! - later: $SE(2)$, $SE(3)$, $SE_2(3)$, while products are in [`blocks`](crate::blocks)
 //!
 //! # Examples
 //!

@@ -499,6 +499,26 @@ This page records the decisions that shape the code.
       unscented backward step needs the UKF's parameters, and is left out until someone needs it. `Gaussian` is
       the belief of both filters, so only the docs can say this.
 
+40. **States made of blocks (#163):** `blocks::Joined<A, B>` is the product of two manifolds, `Block<L, X>` a manifold
+    with a name, and `ComposedProcess` a process model for them. The filters know nothing of it.
+    - **Pairs, not tuples or a macro.** Pairs nest, so there is no largest number of blocks, and one `impl` serves
+      all. Rejected: tuples, which need an `impl` per length with bounds that grow with it, and a macro that writes
+      the struct, whose output nobody sees. nalgebra adds the dimensions at the type level, up to 127.
+    - **A block is found by a label,** a type, at a place `P` that the compiler infers. Looking up by the block's
+      own type would mix up two biases of three numbers each. A label that is missing or there twice does not compile.
+      Rejected: fields, as in `state.second.first`, which change when a block is added.
+    - **The label carries names and units,** checked against the dimension at compile time, so a report can name each
+      row without a second list that goes stale.
+    - **One base depends on everything; the other blocks only on themselves.** That is what an INS looks like: the
+      mechanization uses the biases, and nothing drives a bias. The zeros in $F$ and $Q$ follow from it. Rejected:
+      letting every block see the whole state, which costs a full row of Jacobians per block for a case that a joint
+      block covers.
+    - **A process is in a `Block` with the same label,** so that two noises of the same size can't be swapped.
+    - **The reset Jacobian is by part:** exact where a block knows it, by central differences where not. One rotation then
+      doesn't cost a position its exact identity, which central differences round away at large coordinates.
+    - **Cost:** 6.5% more instructions than by hand for a step with 7 states and 5 blocks on x86-64, all of it copying of parts,
+      which grows with $n^2$ and not with $n^3$ as the filter's step does.
+
 ## Constraints
 
 - `no_std`, allocation-free, panic-free core. Enforced by clippy (`unwrap_used`, `expect_used`,
