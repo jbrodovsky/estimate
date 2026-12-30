@@ -508,7 +508,7 @@ impl<T: RealField, M: DimName> Gate<T, M> {
         DefaultAllocator: Allocator<M> + Allocator<M, M>,
     {
         // Update a copy: whether to keep it is known only from its report.
-        let mut updated = filter.clone();
+        let mut updated = copy_of(filter);
         let report = updated.update(model, measurement)?;
         if report.nis() <= self.threshold {
             *filter = updated;
@@ -593,6 +593,14 @@ impl<T: RealField, M: DimName> Gate<T, M> {
     pub const fn reset(&mut self) {
         self.consecutive_rejections = 0;
     }
+}
+
+/// A copy of a filter.
+///
+/// Not inlined: what the copying itself puts on the stack is gone again before the copy is updated.
+#[inline(never)]
+fn copy_of<F: Clone>(filter: &F) -> F {
+    filter.clone()
 }
 
 #[cfg(test)]
