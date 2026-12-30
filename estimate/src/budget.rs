@@ -682,7 +682,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`FilterError::InvalidArgument`] if the filter has a block that the truth lacks,
+    /// [`FilterError::InvalidArgument`] if the filter has a block that the truth lacks, or one whose name is used twice
+    /// in either state,
     /// [`FilterError::DimensionMismatch`] if a block has another size there, and those of [`ErrorBudget::new`].
     ///
     /// # Examples
@@ -711,9 +712,12 @@ where
     pub fn new(start: impl IntoIterator<Item = (&'static str, StateMatrix<X>)>) -> Result<Self, FilterError> {
         let mut places = OMatrix::<T, X::Dim, F::Dim>::zeros();
         for block in F::blocks() {
-            let counterpart = X::blocks()
-                .find(|candidate| candidate.name == block.name)
-                .ok_or(FilterError::InvalidArgument)?;
+            let named = |candidate: &BlockPlace| candidate.name == block.name;
+            // Two blocks with one name would be put on the same rows.
+            if F::blocks().filter(named).count() != 1 || X::blocks().filter(named).count() != 1 {
+                return Err(FilterError::InvalidArgument);
+            }
+            let counterpart = X::blocks().find(named).ok_or(FilterError::InvalidArgument)?;
             let size = block.components.len();
             if counterpart.components.len() != size {
                 return Err(FilterError::DimensionMismatch {
@@ -1305,6 +1309,15 @@ mod tests {
             error.unwrap_err(),
             FilterError::DimensionMismatch { expected: 1, found: 2 }
         );
+    }
+
+    #[test]
+    fn a_name_used_twice_is_refused() {
+        type Twice = Joined<Block<Offset, Vector1<f64>>, Block<Offset, Vector1<f64>>>;
+        let in_the_truth = TrueCovariance::<Block<Offset, Vector1<f64>>, Twice, 1>::new([]);
+        assert_eq!(in_the_truth.unwrap_err(), FilterError::InvalidArgument);
+        let in_the_filter = TrueCovariance::<Twice, Twice, 1>::new([]);
+        assert_eq!(in_the_filter.unwrap_err(), FilterError::InvalidArgument);
     }
 
     #[test]
