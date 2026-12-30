@@ -48,7 +48,7 @@ use nalgebra::allocator::Allocator;
 use nalgebra::{Cholesky, DefaultAllocator, OMatrix, RealField};
 
 use crate::FilterError;
-use crate::covariance::{Covariance, symmetrize};
+use crate::covariance::{Covariance, all_finite, symmetrize};
 use crate::filter::{Filter, Predict, Update};
 use crate::gaussian::{Gaussian, GaussianReport, KalmanFilter, reset_covariance, transport_covariance};
 use crate::manifold::{Manifold, Tangent};
@@ -440,7 +440,9 @@ where
     /// # Errors
     ///
     /// [`FilterError::InvalidArgument`] if no local filter takes part, [`FilterError::NotPositiveDefinite`] if a covariance
-    /// has no Cholesky factor, as when part of the state is known exactly, and [`FilterError::NonFinite`].
+    /// has no Cholesky factor, as when part of the state is known exactly, and [`FilterError::NonFinite`] if the sum of
+    /// the inverse covariances isn't finite, as with variances so small that their inverses add up to more than the
+    /// largest number.
     ///
     /// # Examples
     ///
@@ -471,6 +473,9 @@ where
             information += factor.inverse();
             weighted_offsets += factor.solve(&offset);
         }
+        // Each term can be finite and their sum not, as with variances near the smallest number.
+        let information = all_finite(information)?;
+        let weighted_offsets = all_finite(weighted_offsets)?;
         let factor = Cholesky::new(symmetrize(&information)).ok_or(FilterError::NotPositiveDefinite)?;
         let mean = reference.mean().boxplus(&factor.solve(&weighted_offsets));
         let mut covariance = reference.covariance().with_dense(factor.inverse())?;
@@ -910,6 +915,17 @@ mod tests {
         assert_eq!(master.covariance().considered(), &bias);
         assert_eq!(federated.local(1).unwrap().covariance().considered(), &bias);
         assert_eq!(federated.local(0).unwrap().mean(), master.mean());
+    }
+
+    /// Two inverses of 2.5e38 are finite in `f32`, and their sum isn't. The master must not come out with no variance.
+    #[test]
+    fn an_information_sum_that_overflows_is_an_error() {
+        let prior = Dense::new(Matrix1::new(2e-39_f32)).unwrap();
+        let mut federated = Federated::<_, _, 2>::new(Vector1::new(0.0_f32), &prior).unwrap();
+        let before = federated.clone();
+        assert_eq!(federated.fuse().unwrap_err(), FilterError::NonFinite);
+        assert_eq!(federated.share().unwrap_err(), FilterError::NonFinite);
+        assert_eq!(federated, before);
     }
 
     #[test]
