@@ -36,6 +36,18 @@ minor version bump (0.x) may contain breaking changes.
 - Worked example `tracking_federated`: three sensors, one of which drifts for a minute, found by the detector.
 - `Covariance` has three new methods with defaults, `applied_gain`, `with_dense` and `inflate`. An implementation of your own
   needs no change.
+
+### Changed
+
+- `Dense` skips the zeros of the Jacobians (#161), so a filter with many states steps and updates in a fraction of the
+  time. With the 19 states of an inertial navigation system, a step that fuses a GNSS fix takes 0.93 instead of
+  1.47 million instructions on a Cortex-M7. Results are the same within rounding. A filter with two states takes
+  about 300 instructions more per step.
+
+## [0.6.0] - 2026-12-25
+
+### Added
+
 - `rao_blackwell::SharedCovarianceParticleFilter`: the Rao-Blackwellized particle filter for models whose
   matrices are the same for every particle (#149). It keeps one covariance and gives the estimate of
   `RaoBlackwellizedParticleFilter`, within rounding, in a fraction of the time: a twelfth with 6 linear
@@ -68,10 +80,6 @@ minor version bump (0.x) may contain breaking changes.
 - **Breaking:** `fusion::StepReport` is `#[non_exhaustive]` (#152). Reading its fields is unchanged; a pattern on
   it needs a `..`. Instead of a struct literal, start from `StepReport::default()` and assign the fields you need.
 - `ParticleFilter` implements `PartialEq` and `Eq`, as the other filters do.
-- `Dense` skips the zeros of the Jacobians (#161), so a filter with many states steps and updates in a fraction of the
-  time. With the 19 states of an inertial navigation system, a step that fuses a GNSS fix takes 0.93 instead of
-  1.47 million instructions on a Cortex-M7. Results are the same within rounding. A filter with two states takes
-  about 300 instructions more per step.
 - CONTRIBUTING.md says what a release may change.
 
 ## [0.5.0] - 2026-12-23
@@ -541,7 +549,8 @@ checks. Nothing breaks: code written for 0.4.0 compiles unchanged.
 - `arithmetic_side_effects` now allows float scalars (`T`), `nalgebra::Matrix` and
   `nalgebra::Unit` (clippy.toml), so equations stay readable; it still checks integer arithmetic.
 
-[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jbrodovsky/estimate/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jbrodovsky/estimate/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jbrodovsky/estimate/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/jbrodovsky/estimate/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jbrodovsky/estimate/compare/v0.3.0...v0.4.0
