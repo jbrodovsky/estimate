@@ -980,6 +980,40 @@ pub struct BlockPlace {
 }
 
 impl BlockPlace {
+    /// The place of a block, for a state of your own that implements [`Layout`] by hand.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the block.
+    /// * `start` - Where its errors start in the error vector of the state.
+    /// * `components` - Its components, in order. Their number is the size of the block.
+    ///
+    /// # Returns
+    ///
+    /// The place.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use estimate::blocks::{BlockPlace, Component};
+    ///
+    /// const GYRO_BIAS: BlockPlace = BlockPlace::new(
+    ///     "gyroscope bias",
+    ///     9,
+    ///     &[Component::new("x", "rad/s"), Component::new("y", "rad/s"), Component::new("z", "rad/s")],
+    /// );
+    /// assert_eq!(GYRO_BIAS.start, 9);
+    /// assert_eq!(GYRO_BIAS.components.len(), 3);
+    /// ```
+    #[must_use]
+    pub const fn new(name: &'static str, start: usize, components: &'static [Component]) -> Self {
+        Self {
+            name,
+            start,
+            components,
+        }
+    }
+
     /// The part of a covariance that belongs to this block alone.
     ///
     /// For an [`ErrorBudget`](crate::budget::ErrorBudget), where the uncertainty of each block at the start can be a
